@@ -523,7 +523,7 @@ export async function disconnectMobileConnection(): Promise<void> {
 export async function mobileStreamUrl(path: string): Promise<string> {
   if (!isMobileApp()) return new URL(path, window.location.origin).toString();
   const target = new URL(bridgeUrl(path));
-  if (target.pathname !== "/api/events" && target.pathname !== "/tmux-dashboard/terminal") throw new Error("不支持该实时连接。");
+  if (target.pathname !== "/api/events" && target.pathname !== "/tmux-dashboard/terminal" && target.pathname !== "/shared-space/stream") throw new Error("不支持该实时连接。");
   const session = await fetch("/api/session", { cache: "no-store", signal: AbortSignal.timeout(10_000) });
   if (!session.ok) throw new Error("请重新配对 Bridge。");
   const { actionToken } = await readBridgeJson<{ actionToken: string }>(session);

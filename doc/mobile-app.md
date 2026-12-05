@@ -8,7 +8,7 @@ App 与浏览器的功能差异、已发现风险和分批优化建议见 [App �
 
 Web 工作台和 Android/iOS 原生 SSH 是长期并存的使用路径，三者均可独立增加功能。当前 Web tmux 经 Bridge WebSocket 访问 Bridge 主机，原生 SSH 经手机直连 SSH 主机；Web tmux 与原生 SSH 不是同一条传输链路。
 
-内置单配置 OpenVPN 的可行性、包体目标和实施计划见 [手机 App 内置 OpenVPN 评估](mobile-openvpn-feasibility-2026-11-01.md)；当前仅为方案，尚未实现。
+Android 内置单配置 OpenVPN 的可行性、包体目标和实施计划见 [手机 App 内置 OpenVPN 评估](mobile-openvpn-feasibility-2026-11-01.md)；该 Android 内嵌方案尚未实现。iOS 已包含独立的 TunnelKit Packet Tunnel，使用方法和验收边界见下文。
 
 ## 构建与安装
 
@@ -127,7 +127,11 @@ bun run mobile:ios:install
 
 在 App 的网络设置中选择并保存“外部 OpenVPN Connect”或“内置 TunnelKit”；该选择保存在本机，手动检查和专用 Bridge 连接探测失败后的自动恢复遵循此选择，默认沿用外部客户端。外部方式需要已安装 OpenVPN Connect，Bridge 只能打开它，实际配置选择和连接需在该客户端中完成。切换到外部方式时，Bridge 关闭自己 VPN 配置的 On Demand 自动连接；已建立的连接可能需要在系统设置中断开。
 
-选择内置方式后，可在网络设置中导入 `.ovpn` 文件并按需输入认证信息，首次创建 VPN 配置时应在 iPhone 上确认系统授权。VPN 使用系统 Packet Tunnel，实际设备流量、DNS 和路由由配置及服务器下发内容决定；免 VPN Wi-Fi 使用系统 On Demand 忽略规则。读取当前 SSID 还需要 Access Wi-Fi Information entitlement 和 Apple 所列的系统条件；不能读取时仍可手动填写免 VPN 网络。App 内 VPN 实验入口继续独立保留。新配置的主 App 与扩展通过共享 Keychain 读取完整配置和密码引用；系统 VPN 配置保留连接所需的服务器地址、用户名与显示名称。旧配置需在更新成功后才会迁移。真机仍需验证导入、授权、服务器兼容和网络切换。
+选择内置方式并保存后，可在网络设置中导入 `.ovpn` 文件并按需输入认证信息，首次创建 VPN 配置时应在 iPhone 上确认系统授权。App 启动或返回前台后检查自己的 VPN；在前台时监听网络和 VPN 状态，并最多每 30 秒重新检查。VPN 连接后，原本不可达的 Bridge 会重新执行鉴权探测，只有探测成功才恢复工作台。TunnelKit 会对可恢复的隧道故障执行重连，iOS 的 On Demand 规则负责系统允许的后台按需连接；发出连接请求不等于已连接，后台运行与重连时机由 iOS 决定。认证失败时 App 不主动循环重试，检查凭据后可手动重试；系统 On Demand 的行为仍由 iOS 控制。
+
+该 Packet Tunnel 是系统 VPN，不是 App 专用代理。iOS 同时只能启用一个常规企业 VPN 配置，启用内置方式可能影响其他此类 VPN；以系统实际状态和路由为准。[Apple 说明](https://developer.apple.com/documentation/networkextension/netunnelprovidermanager)
+
+VPN 使用系统 Packet Tunnel，实际设备流量、DNS 和路由由配置及服务器下发内容决定；免 VPN Wi-Fi 使用系统 On Demand 忽略规则，不主动断开已建立的 VPN。没有设置免 VPN 网络时，读取不到 SSID 也可由 App 主动连接；设置了免 VPN 网络而无法读取当前 SSID 时，App 不强制连接，交由系统规则判断。读取当前 SSID 还需要 Access Wi-Fi Information entitlement 和 Apple 所列的系统条件；不能读取时仍可手动填写免 VPN 网络。App 内 VPN 实验入口继续独立保留。新配置的主 App 与扩展通过共享 Keychain 读取完整配置和密码引用；系统 VPN 配置保留连接所需的服务器地址、用户名与显示名称。TunnelKit 的配置解析器并不支持全部 OpenVPN 指令；导入时会拒绝已知无法执行的部分安全和路由要求（如 `verify-x509-name`、`tls-cert-profile` 和 `pull-filter`），并提示改用外部客户端或联系 VPN 管理员。旧版本已导入的配置没有保留原始指令，需要重新导入才能进行此检查；其他未识别指令仍需与服务器配置对照。真实服务器、证书、LZO、DNS 和路由仍需在 iPhone 上逐项验证；不能据配置导入成功推断已连接。
 
 项目内的 TunnelKit 使用 GPLv3，所含 LZO 使用 GPLv2+；其作者也提供另行协商的商业许可。Apple 付费开发者资格和 Network Extension 签名不自动授予第三方库的商业许可，分发前需按实际许可证和分发方式核对义务。
 

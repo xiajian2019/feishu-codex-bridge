@@ -16,6 +16,7 @@ import { TmuxDashboardHost } from "./TmuxDashboardHost.js";
 import { UploadManagerProvider } from "./upload-manager.js";
 import "./styles.css";
 
+const SharedSpace = lazy(() => import("./SharedSpace.js").then((module) => ({ default: module.SharedSpace })));
 const TmuxSessionFiles = lazy(() => import("./TmuxSessionFiles.js").then((module) => ({ default: module.TmuxSessionFiles })));
 const TmuxSessionHistory = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
 const TmuxGitChanges = lazy(() => import("./TmuxGitChanges.js").then((module) => ({ default: module.TmuxGitChanges })));
@@ -195,6 +196,7 @@ async function mountApp(): Promise<void> {
       const { default: VConsole } = await import("vconsole");
       const vConsole = VConsole.instance ?? new VConsole({ theme: "dark", network: { maxNetworkNumber: 200 } });
       vConsoleControl = vConsole;
+      syncVConsoleVisibility();
       const { installKeyboardLogExport } = await import("./vconsole-keyboard-export.js");
       await installKeyboardLogExport(vConsole, VConsole);
       if (window.matchMedia("(max-width: 760px)").matches) {
@@ -228,6 +230,7 @@ async function mountApp(): Promise<void> {
                   <Route path="/tasks" element={<App />} />
                   <Route path="/mobile-inbox" element={<MobileInboxPage />} />
                   <Route path="/nearby-transfer" element={<NearbyTransferPage />} />
+                  <Route path="/shared-space" element={<BackendFeatureGate feature="shared-space"><SharedSpace /></BackendFeatureGate>} />
                   <Route path="/composer-transfer" element={<ComposerTransferUpload />} />
                   <Route path="/system-management/app-tools" element={<MobileComposerTransferPage />} />
                   <Route path="/tasks/:source/:taskId" element={<TaskDetailPage />} />

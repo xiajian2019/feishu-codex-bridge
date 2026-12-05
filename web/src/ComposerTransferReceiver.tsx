@@ -263,6 +263,9 @@ export function ComposerTransferReceiver({ sessionId, sessionCreatedAt, onImport
           <button type="button" className="primary" disabled={importing || closing} onClick={() => void importTransfer(transfer)}>{importing ? "正在加入…" : importedTransferId.current === transfer.transferId ? "重试确认" : "加入 Composer"}</button>
         </article>)}
       </> : <ComposerPeerTransferPanel
+        key={`${sessionId ?? ""}:${sessionCreatedAt ?? ""}`}
+        sessionId={sessionId}
+        sessionCreatedAt={sessionCreatedAt}
         onImportText={onImportText}
         onImportFile={onImportFile}
         onClose={() => void stopReceiving()}

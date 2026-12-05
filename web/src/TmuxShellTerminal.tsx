@@ -4,10 +4,42 @@ import "@xterm/xterm/css/xterm.css";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { getTmuxTerminalRenderTheme } from "./tmux-terminal-theme.js";
 import { isolateTmuxTerminalKeyboard } from "./tmux-terminal-keyboard.js";
+import { bindMobileTerminalTouch, type TerminalSelectionDisplay } from "./terminal-touch.js";
 import { useTheme } from "./theme.js";
-import { mobileStreamUrl } from "./mobile-runtime.js";
+import { copyMobileText, isMobileApp, mobileStreamUrl } from "./mobile-runtime.js";
 
 type ShellTerminalStatus = "connecting" | "connected" | "closed" | "error";
+
+async function copyTerminalText(text: string): Promise<void> {
+  if (isMobileApp()) return copyMobileText(text);
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Keep the DOM fallback for HTTP LAN pages and browsers with restricted clipboard access.
+    }
+  }
+
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.position = "fixed";
+  field.style.left = "-9999px";
+  field.style.top = "0";
+  document.body.append(field);
+  field.select();
+  field.setSelectionRange(0, field.value.length);
+  let copied = false;
+  try { copied = document.execCommand("copy"); } finally { field.remove(); }
+  if (!copied) throw new Error("此浏览器无法访问剪贴板。");
+}
+
+function isMacDesktopTerminalSelection(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined" || isMobileApp()) return false;
+  const platform = navigator.platform || navigator.userAgent;
+  return /Mac/i.test(platform) && window.matchMedia("(pointer: fine)").matches;
+}
 
 export interface TmuxShellTerminalSheetProps {
   sessionId: string;
@@ -40,6 +72,21 @@ export function TmuxShellTerminalSheet({
   const resizeRef = useRef<(() => void) | null>(null);
   const [status, setStatus] = useState<ShellTerminalStatus>("connecting");
   const [error, setError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<TerminalSelectionDisplay | null>(null);
+  const [copyMessage, setCopyMessage] = useState<{ text: string; isError: boolean } | null>(null);
+
+  const copyTerminalSelection = async (selectedTerminal: Terminal, text: string, showSuccess = true): Promise<void> => {
+    try {
+      await copyTerminalText(text);
+      if (terminalRef.current !== selectedTerminal) return;
+      selectedTerminal.clearSelection();
+      setSelection(null);
+      if (showSuccess) setCopyMessage({ text: "已复制到剪贴板。", isError: false });
+    } catch (failure) {
+      if (terminalRef.current !== selectedTerminal) return;
+      setCopyMessage({ text: failure instanceof Error ? failure.message : "复制终端选区失败，请重试。", isError: true });
+    }
+  };
 
   useLayoutEffect(() => {
     const overlay = overlayRef.current;
@@ -84,6 +131,9 @@ export function TmuxShellTerminalSheet({
     let socket: WebSocket | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let inputSubscription: { dispose: () => void } | null = null;
+    let removeTerminalSelection: (() => void) | null = null;
+    let copySelectionOnKeyDown: ((event: KeyboardEvent) => void) | null = null;
+    let autoCopySelectionOnMouseUp: ((event: globalThis.MouseEvent) => void) | null = null;
 
     const sendResize = (): void => {
       if (!terminal) return;
@@ -120,6 +170,28 @@ export function TmuxShellTerminalSheet({
       try { terminal.loadAddon(new CanvasAddon()); } catch { /* DOM renderer remains available. */ }
       terminal.open(host);
       terminalRef.current = terminal;
+      setSelection(null);
+      setCopyMessage(null);
+      removeTerminalSelection = bindMobileTerminalTouch(host, terminal, (nextSelection) => {
+        setSelection(nextSelection);
+        if (nextSelection) setCopyMessage(null);
+      }, { enableDesktopSelection: true });
+      copySelectionOnKeyDown = (event): void => {
+        if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "c") return;
+        const text = terminal?.getSelection();
+        if (!text || !terminal) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void copyTerminalSelection(terminal, text);
+      };
+      host.addEventListener("keydown", copySelectionOnKeyDown, true);
+      autoCopySelectionOnMouseUp = (event): void => {
+        if (!isMacDesktopTerminalSelection() || !(event.target instanceof Node) || !host.contains(event.target)) return;
+        const text = terminal?.getSelection();
+        if (!terminal || !text || terminalRef.current !== terminal) return;
+        void copyTerminalSelection(terminal, text, false);
+      };
+      host.ownerDocument.addEventListener("mouseup", autoCopySelectionOnMouseUp, true);
 
       const streamPath = new URL("/tmux-dashboard/terminal", window.location.origin);
       streamPath.searchParams.set("mode", "shell");
@@ -206,6 +278,9 @@ export function TmuxShellTerminalSheet({
       disposed = true;
       resizeObserver?.disconnect();
       inputSubscription?.dispose();
+      if (copySelectionOnKeyDown) host.removeEventListener("keydown", copySelectionOnKeyDown, true);
+      if (autoCopySelectionOnMouseUp) host.ownerDocument.removeEventListener("mouseup", autoCopySelectionOnMouseUp, true);
+      removeTerminalSelection?.();
       if (socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) socket.close(1000, "sheet closed");
       if (socketRef.current === socket) socketRef.current = null;
       resizeRef.current = null;
@@ -238,6 +313,17 @@ export function TmuxShellTerminalSheet({
         <button className="dashboard-shell-terminal-close" type="button" aria-label="关闭网页命令终端" title="关闭" onClick={destroyShell}>×</button>
       </div>
       {error ? <div className="dashboard-shell-terminal-error" role="alert">{error}</div> : null}
+      {selection?.text ? <button
+        className="dashboard-terminal-copy-selection"
+        type="button"
+        onClick={() => {
+          const selectedTerminal = terminalRef.current;
+          if (selectedTerminal) void copyTerminalSelection(selectedTerminal, selection.text);
+        }}
+        style={{ left: selection.left, top: selection.top }}
+        aria-label="Copy selected command terminal text"
+      >Copy</button> : null}
+      {copyMessage ? <div className={`dashboard-shell-terminal-copy-message${copyMessage.isError ? " is-error" : ""}`} role="status" aria-live="polite">{copyMessage.text}</div> : null}
       <div ref={hostRef} className="dashboard-shell-terminal-host" />
     </section>
     {!visible ? <button className="dashboard-shell-terminal-minimized" type="button" aria-label="恢复命令终端" title="恢复命令终端" onClick={restoreShell}>&gt;_</button> : null}

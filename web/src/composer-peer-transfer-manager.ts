@@ -19,7 +19,7 @@ type ComposerPeerConnectionListener = (connection: ComposerPeerConnection) => vo
  * signaling layer. The QR token is carried as PeerJS connection metadata, and
  * the facade drops connections that did not present the current capability.
  */
-function authenticatedPeer(peer: Peer, token: string): {
+function authenticatedPeer(peer: Peer, token: string, onConnection?: (connection: DataConnection) => void): {
   on: (event: "connection", listener: ComposerPeerConnectionListener) => void;
   off: (event: "connection", listener: ComposerPeerConnectionListener) => void;
   connect: (peerId: string) => ComposerPeerConnection;
@@ -30,6 +30,7 @@ function authenticatedPeer(peer: Peer, token: string): {
       const wrapped = (connection: ComposerPeerConnection): void => {
         if (connection.metadata && typeof connection.metadata === "object"
           && (connection.metadata as { composerToken?: unknown }).composerToken === token) {
+          onConnection?.(connection);
           listener(connection);
         } else {
           connection.close();
@@ -59,8 +60,9 @@ export function createComposerPeerManager(input: {
   onItemsChange: (items: FileItem[]) => void;
   onNotice: (notice: TransferNotice) => void;
   destroyPeer?: boolean;
+  onConnection?: (connection: DataConnection) => void;
 }): ComposerPeerManager {
-  const transport = authenticatedPeer(input.peer, input.token);
+  const transport = authenticatedPeer(input.peer, input.token, input.onConnection);
   const signaling = peerJsSignaling(transport);
   const manager = createFileTransferManager({
     peerId: input.peer.id,

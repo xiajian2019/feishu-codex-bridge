@@ -1,5 +1,6 @@
 import { getLocalDraftScope, scopedStorageKey } from "./local-draft-scope.js";
 import { isComposerAssetReference, type ComposerAssetReference } from "./composer-asset-client.js";
+import { isSharedSpaceComposerReference, type SharedSpaceComposerReference } from "./shared-space-composer.js";
 
 export type DraftAttachment = {
   id: string;
@@ -8,6 +9,7 @@ export type DraftAttachment = {
   size: number;
   lastModified: number;
   remote?: ComposerAssetReference;
+  shared?: SharedSpaceComposerReference;
 };
 
 export type TmuxDraft = {
@@ -72,6 +74,8 @@ export function loadDraftMetadata(sessionId: string): TmuxDraft | null {
         && Number.isFinite(attachment.size)
         && Number.isFinite(attachment.lastModified)
         && (attachment.remote === undefined || isComposerAssetReference(attachment.remote))
+        && (attachment.shared === undefined || isSharedSpaceComposerReference(attachment.shared))
+        && !(attachment.remote && attachment.shared)
       )),
       importedTransferIds: Array.isArray(draft.importedTransferIds)
         ? draft.importedTransferIds.filter((id): id is string => typeof id === "string" && /^composer_transfer_[a-f0-9-]{36}$/i.test(id)).slice(-1000)

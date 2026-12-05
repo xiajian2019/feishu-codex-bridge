@@ -53,6 +53,7 @@ export interface WebAuthDatabase {
   listWebAuthSessions(): WebAuthSessionRecord[];
   updateWebAuthSessionDeviceName(sessionId: string, deviceName: string): void;
   updateWebAuthSessionExpiry(sessionId: string, expiresAt: string): void;
+  renewWebAuthSessionExpiry(sessionId: string, tokenHash: string, now: string, expiresAt: string): void;
   revokeWebAuthSession(sessionId: string, revokedAt: string): void;
   revokeAllWebAuthSessions(revokedAt: string): void;
 }
@@ -370,13 +371,32 @@ export class WebPairingAuth {
     response.setHeader("Set-Cookie", attributes.join("; "));
   }
 
-  public refreshSessionCookie(request: IncomingMessage, response: ServerResponse): void {
-    if (request.headers.authorization !== undefined) return;
+  public refreshSessionCookie(request: IncomingMessage, response: ServerResponse): string | null {
+    if (request.headers.authorization !== undefined || nativeOriginRequiresBearer(request)) return null;
     const token = readCookie(request.headers.cookie, SESSION_COOKIE);
-    if (!token) return;
-    const session = this.getSession(hashToken(token));
-    if (!session || session.revokedAt !== null || Date.parse(session.expiresAt) <= this.now()) return;
+    if (!token) return null;
+    const tokenHash = hashToken(token);
+    let session = this.getSession(tokenHash);
+    const now = this.now();
+    if (!session || session.revokedAt !== null || !Number.isFinite(Date.parse(session.expiresAt))
+      || Date.parse(session.expiresAt) <= now) return null;
+
+    // Cookies have second precision. Rounding up ensures every successful visit
+    // retains at least 30 days while coalescing requests within the same second.
+    const renewedExpiry = new Date(Math.ceil(now / 1000) * 1000 + SESSION_TTL_MS).toISOString();
+    if (Date.parse(session.expiresAt) < Date.parse(renewedExpiry)) {
+      if (this.db) {
+        this.db.renewWebAuthSessionExpiry(session.sessionId, tokenHash, new Date(now).toISOString(), renewedExpiry);
+        // A concurrent revocation, credential rotation, or longer extension wins.
+        session = this.getSession(tokenHash);
+      } else {
+        session.expiresAt = renewedExpiry;
+      }
+    }
+    if (!session || session.revokedAt !== null || !Number.isFinite(Date.parse(session.expiresAt))
+      || Date.parse(session.expiresAt) <= this.now()) return null;
     this.setSessionCookie(request, response, token, session.expiresAt);
+    return session.expiresAt;
   }
 
   public clearSession(request: IncomingMessage, response: ServerResponse): void {

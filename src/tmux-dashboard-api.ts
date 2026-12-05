@@ -416,6 +416,13 @@ export class TmuxDashboardApi {
     }
   }
 
+  /** Verify the live incarnation before resolving a shared attachment for Composer. */
+  public async isLiveComposerSession(sessionId: string, createdAt: number): Promise<boolean> {
+    if (!tmux.isSessionId(sessionId) || !Number.isSafeInteger(createdAt)) return false;
+    const session = await this.operations.findSession(sessionId);
+    return Boolean(session && session.id === sessionId && session.createdAt === createdAt && session.windows > 0);
+  }
+
   public async getWorkspaceSessionSnapshot(): Promise<Array<{ sessionId: string; currentPath: string }>> {
     const sessions = await this.listLiveSessions();
     return Promise.all(sessions.map(async (session) => ({

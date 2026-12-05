@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -8,6 +8,8 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import type { Duplex } from "node:stream";
 
 import { StateDatabase } from "./db.js";
+import { SharedSpaceHub, SHARED_SPACE_CHUNK_BYTES, sharedSpaceIceServers, validSharedSpaceId } from "./shared-space-hub.js";
+import { SharedSpaceError } from "./shared-space-store.js";
 import { MobileIosOta } from "./mobile-ios-ota.js";
 import { MobileIosTestflight } from "./mobile-ios-testflight.js";
 import { WorkbenchError, WorkbenchService } from "./workbench.js";
@@ -153,6 +155,8 @@ class TaskFileRequestError extends Error {
 export interface DashboardServerOptions {
   db: StateDatabase;
   databasePath?: string;
+  /** Optional isolated shared-space attachment directory, primarily for tests. */
+  sharedSpaceDirectory?: string;
   backupRoot?: string;
   backupAttachmentRoots?: BridgeAttachmentRoots;
   executionMode?: string;
@@ -210,6 +214,7 @@ export class DashboardServer {
   private readonly eventClients = new Map<ServerResponse, () => boolean>();
   private readonly mobileStreamTickets = new MobileStreamTickets();
   private readonly remoteDesktop: RemoteDesktopProxy;
+  private sharedSpaceHub: SharedSpaceHub | null = null;
   private readonly demoBrowserAccess = new DemoBrowserAccess();
   private server: Server | null = null;
   private unsubscribeFromDatabase: (() => void) | null = null;
@@ -322,6 +327,8 @@ export class DashboardServer {
     this.mobileIosTestflight.stop();
     this.mobileIosDeviceInstall.stop();
     this.remoteDesktop.stop();
+    await this.sharedSpaceHub?.stop();
+    this.sharedSpaceHub = null;
     await this.options.tmuxDashboard?.stop();
     for (const [id, child] of this.localDemoProcesses) {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
@@ -435,17 +442,19 @@ export class DashboardServer {
     }
     if (request.method === "GET" && url.pathname === "/api/auth/status") {
       const status = this.auth.status(request);
-      // An admin can extend another device. Refresh that device's own Cookie when
-      // it next checks in, using the database expiry rather than the original 30 days.
-      if (status.authenticated) this.auth.refreshSessionCookie(request, response);
+      // A valid browser visit extends the authorization and refreshes its Cookie.
+      if (status.authenticated) {
+        const expiresAt = this.auth.refreshSessionCookie(request, response);
+        if (expiresAt) status.diagnostics.sessionExpiresAt = expiresAt;
+      }
       response.setHeader("Cache-Control", "no-store");
       sendJson(response, 200, {
         ...status,
         ...(status.authenticated ? { client: {
           schemaVersion: 1, protocolVersion: 1, minimumClientProtocol: 1,
           version: await readBridgeVersion(),
-          features: ["download-uploads", "mobile-apk-update", "mobile-ios-ota", "mobile-ios-testflight", "mobile-app-management", "backups", "remote-desktop",
-            ...(this.options.tmuxDashboard ? ["tmux", "composer-transfer-assets"] : []),
+          features: ["download-uploads", "mobile-apk-update", "mobile-ios-ota", "mobile-ios-testflight", "mobile-app-management", "backups", "remote-desktop", "shared-space",
+            ...(this.options.tmuxDashboard ? ["tmux", "composer-transfer-assets", "shared-space-composer-references"] : []),
             ...(this.options.codexHistory ? ["codex-history"] : [])],
         } } : {}),
       });
@@ -597,6 +606,11 @@ export class DashboardServer {
       response,
       publicWebRequest || url.pathname === "/healthz" || Boolean(scopedDemoAccess),
     )) return;
+    if (url.pathname.startsWith("/api/shared-space/")) {
+      if (mutating && !this.requireActionAuthorization(request, response)) return;
+      await this.handleSharedSpaceRequest(request, response, url);
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/remote-desktop/displays") {
       response.setHeader("Cache-Control", "no-store");
       const displays = await (this.options.remoteDesktopDisplays ?? listRemoteDesktopDisplays)();
@@ -3101,6 +3115,161 @@ export class DashboardServer {
     }
   }
 
+  private getSharedSpaceHub(): SharedSpaceHub {
+    if (this.sharedSpaceHub) return this.sharedSpaceHub;
+    let directory = this.options.sharedSpaceDirectory;
+    if (!directory && this.options.databasePath && this.options.databasePath !== ":memory:") {
+      try { directory = join(dirname(realpathSync(this.options.databasePath)), "shared-space"); }
+      catch { directory = join(dirname(resolve(this.options.databasePath)), "shared-space"); }
+    }
+    this.sharedSpaceHub = new SharedSpaceHub(this.options.db.sharedSpace, resolve(directory ?? join(process.cwd(), "runtime", "shared-space")));
+    return this.sharedSpaceHub;
+  }
+
+  private async handleSharedSpaceRequest(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+    const deviceId = this.auth.currentDeviceId(request) ?? (this.auth.isLocalRequest(request) ? "local" : "");
+    const authorized = this.auth.connectionAuthorization(request);
+    if (!deviceId || !authorized()) { sendJson(response, 401, { error: "设备授权已失效，请重新配对。" }); return; }
+    const store = this.options.db.sharedSpace;
+    const hub = this.getSharedSpaceHub();
+    const paired = this.auth.listDevices(request) ?? [];
+    const name = deviceId === "local" ? "本机 Web" : paired.find((device) => device.sessionId === deviceId)?.deviceName ?? "已配对设备";
+    store.touchDevice(deviceId, name);
+    const devices = paired.map((device) => ({ id: device.sessionId, name: device.deviceName, type: device.clientType ?? "unknown" }));
+    if (store.hasDevice("local") && !devices.some((device) => device.id === "local")) devices.push({ id: "local", name: "本机 Web", type: "browser" });
+    const deviceIds = devices.map((device) => device.id);
+    response.setHeader("Cache-Control", "no-store");
+    try {
+      if (request.method === "GET" && url.pathname === "/api/shared-space/state") {
+        const online = new Set(hub.peers().map((peer) => peer.deviceId));
+        sendJson(response, 200, { me: { id: deviceId, name }, devices: devices.map((device) => ({ ...device, online: online.has(device.id) })),
+          messages: store.listMessages(deviceId), ...sharedSpaceIceServers(deviceId) });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/api/shared-space/messages") {
+        const raw = url.searchParams.get("before");
+        if (raw !== null && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < 1)) throw new SharedSpaceError(400, "消息游标无效。");
+        sendJson(response, 200, { messages: store.listMessages(deviceId, raw === null ? null : Number(raw)) });
+        return;
+      }
+      const proofMatch = /^\/api\/shared-space\/messages\/([0-9a-f-]+)\/proof$/i.exec(url.pathname);
+      if (request.method === "GET" && proofMatch) {
+        const message = store.getMessage(deviceId, proofMatch[1]!);
+        if (!message) throw new SharedSpaceError(404, "消息不存在。");
+        const { text, ...metadata } = message;
+        sendJson(response, 200, { message: { ...metadata, textSha256: createHash("sha256").update(text, "utf8").digest("hex") } });
+        return;
+      }
+      const messageMatch = /^\/api\/shared-space\/messages\/([0-9a-f-]+)$/i.exec(url.pathname);
+      if (request.method === "GET" && messageMatch) {
+        const message = store.getMessage(deviceId, messageMatch[1]!);
+        if (!message) throw new SharedSpaceError(404, "消息不存在。");
+        sendJson(response, 200, { message });
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/shared-space/messages") {
+        const body = await readJsonBody(request, 512 * 1024);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (!validSharedSpaceId(body.id) || typeof body.text !== "string" || Buffer.byteLength(body.text, "utf8") > 64 * 1024) throw new SharedSpaceError(400, "消息内容或编号无效。");
+        const recipient = body.recipientId === null ? null : typeof body.recipientId === "string" ? body.recipientId : "";
+        if (recipient !== null && ((!deviceIds.includes(recipient) && !store.getMessage(deviceId, body.id)) || recipient === deviceId)) throw new SharedSpaceError(400, "目标设备不存在或不可用。");
+        const attachment = body.attachmentId === null ? null : typeof body.attachmentId === "string" && validSharedSpaceId(body.attachmentId) ? body.attachmentId : "";
+        if (attachment === "" || (!body.text.trim() && !attachment)) throw new SharedSpaceError(400, "请输入文字或添加附件。");
+        const message = store.createMessage({ id: body.id, senderId: deviceId, senderName: name, recipientId: recipient, text: body.text, attachmentId: attachment }, recipient ? [recipient] : deviceIds);
+        hub.announceMessage(message);
+        sendJson(response, 201, { message });
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/shared-space/composer/resolve") {
+        const body = await readJsonBody(request);
+        const { sessionId, sessionCreatedAt, ids } = body;
+        if (typeof sessionId !== "string" || !Number.isSafeInteger(sessionCreatedAt)
+          || !Array.isArray(ids) || ids.length < 1 || ids.length > 100
+          || ids.some((id) => !validSharedSpaceId(id)) || new Set(ids).size !== ids.length) {
+          throw new SharedSpaceError(400, "草稿附件引用无效。");
+        }
+        const dashboard = this.options.tmuxDashboard;
+        if (!dashboard || !await dashboard.isLiveComposerSession(sessionId, sessionCreatedAt as number)) {
+          throw new SharedSpaceError(409, "目标 Session 已结束或重建，请重新选择。");
+        }
+        const assets = [];
+        for (const id of ids as string[]) {
+          if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+          const message = store.getMessage(deviceId, id);
+          if (!message?.attachment) throw new SharedSpaceError(404, "共享附件不存在或不可访问。");
+          const path = await hub.resolveAttachmentPath(message, authorized);
+          assets.push({ messageId: id, path, name: message.attachment.name, contentType: message.attachment.mime, sizeBytes: message.attachment.size });
+        }
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (!await dashboard.isLiveComposerSession(sessionId, sessionCreatedAt as number)) throw new SharedSpaceError(409, "目标 Session 已结束或重建，请重新选择。");
+        sendJson(response, 200, { assets });
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/shared-space/receipts") {
+        const body = await readJsonBody(request);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (!Array.isArray(body.ids) || body.ids.length > 100 || body.ids.some((id) => !validSharedSpaceId(id))) throw new SharedSpaceError(400, "消息编号无效。");
+        for (const id of new Set(body.ids as string[])) {
+          const message = store.acknowledge(deviceId, id);
+          if (message && message.senderId !== deviceId) hub.announceReceipt(message);
+        }
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/shared-space/uploads") {
+        const body = await readJsonBody(request);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (!validSharedSpaceId(body.id) || typeof body.name !== "string" || !Number.isSafeInteger(body.size) || Number(body.size) < 0) throw new SharedSpaceError(400, "附件信息无效。");
+        const fileName = sanitizeAttachmentFileName(body.name);
+        if (!fileName) throw new SharedSpaceError(400, "附件名称无效。");
+        const mime = normalizeAttachmentMimeType(typeof body.mime === "string" ? body.mime : undefined);
+        store.beginUpload({ id: body.id, ownerId: deviceId, name: fileName, mime, size: Number(body.size) });
+        sendJson(response, 200, await hub.uploadStatus(body.id, deviceId));
+        return;
+      }
+      const uploadMatch = /^\/api\/shared-space\/uploads\/([0-9a-f-]+)(\/complete)?$/i.exec(url.pathname);
+      if (uploadMatch) {
+        const id = uploadMatch[1]!;
+        if (request.method === "GET" && !uploadMatch[2]) { sendJson(response, 200, await hub.uploadStatus(id, deviceId)); return; }
+        if (request.method === "PUT" && !uploadMatch[2]) {
+          const raw = url.searchParams.get("offset") ?? "";
+          if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new SharedSpaceError(400, "上传进度无效。");
+          let bytes: Buffer;
+          try { bytes = await readBinaryBody(request, SHARED_SPACE_CHUNK_BYTES); }
+          catch { throw new SharedSpaceError(413, "上传分片过大或未完整接收。"); }
+          sendJson(response, 200, await hub.appendUpload(id, deviceId, Number(raw), bytes, authorized));
+          return;
+        }
+        if (request.method === "POST" && uploadMatch[2]) { sendJson(response, 200, await hub.completeUpload(id, deviceId, authorized)); return; }
+      }
+      const contentMatch = /^\/api\/shared-space\/messages\/([0-9a-f-]+)\/content$/i.exec(url.pathname);
+      if (request.method === "GET" && contentMatch) {
+        const message = store.getMessage(deviceId, contentMatch[1]!);
+        if (!message?.attachment) throw new SharedSpaceError(404, "附件不存在。");
+        const file = await hub.openAttachment(message);
+        if (!authorized()) { await file.handle.close(); throw new SharedSpaceError(401, "设备授权已失效。"); }
+        setSecurityHeaders(response);
+        response.statusCode = 200;
+        response.setHeader("Content-Type", "application/octet-stream");
+        response.setHeader("Content-Length", String(file.size));
+        response.setHeader("Content-Disposition", `attachment; filename="attachment"; filename*=UTF-8''${encodeURIComponent(message.attachment.name)}`);
+        const stream = file.handle.createReadStream();
+        stream.on("data", () => { if (!authorized()) { stream.destroy(); response.destroy(); } });
+        stream.on("error", () => response.destroy());
+        response.on("close", () => stream.destroy());
+        stream.pipe(response);
+        return;
+      }
+      sendJson(response, 404, { error: "共享空间接口不存在。" });
+    } catch (error) {
+      if (response.destroyed) return;
+      const code = (error as NodeJS.ErrnoException).code;
+      const status = error instanceof SharedSpaceError ? error.statusCode : code === "ENOSPC" ? 507 : error instanceof SyntaxError ? 400 : 500;
+      const message = error instanceof SharedSpaceError ? error.message : code === "ENOSPC" ? "Mac 磁盘空间不足，内容仍保留在发送设备。" : status === 400 ? "请求内容无效。" : "共享空间请求失败，请重试。";
+      sendJson(response, status, { error: message });
+    }
+  }
+
   private requireActionAuthorization(request: IncomingMessage, response: ServerResponse): boolean {
     const token = request.headers["x-bridge-action-token"];
     if (!constantTimeTokenMatches(typeof token === "string" ? token : "", this.actionToken)) {
@@ -3570,6 +3739,17 @@ export class DashboardServer {
       return;
     }
     const pathname = url.pathname;
+    if (pathname === "/shared-space/stream") {
+      const origin = request.headers.origin;
+      if ((!ticket && (!origin || !this.isSameOriginAction(origin, request)))
+        || (ticket && origin && !isNativeAppOrigin(origin) && !this.isSameOriginAction(origin, request))) { socket.destroy(); return; }
+      const deviceId = ticket?.deviceId ?? this.auth.currentDeviceId(request) ?? (this.auth.isLocalRequest(request) ? "local" : "");
+      if (!deviceId) { socket.destroy(); return; }
+      const devices = this.auth.listDevices(request) ?? [];
+      const name = deviceId === "local" ? "本机 Web" : devices.find((device) => device.sessionId === deviceId)?.deviceName ?? this.options.db.sharedSpace.deviceName(deviceId) ?? "已配对设备";
+      this.getSharedSpaceHub().upgrade(request, socket, head, deviceId, name, isAuthorized);
+      return;
+    }
     if (pathname === "/remote-desktop/stream") {
       const origin = request.headers.origin;
       // A ticket requires an authenticated, action-token protected POST. It is
@@ -3659,6 +3839,7 @@ export class DashboardServer {
   private revalidateConnections(): void {
     this.options.tmuxDashboard?.revalidateClients();
     this.remoteDesktop.revalidateClients();
+    this.sharedSpaceHub?.revalidate();
     for (const [client, isAuthorized] of this.eventClients) {
       if (!isAuthorized()) {
         this.eventClients.delete(client);
@@ -3906,6 +4087,7 @@ function isSpaRoute(pathname: string): boolean {
     || pathname === "/system-management/projects"
     || pathname === "/tasks"
     || pathname === "/composer-transfer"
+    || pathname === "/shared-space"
     || /^\/tasks\/(?:desk|direct|aamp)\/[^/]+$/.test(pathname)
     || pathname === "/codex-history"
     || /^\/codex-history\/[^/]+\/[^/]+$/.test(pathname)
@@ -4136,18 +4318,20 @@ function isDirectory(path: string): boolean {
   }
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(request: IncomingMessage, maxBytes = 32 * 1024): Promise<Record<string, unknown>> {
   const contentLength = request.headers["content-length"];
-  if (contentLength && Number(contentLength) > 32 * 1024) {
+  if (contentLength && Number(contentLength) > maxBytes) {
     throw new Error("request body too large");
   }
-  let body = "";
+  const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of request) {
-    body += chunk.toString();
-    if (Buffer.byteLength(body, "utf8") > 32 * 1024) {
-      throw new Error("request body too large");
-    }
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > maxBytes) throw new Error("request body too large");
+    chunks.push(bytes);
   }
+  const body = Buffer.concat(chunks, size).toString("utf8");
   if (!body.trim()) return {};
   const parsed = JSON.parse(body) as unknown;
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {

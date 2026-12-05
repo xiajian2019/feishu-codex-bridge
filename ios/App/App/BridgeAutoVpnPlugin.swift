@@ -47,10 +47,6 @@ public final class BridgeAutoVpnPlugin: CAPPlugin, @preconcurrency CAPBridgedPlu
         super.init()
     }
 
-    func startAutomaticCheck() {
-        coordinator.startAutomaticCheck()
-    }
-
     @objc func configure(_ call: CAPPluginCall) {
         let values = call.getArray("bypassWifiSsids", String.self) ?? []
         let provider = call.getString("provider")
@@ -283,8 +279,12 @@ public final class BridgeAutoVpnPlugin: CAPPlugin, @preconcurrency CAPBridgedPlu
     private func compatibilityStatus(_ result: [String: Any]) -> [String: Any] {
         var response = result
         let decision = result["decision"] as? String
-        let accepted = decision != "notConfigured" && decision != "manualWifiConfirmationRequired" && decision != "externalSelected"
-        response["accepted"] = accepted
+        if response["accepted"] == nil {
+            response["accepted"] = decision != "notConfigured" && decision != "manualWifiConfirmationRequired" && decision != "externalSelected"
+        }
+        // Newer coordinators provide the precise result, including deferred
+        // On Demand and authentication errors. Keep fallbacks for older data.
+        if response["message"] != nil { return response }
         switch decision {
         case "connectRequested":
             response["message"] = "VPN 连接已请求。"

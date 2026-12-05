@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 #if canImport(TunnelKitOpenVPN)
@@ -10,10 +11,12 @@ enum BridgeAutoVpnError: LocalizedError {
     case currentWifiUnavailable
     case invalidManualWifi
     case invalidProfile
+    case unsupportedProfileDirective(String)
     case invalidProvider
     case credentialsRequired
     case tunnelKitUnavailable
     case managerSaveFailed
+    case tunnelStartFailed
 
     var code: String {
         switch self {
@@ -23,6 +26,8 @@ enum BridgeAutoVpnError: LocalizedError {
             return "INVALID_WIFI_SSID"
         case .invalidProfile:
             return "INVALID_VPN_PROFILE"
+        case .unsupportedProfileDirective:
+            return "UNSUPPORTED_VPN_DIRECTIVE"
         case .invalidProvider:
             return "INVALID_VPN_PROVIDER"
         case .credentialsRequired:
@@ -31,6 +36,8 @@ enum BridgeAutoVpnError: LocalizedError {
             return "TUNNELKIT_UNAVAILABLE"
         case .managerSaveFailed:
             return "VPN_MANAGER_SAVE_FAILED"
+        case .tunnelStartFailed:
+            return "VPN_START_FAILED"
         }
     }
 
@@ -42,6 +49,8 @@ enum BridgeAutoVpnError: LocalizedError {
             return "手动提供的 Wi-Fi SSID 为空或无效。"
         case .invalidProfile:
             return "无法解析 OpenVPN 配置，请确认导入的是受支持的 .ovpn 文件。"
+        case .unsupportedProfileDirective(let directive):
+            return "内置 VPN 不支持此配置中的安全或路由指令（\(directive)）。请使用外部 OpenVPN 客户端，或向 VPN 管理员确认可用配置。"
         case .invalidProvider:
             return "请选择有效的 VPN 连接方式。"
         case .credentialsRequired:
@@ -50,6 +59,8 @@ enum BridgeAutoVpnError: LocalizedError {
             return "当前 iOS 构建未包含 TunnelKit OpenVPN 模块或 Packet Tunnel 目标。"
         case .managerSaveFailed:
             return "无法保存 Bridge 自己的 VPN 配置，请检查 Network Extension entitlement 和签名。"
+        case .tunnelStartFailed:
+            return "无法发起 VPN 连接，请检查系统 VPN 授权、配置与当前网络。"
         }
     }
 }
@@ -78,11 +89,25 @@ final class BridgeAutoVpnCoordinator {
 
     static let defaultPacketTunnelBundleIdentifier = "dev.feishu.codex.bridge.packet-tunnel"
     static let packetTunnelBundleIdentifierInfoKey = "BridgePacketTunnelBundleIdentifier"
+    static let didConnectNotification = Notification.Name("BridgeAutoVpnDidConnect")
 
     private let profileStore: BridgeVpnProfileStore
     private let wifiProvider: BridgeCurrentWifiProviding
     private var managerMutationLocked = false
     private var managerMutationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var connectionCheckLocked = false
+    private var connectionCheckWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isForeground = false
+    private var foregroundGeneration = 0
+    private var pathMonitor: NWPathMonitor?
+    private var statusObserver: NSObjectProtocol?
+    private var monitoredManager: NETunnelProviderManager?
+    private var periodicCheck: Task<Void, Never>?
+    private var scheduledCheck: Task<Void, Never>?
+    private var lastAutomaticCheckAt: Date?
+    private var lastStartRequestAt: Date?
+    private var lastAutomaticError: String?
+    private let automaticRetryInterval: TimeInterval = 30
 
     init(
         profileStore: BridgeVpnProfileStore = BridgeVpnProfileStore(),
@@ -100,21 +125,99 @@ final class BridgeAutoVpnCoordinator {
         return value
     }
 
-    func startAutomaticCheck() {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard self.profileStore.provider() == .tunnelkit, self.profileStore.hasProfile else { return }
-#if canImport(TunnelKitOpenVPN)
-            // Arm only Bridge's own On Demand configuration first. If iOS does
-            // not disclose the current SSID, the system still applies the
-            // ssidMatch Ignore rule without the host app reading Wi-Fi data.
-            _ = try? await self.update()
-#endif
-            _ = try? await self.checkAndConnect(manualWifiSsid: nil, reason: "startup")
+    func applicationDidBecomeActive() {
+        guard !isForeground else { return }
+        isForeground = true
+        foregroundGeneration += 1
+
+        // A scene becomes active both on cold launch and on returning from the
+        // background. Watch only Bridge's own tunnel while the scene is active.
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let connection = notification.object as? NEVPNConnection,
+                  let configuration = connection.manager.protocolConfiguration as? NETunnelProviderProtocol else { return }
+            let identifier = configuration.providerBundleIdentifier
+            let status = connection.status
+            Task { @MainActor [weak self] in
+                guard let self, self.isForeground, identifier == self.packetTunnelBundleIdentifier,
+                      self.profileStore.provider() == .tunnelkit else { return }
+                if status == .connected {
+                    NotificationCenter.default.post(name: Self.didConnectNotification, object: nil)
+                } else if status == .disconnected || status == .invalid {
+                    self.scheduleAutomaticCheck(reason: "disconnected")
+                }
+            }
+        }
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor [weak self] in
+                self?.scheduleAutomaticCheck(reason: "networkChanged")
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.feishu.codex.bridge.vpn-path"))
+        pathMonitor = monitor
+
+        periodicCheck = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, let self, self.isForeground else { return }
+                self.scheduleAutomaticCheck(reason: "periodic")
+            }
+        }
+        scheduleAutomaticCheck(reason: "foreground")
+    }
+
+    func applicationWillResignActive() {
+        isForeground = false
+        foregroundGeneration += 1
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        if let statusObserver { NotificationCenter.default.removeObserver(statusObserver) }
+        statusObserver = nil
+        monitoredManager = nil
+        periodicCheck?.cancel()
+        periodicCheck = nil
+        scheduledCheck?.cancel()
+        scheduledCheck = nil
+    }
+
+    private func scheduleAutomaticCheck(reason: String) {
+        guard isForeground, scheduledCheck == nil,
+              profileStore.provider() == .tunnelkit, profileStore.hasProfile else { return }
+        let delay = BridgeAutoVpnPolicy.retryDelay(
+            lastAttempt: lastAutomaticCheckAt, now: Date(), minimumInterval: automaticRetryInterval
+        )
+        let generation = foregroundGeneration
+        scheduledCheck = Task { @MainActor [weak self] in
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            guard !Task.isCancelled, let self else { return }
+            defer {
+                if self.foregroundGeneration == generation { self.scheduledCheck = nil }
+            }
+            guard self.isForeground, self.foregroundGeneration == generation,
+                  self.profileStore.provider() == .tunnelkit else { return }
+            self.lastAutomaticCheckAt = Date()
+            do {
+                _ = try await self.checkAndConnect(manualWifiSsid: nil, reason: reason)
+                guard !Task.isCancelled, self.foregroundGeneration == generation else { return }
+                self.lastAutomaticError = nil
+            } catch {
+                guard !Task.isCancelled, self.foregroundGeneration == generation else { return }
+                // Do not expose arbitrary framework errors: they can contain
+                // connection data. Known errors have a safe, localized message.
+                self.lastAutomaticError = (error as? BridgeAutoVpnError)?.errorDescription
+                    ?? (error as? BridgeVpnProfileStoreError)?.errorDescription
+                    ?? "自动 VPN 检查失败，请在网络设置中手动重试。"
+            }
         }
     }
 
     func configure(bypassWifiSsids: [String], provider value: String? = nil) async throws -> [String: Any] {
+        await acquireConnectionCheck()
+        defer { releaseConnectionCheck() }
         let provider: BridgeVpnProvider
         if let value {
             guard let selected = BridgeVpnProvider(rawValue: value) else { throw BridgeAutoVpnError.invalidProvider }
@@ -131,6 +234,7 @@ final class BridgeAutoVpnCoordinator {
 #if canImport(TunnelKitOpenVPN)
         if provider == .tunnelkit, profileStore.hasProfile {
             _ = try await update()
+            scheduleAutomaticCheck(reason: "settingsChanged")
         } else if provider == .external {
             try await disableOnDemandForExternalProvider()
         }
@@ -145,13 +249,26 @@ final class BridgeAutoVpnCoordinator {
     }
 
 #if canImport(TunnelKitOpenVPN)
-    func profileRequiresCredentials(at url: URL) throws -> Bool {
+    private func parseProfile(at url: URL) throws -> OpenVPN.ConfigurationParser.Result {
+        let contents: String
         do {
-            let parsed = try OpenVPN.ConfigurationParser.parsed(fromURL: url)
-            return parsed.configuration.authUserPass == true
+            contents = try String(contentsOf: url, encoding: .utf8)
         } catch {
             throw BridgeAutoVpnError.invalidProfile
         }
+        if let directive = BridgeAutoVpnPolicy.unsupportedSensitiveDirective(in: contents) {
+            throw BridgeAutoVpnError.unsupportedProfileDirective(directive)
+        }
+        do {
+            return try OpenVPN.ConfigurationParser.parsed(fromContents: contents, originalURL: url)
+        } catch {
+            // Parser errors may include private profile lines and endpoints.
+            throw BridgeAutoVpnError.invalidProfile
+        }
+    }
+
+    func profileRequiresCredentials(at url: URL) throws -> Bool {
+        try parseProfile(at: url).configuration.authUserPass == true
     }
 
     func importProfile(
@@ -164,20 +281,15 @@ final class BridgeAutoVpnCoordinator {
             throw BridgeVpnProfileStoreError.invalidStoredProfile
         }
 
-        let parsed: OpenVPN.ConfigurationParser.Result
-        do {
-            parsed = try OpenVPN.ConfigurationParser.parsed(fromURL: url)
-        } catch {
-            // Do not forward parser descriptions: they can contain profile
-            // lines or endpoint details supplied by the user.
-            throw BridgeAutoVpnError.invalidProfile
-        }
+        let parsed = try parseProfile(at: url)
         guard !(parsed.configuration.remotes?.isEmpty ?? true) else {
             throw BridgeAutoVpnError.invalidProfile
         }
         if parsed.configuration.authUserPass == true && (username == nil || password == nil) {
             throw BridgeAutoVpnError.credentialsRequired
         }
+        await acquireConnectionCheck()
+        defer { releaseConnectionCheck() }
         let fallbackTitle = url.deletingPathExtension().lastPathComponent
         let profileTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? title!
@@ -189,10 +301,16 @@ final class BridgeAutoVpnCoordinator {
             password: password
         )
 
-        // Updating an existing Bridge manager is safe. It changes only the
-        // manager whose providerBundleIdentifier is ours and never stops a
-        // currently connected tunnel explicitly.
+        // A newly imported profile is a deliberate retry, so an authentication
+        // failure from the old profile must not block it.
+        if let appGroup = profileStore.groupIdentifier {
+            OpenVPN.ProviderConfiguration(metadata.title, appGroup: appGroup, configuration: parsed.configuration)
+                ._appexSetLastError(nil)
+        }
+        // This changes only Bridge's own manager and never explicitly stops a
+        // currently connected tunnel.
         _ = try await update()
+        scheduleAutomaticCheck(reason: "profileImported")
 
         return [
             "accepted": true,
@@ -215,7 +333,9 @@ final class BridgeAutoVpnCoordinator {
 #endif
 
     func checkAndConnect(manualWifiSsid: String?, reason: String) async throws -> [String: Any] {
-        guard profileStore.provider(fallback: .tunnelkit) == .tunnelkit else {
+        await acquireConnectionCheck()
+        defer { releaseConnectionCheck() }
+        guard profileStore.provider() == .tunnelkit else {
             var result = try await status()
             result["accepted"] = false
             result["decision"] = "externalSelected"
@@ -231,21 +351,45 @@ final class BridgeAutoVpnCoordinator {
             return result
         }
 
-        let ssid = try await resolvedSSID(manualWifiSsid)
-        guard let ssid else {
+#if canImport(TunnelKitOpenVPN)
+        guard let appGroup = profileStore.groupIdentifier, !appGroup.isEmpty else {
+            throw BridgeVpnProfileStoreError.appGroupUnavailable
+        }
+        // Install the system's SSID-aware rules before deciding whether a
+        // host-side start is safe. Do not rewrite preferences on every retry.
+        let existingManager = try await matchingManager()
+        guard profileStore.provider() == .tunnelkit else {
             var result = try await status()
-            result["accepted"] = true
-            result["message"] = "已启用系统自动 VPN；当前 Wi‑Fi 无法读取，请手动确认 SSID 后再执行检查。"
-            result["decision"] = "manualWifiConfirmationRequired"
-            result["requiresManualWifiConfirmation"] = true
+            result["accepted"] = false
+            result["decision"] = "externalSelected"
             result["reason"] = reason
             return result
         }
-
+        let manager: NETunnelProviderManager
+        if let existingManager, existingManager.isEnabled, existingManager.isOnDemandEnabled,
+           matchesOnDemandRules(existingManager) {
+            manager = existingManager
+        } else {
+            manager = try await update()
+        }
+        guard profileStore.provider() == .tunnelkit else {
+            var result = try await status()
+            result["accepted"] = false
+            result["decision"] = "externalSelected"
+            result["reason"] = reason
+            return result
+        }
         let bypass = profileStore.bypassWifiSsids()
-        if bypass.contains(ssid) {
-            // NEOnDemandRuleIgnore prevents an automatic start. Deliberately do
-            // not stop an already connected VPN here.
+        let ssid = (manualWifiSsid != nil || !bypass.isEmpty) ? try await resolvedSSID(manualWifiSsid) : nil
+        guard profileStore.provider() == .tunnelkit else {
+            var result = try await status()
+            result["accepted"] = false
+            result["decision"] = "externalSelected"
+            result["reason"] = reason
+            return result
+        }
+        switch BridgeAutoVpnPolicy.networkDecision(bypassSsids: profileStore.bypassWifiSsids(), currentSsid: ssid) {
+        case .bypassed:
             var result = try await status()
             result["accepted"] = true
             result["message"] = "当前 Wi‑Fi 在免 VPN 列表中，已跳过自动连接。"
@@ -254,29 +398,42 @@ final class BridgeAutoVpnCoordinator {
             result["wifiSsidIsBypassed"] = true
             result["reason"] = reason
             return result
-        }
-
-#if canImport(TunnelKitOpenVPN)
-        guard let appGroup = profileStore.groupIdentifier, !appGroup.isEmpty else {
-            throw BridgeVpnProfileStoreError.appGroupUnavailable
-        }
-        let manager = try await update()
-        guard profileStore.provider(fallback: .tunnelkit) == .tunnelkit else {
+        case .deferToOnDemand:
             var result = try await status()
             result["accepted"] = false
-            result["decision"] = "externalSelected"
+            result["message"] = "当前 Wi‑Fi 名称不可读取，已交由系统按免 VPN 网络规则自动连接。"
+            result["decision"] = "manualWifiConfirmationRequired"
+            result["requiresManualWifiConfirmation"] = true
             result["reason"] = reason
             return result
+        case .connect:
+            break
         }
+
+        // A foreground check may have been cancelled while awaiting system
+        // preferences or SSID. Do not start a tunnel after its scene resigned.
+        if Task.isCancelled { throw CancellationError() }
         let existingStatus = manager.connection.status
         var startRequested = false
         switch existingStatus {
         case .disconnected, .invalid:
+            if reason != "manualCheck", UserDefaults(suiteName: appGroup)?.openVPNLastError == .authentication {
+                var result = try await status()
+                result["accepted"] = false
+                result["message"] = "VPN 认证失败，请检查凭据并手动重试。"
+                result["decision"] = "authenticationFailed"
+                result["reason"] = reason
+                return result
+            }
+            // A second caller may load a stale manager before iOS publishes
+            // the connecting notification. Avoid issuing duplicate starts.
+            if let lastStartRequestAt, Date().timeIntervalSince(lastStartRequestAt) < 5 { break }
             do {
                 try manager.connection.startVPNTunnel()
+                lastStartRequestAt = Date()
                 startRequested = true
             } catch {
-                throw BridgeAutoVpnError.managerSaveFailed
+                throw BridgeAutoVpnError.tunnelStartFailed
             }
         case .connected, .connecting, .reasserting, .disconnecting:
             break
@@ -285,10 +442,24 @@ final class BridgeAutoVpnCoordinator {
         }
 
         var result = try await status()
+        // status() reloads preferences; continue observing the actual manager
+        // that issued the connection request until the next check.
+        if isForeground { monitoredManager = manager }
         result["accepted"] = true
-        result["message"] = startRequested ? "已发起 VPN 连接。" : "VPN 已连接或正在连接。"
-        result["decision"] = startRequested ? "connectRequested" : "alreadyActive"
-        result["wifiSsidKnown"] = true
+        if startRequested {
+            result["message"] = "已发起 VPN 连接，连接结果由系统状态确认。"
+            result["decision"] = "connectRequested"
+        } else if existingStatus == .disconnecting {
+            result["message"] = "VPN 正在断开，断开后会重新检查。"
+            result["decision"] = "disconnecting"
+        } else if existingStatus == .disconnected || existingStatus == .invalid {
+            result["message"] = "VPN 连接请求正在处理中。"
+            result["decision"] = "connectRequested"
+        } else {
+            result["message"] = existingStatus == .connected ? "VPN 已连接。" : "VPN 正在连接。"
+            result["decision"] = "alreadyActive"
+        }
+        result["wifiSsidKnown"] = ssid != nil
         result["wifiSsidIsBypassed"] = false
         result["reason"] = reason
         return result
@@ -309,11 +480,18 @@ final class BridgeAutoVpnCoordinator {
     func status() async throws -> [String: Any] {
         var result: [String: Any] = [
             "configured": profileStore.hasProfile,
-            "provider": profileStore.provider(fallback: .tunnelkit).rawValue,
+            "provider": profileStore.provider().rawValue,
             "packetTunnelBundleIdentifier": packetTunnelBundleIdentifier,
             "onDemandBypassWifiSsids": profileStore.bypassWifiSsids(),
         ]
 
+        if let lastAutomaticError { result["automaticError"] = lastAutomaticError }
+#if canImport(TunnelKitOpenVPN)
+        if let group = profileStore.groupIdentifier,
+           let error = UserDefaults(suiteName: group)?.openVPNLastError {
+            result["lastTunnelError"] = error.rawValue
+        }
+#endif
         guard let manager = try await matchingManager() else {
             result["status"] = profileStore.hasProfile ? "disconnected" : "notConfigured"
             result["managerFound"] = false
@@ -347,6 +525,22 @@ final class BridgeAutoVpnCoordinator {
         }
     }
 
+    private func acquireConnectionCheck() async {
+        if !connectionCheckLocked {
+            connectionCheckLocked = true
+            return
+        }
+        await withCheckedContinuation { connectionCheckWaiters.append($0) }
+    }
+
+    private func releaseConnectionCheck() {
+        if connectionCheckWaiters.isEmpty {
+            connectionCheckLocked = false
+        } else {
+            connectionCheckWaiters.removeFirst().resume()
+        }
+    }
+
     private func fetchSSID() async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             wifiProvider.fetchSSID { result in
@@ -358,12 +552,16 @@ final class BridgeAutoVpnCoordinator {
 #if canImport(TunnelKitOpenVPN)
     private func matchingManager() async throws -> NETunnelProviderManager? {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        return managers.first { manager in
+        let manager = managers.first { manager in
             guard let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol else {
                 return false
             }
             return configuration.providerBundleIdentifier == packetTunnelBundleIdentifier
         }
+        // NEVPNStatus notifications concern a live connection object. Keep
+        // Bridge's manager alive while observing its status in the foreground.
+        if isForeground { monitoredManager = manager }
+        return manager
     }
 
     private func acquireManagerMutation() async {
@@ -435,6 +633,25 @@ final class BridgeAutoVpnCoordinator {
         } catch {
             throw BridgeAutoVpnError.managerSaveFailed
         }
+    }
+
+    private func matchesOnDemandRules(_ manager: NETunnelProviderManager) -> Bool {
+        let rules = manager.onDemandRules ?? []
+        let bypass = profileStore.bypassWifiSsids()
+        let connectIndex = bypass.isEmpty ? 0 : 1
+        guard rules.count == connectIndex + 1,
+              rules[connectIndex] is NEOnDemandRuleConnect,
+              rules[connectIndex].interfaceTypeMatch == .any,
+              rules[connectIndex].ssidMatch == nil,
+              rules[connectIndex].dnsSearchDomainMatch == nil,
+              rules[connectIndex].dnsServerAddressMatch == nil,
+              rules[connectIndex].probeURL == nil else { return false }
+        if bypass.isEmpty { return true }
+        return rules[0] is NEOnDemandRuleIgnore && rules[0].ssidMatch == bypass
+            && rules[0].interfaceTypeMatch == .any
+            && rules[0].dnsSearchDomainMatch == nil
+            && rules[0].dnsServerAddressMatch == nil
+            && rules[0].probeURL == nil
     }
 
     private func onDemandRules() -> [NEOnDemandRule] {

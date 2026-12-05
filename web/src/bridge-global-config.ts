@@ -5,7 +5,7 @@
  * Native SSH entry points receive this value from the WebView instead of
  * keeping a second user-specific IP constant.
  */
-export const BRIDGE_GLOBAL_MAC_HOST = "10.15.53.70";
+export const BRIDGE_GLOBAL_MAC_HOST = "10.15.57.41";
 export const BRIDGE_NETWORK_SETTINGS_EVENT = "bridge:network-settings-changed";
 
 const BRIDGE_NETWORK_SETTINGS_KEY = "bridge.mobile.network-settings";

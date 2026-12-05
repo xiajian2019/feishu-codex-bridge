@@ -5,6 +5,7 @@ import { mkdirSync } from "node:fs";
 
 import { DatabaseSync as DatabaseSyncConstructor, type SqliteDatabase } from "./sqlite.js";
 import { WorkbenchStore } from "./workbench-store.js";
+import { SharedSpaceStore } from "./shared-space-store.js";
 import { writeCodexUsageSnapshotRows } from "./codex-usage-snapshot.js";
 import { CodexUsageSnapshotWriter, type CodexUsageSnapshotWriterOptions } from "./codex-usage-snapshot-writer.js";
 import type { CodexSkillScope, CodexSkillSource, DiscoveredCodexSkill } from "./codex-skills.js";
@@ -986,6 +987,7 @@ export interface TaskPanelQuery {
 export class StateDatabase implements CodexHistoryDetailCacheStore {
   private readonly db: SqliteDatabase;
   public readonly workbench: WorkbenchStore;
+  private sharedSpaceStore: SharedSpaceStore | null = null;
   private readonly now: () => Date;
   private readonly changeListeners = new Set<(change: DatabaseChange) => void>();
   private pendingChanges: DatabaseChange[] | null = null;
@@ -1012,6 +1014,10 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     this.workbench = new WorkbenchStore(this.db, () => this.now().getTime());
     this.usageSnapshotWriter = filePath === ":memory:" ? null
       : new CodexUsageSnapshotWriter(realpathSync(filePath), usageSnapshotWriterOptions);
+  }
+
+  public get sharedSpace(): SharedSpaceStore {
+    return this.sharedSpaceStore ??= new SharedSpaceStore(this.db, () => this.now().getTime());
   }
 
   public getOrCreateDraftInstallationId(): string {
@@ -4554,6 +4560,18 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     this.db
       .prepare("UPDATE web_auth_sessions SET expires_at = ? WHERE session_id = ? AND revoked_at IS NULL")
       .run(expiresAt, sessionId);
+  }
+
+  public renewWebAuthSessionExpiry(sessionId: string, tokenHash: string, now: string, expiresAt: string): void {
+    try {
+      this.db.prepare(`UPDATE web_auth_sessions SET expires_at = ?
+        WHERE session_id = ? AND token_hash = ? AND revoked_at IS NULL
+          AND expires_at > ? AND expires_at < ?`)
+        .run(expiresAt, sessionId, tokenHash, now, expiresAt);
+    } catch (error) {
+      if (!isSqliteBusyError(error)) throw error;
+      // Keep the current valid expiry and retry on the next browser request.
+    }
   }
 
   public revokeWebAuthSession(sessionId: string, revokedAt: string): void {

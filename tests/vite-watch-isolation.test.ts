@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -29,6 +30,58 @@ it("shares native/build directory exclusions between Web and App without excludi
   const expected = ["android", "ios", "dist"].map((directory) => `${repositoryRoot}/${directory}/**`);
   expect(ignoredDirectories(webConfig)).toEqual(expected);
   expect(ignoredDirectories(appConfig)).toEqual(expected);
+});
+
+it("isolates durable optimized dependencies and cleans each process's cache on exit", async () => {
+  const expression = `import { mkdirSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import config from "./web/vite.config.ts";
+    mkdirSync(config.cacheDir, { recursive: true });
+    writeFileSync(join(config.cacheDir, "marker"), "fixture");
+    console.log(config.cacheDir);
+    await Bun.sleep(200);`;
+  const first = Bun.spawn([process.execPath, "-e", expression], { cwd: repositoryRoot, stdout: "pipe", stderr: "pipe" });
+  const second = Bun.spawn([process.execPath, "-e", expression], { cwd: repositoryRoot, stdout: "pipe", stderr: "pipe" });
+  const [firstPath, secondPath, firstExit, secondExit] = await Promise.all([
+    new Response(first.stdout).text(), new Response(second.stdout).text(), first.exited, second.exited,
+  ]);
+  expect(firstExit).toBe(0);
+  expect(secondExit).toBe(0);
+  for (const path of [firstPath.trim(), secondPath.trim()]) {
+    expect(normalizePath(path).startsWith(`${repositoryRoot}/node_modules/.cache/`)).toBe(true);
+    expect(normalizePath(path).startsWith(`${normalizePath(tmpdir())}/`)).toBe(false);
+    expect(existsSync(path)).toBe(false);
+  }
+  expect(firstPath.trim()).not.toBe(secondPath.trim());
+});
+
+it("accepts the Mac local hostname while rejecting unrelated hostnames", async () => {
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "bridge-vite-host-"));
+  let server: ViteDevServer | undefined;
+  try {
+    await writeFile(join(fixtureRoot, "index.html"), "<!doctype html><title>Bridge fixture</title>");
+    server = await createServer({
+      configFile: false,
+      root: fixtureRoot,
+      cacheDir: join(fixtureRoot, ".vite"),
+      publicDir: false,
+      logLevel: "silent",
+      optimizeDeps: { noDiscovery: true, include: [] },
+      server: { host: "127.0.0.1", port: 0, allowedHosts: webConfig.server?.allowedHosts, hmr: false },
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    if (!address || typeof address === "string") throw new Error("Vite fixture has no TCP address");
+    const url = `http://127.0.0.1:${address.port}/`;
+    const allowed = await fetch(url, { headers: { Host: `xx-mac.local:${address.port}` } });
+    expect(allowed.status).toBe(200);
+    expect(await allowed.text()).toContain("Bridge fixture");
+    const denied = await fetch(url, { headers: { Host: `unrelated.example:${address.port}` } });
+    expect(denied.status).toBe(403);
+  } finally {
+    await server?.close();
+    await rm(fixtureRoot, { recursive: true, force: true });
+  }
 });
 
 for (const [name, config] of [["Web", webConfig], ["App", appConfig]] as const) {

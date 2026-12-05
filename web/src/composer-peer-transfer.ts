@@ -18,6 +18,7 @@ export type ComposerPeerQrEnvelope = {
   token: string;
   origin: string;
   sessionName?: string;
+  batchVersion?: number;
 };
 
 export type ComposerPeerFileMeta = {
@@ -152,7 +153,7 @@ export function createComposerPeerTransferUrl(origin: string, peerId: string, to
  * normal LAN pairing, so the Composer capability is distinguished by kind
  * inside the same URL-safe base64 JSON payload.
  */
-export function createComposerPeerTransferQr(origin: string, peerId: string, token: string, sessionName?: string): string {
+export function createComposerPeerTransferQr(origin: string, peerId: string, token: string, sessionName?: string, batchVersion?: number): string {
   const payload: ComposerPeerQrEnvelope = {
     version: COMPOSER_PEER_QR_VERSION,
     kind: COMPOSER_PEER_QR_KIND,
@@ -160,6 +161,7 @@ export function createComposerPeerTransferQr(origin: string, peerId: string, tok
     token,
     origin: new URL(origin).origin,
     ...(sessionName?.trim() ? { sessionName: sessionName.trim().slice(0, 120) } : {}),
+    ...(batchVersion === 1 ? { batchVersion } : {}),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   let binary = "";
@@ -195,6 +197,7 @@ export function parseComposerPeerTransferQr(value: string): ComposerPeerQrEnvelo
       token: payload.token,
       origin: origin.origin,
       ...(typeof payload.sessionName === "string" && payload.sessionName.trim() ? { sessionName: payload.sessionName.trim().slice(0, 120) } : {}),
+      ...(payload.batchVersion === 1 ? { batchVersion: 1 } : {}),
     };
   } catch {
     return null;

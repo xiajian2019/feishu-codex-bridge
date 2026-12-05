@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { useNavigate } from "react-router";
+import { BRIDGE_GLOBAL_MAC_HOST } from "./bridge-global-config.js";
 import {
   appOnlyVpnPocAvailable, clearAppOnlyVpnProfile, connectAppOnlyVpn, disconnectAppOnlyVpn,
   getAppOnlyVpnPocStatus, getMobileConnection, importAppOnlyVpnProfile, openAppOnlyTmuxWebView,
@@ -29,10 +30,10 @@ export default function MobileAppOnlyVpnPocPage(): ReactElement {
   const navigate = useNavigate();
   const [available, setAvailable] = useState(false);
   const [status, setStatus] = useState<Record<string, unknown> | null>(null);
-  const [address, setAddress] = useState("10.15.53.70");
+  const [address, setAddress] = useState(BRIDGE_GLOBAL_MAC_HOST);
   const [port, setPort] = useState("17310");
   const [path, setPath] = useState("/healthz");
-  const [webAddress, setWebAddress] = useState("10.15.53.70");
+  const [webAddress, setWebAddress] = useState(BRIDGE_GLOBAL_MAC_HOST);
   const [webPort, setWebPort] = useState("5173");
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);

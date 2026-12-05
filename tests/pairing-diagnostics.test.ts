@@ -57,6 +57,60 @@ describe("pairing failure diagnostics", () => {
     } finally { db.close(); }
   });
 
+  it("renews the browser Cookie and server authorization for 30 days after each visit", async () => {
+    const db = new StateDatabase(":memory:");
+    let now = Date.parse("2026-10-27T08:00:00Z");
+    const auth = new WebPairingAuth({ db, now: () => now });
+    const browser = pair(auth);
+    const browserId = auth.currentDeviceId(request(`bridge_session=${browser}`))!;
+    const app = auth.claimMobilePairing(request(), auth.startPairing().code);
+    const server = new DashboardServer({ db, auth, host: "127.0.0.1", port: 0, modes: [] });
+    try {
+      const url = await server.start();
+      const headers = { Cookie: `bridge_session=${browser}` };
+      now += 5 * DAY + 1234;
+      const checked = await fetch(url + "/api/auth/status", { headers });
+      const expiry = new Date(Math.ceil(now / 1000) * 1000 + 30 * DAY).toISOString();
+      expect(await checked.json()).toMatchObject({ authenticated: true, diagnostics: { sessionExpiresAt: expiry } });
+      expect(db.listWebAuthSessions().find((item) => item.sessionId === browserId)!.expiresAt).toBe(expiry);
+      expect(checked.headers.get("set-cookie")).toContain("Max-Age=2592001");
+      expect(checked.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Strict");
+
+      const bearer = await fetch(url + "/api/auth/status", { headers: { Authorization: `Bearer ${app.token}` } });
+      expect(bearer.headers.get("set-cookie")).toBeNull();
+      expect(await bearer.json()).toMatchObject({ authenticated: true, diagnostics: { sessionExpiresAt: app.expiresAt } });
+
+      now += 29 * DAY;
+      const ordinary = await fetch(url + "/api/session", { headers });
+      expect(ordinary.status).toBe(200);
+      const renewedExpiry = new Date(Math.ceil(now / 1000) * 1000 + 30 * DAY).toISOString();
+      expect(ordinary.headers.get("set-cookie")).toContain("Max-Age=2592001");
+      expect(db.listWebAuthSessions().find((item) => item.sessionId === browserId)!.expiresAt).toBe(renewedExpiry);
+
+      now += 31 * DAY;
+      const expired = await fetch(url + "/api/auth/status", { headers });
+      expect(expired.headers.get("set-cookie")).toBeNull();
+      expect(await expired.json()).toMatchObject({ authenticated: false, diagnostics: { reason: "session_expired" } });
+      expect(db.listWebAuthSessions().find((item) => item.sessionId === browserId)!.expiresAt).toBe(renewedExpiry);
+    } finally { await server.stop(); db.close(); }
+  });
+
+  it("renews an in-memory browser session without turning a bearer token into a Cookie", () => {
+    let now = Date.parse("2026-10-27T08:00:00Z");
+    const auth = new WebPairingAuth({ now: () => now });
+    const token = pair(auth);
+    const browser = request(`bridge_session=${token}`);
+    now += DAY;
+    const outgoing = response();
+    const expiresAt = auth.refreshSessionCookie(browser, outgoing.value);
+    expect(expiresAt).toBe(new Date(now + 30 * DAY).toISOString());
+    expect(auth.status(browser).diagnostics.sessionExpiresAt).toBe(expiresAt);
+    expect(outgoing.headers["set-cookie"]).toContain("Max-Age=2592000");
+    const bearer = request(`bridge_session=${token}`);
+    bearer.headers.authorization = `Bearer ${token}`;
+    expect(auth.refreshSessionCookie(bearer, response().value)).toBeNull();
+  });
+
   it("keeps the diagnostic installation identity across auth restarts and separates databases", () => {
     const db = new StateDatabase(":memory:");
     const other = new StateDatabase(":memory:");
@@ -68,7 +122,7 @@ describe("pairing failure diagnostics", () => {
     } finally { db.close(); other.close(); }
   });
 
-  it("synchronizes the phone Cookie after an admin extends that phone, without extending authorization on access", async () => {
+  it("synchronizes the phone Cookie without shortening an admin extension", async () => {
     const db = new StateDatabase(":memory:");
     let now = Date.parse("2026-10-27T08:00:00Z");
     const auth = new WebPairingAuth({ db, now: () => now });

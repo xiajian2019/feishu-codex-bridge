@@ -84,11 +84,23 @@ function parseSessionFileForward(value: unknown): SessionFileForwardRequest | nu
         : [];
     })
     : [];
+  const shared = candidate.sharedSpaceMessageId;
+  const sharedMany = candidate.sharedSpaceMessageIds;
+  const hasShared = shared !== undefined || sharedMany !== undefined;
+  if (hasShared && ((shared !== undefined && (typeof shared !== "string" || !/^[0-9a-f-]{36}$/i.test(shared)))
+    || (sharedMany !== undefined && (!Array.isArray(sharedMany) || !sharedMany.length || new Set(sharedMany).size !== sharedMany.length
+      || sharedMany.some((id) => typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id))))
+    || (shared !== undefined && sharedMany !== undefined)
+    || typeof candidate.scope !== "string" || !candidate.scope || candidate.scope.length > 600
+    || !Number.isSafeInteger(candidate.sessionCreatedAt))) return null;
   return {
     id: candidate.id,
     sessionId: candidate.sessionId,
     text: candidate.text,
     ...(images.length > 0 ? { images } : {}),
+    ...(typeof shared === "string" ? { sharedSpaceMessageId: shared } : {}),
+    ...(Array.isArray(sharedMany) ? { sharedSpaceMessageIds: sharedMany as string[] } : {}),
+    ...(hasShared ? { scope: candidate.scope as string, sessionCreatedAt: candidate.sessionCreatedAt as number } : {}),
   };
 }
 
@@ -524,9 +536,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     const forward = parseSessionFileForward(state?.sessionFileForward);
     if (!forward) return;
     setSessionFileForward(forward);
+    if (forward.sharedSpaceMessageId || forward.sharedSpaceMessageIds?.length) {
+      setSelectedId(forward.sessionId);
+      if (isMobile) { setNavigationCollapsed(true); setMobileView("terminal"); }
+    }
     setSessionInspector(null);
     navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
-  }, [location.hash, location.pathname, location.search, location.state, navigate]);
+  }, [isMobile, location.hash, location.pathname, location.search, location.state, navigate, setNavigationCollapsed]);
 
   useLayoutEffect(() => {
     if (!active || mobileView !== "terminal") return;
@@ -590,6 +606,10 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     sessionsRequestRef.current = { controller, promise };
     return promise;
   }, [cancelSessionsRequest]);
+
+  useEffect(() => {
+    if (active && (sessionFileForward?.sharedSpaceMessageId || sessionFileForward?.sharedSpaceMessageIds?.length)) void loadSessions(true);
+  }, [active, loadSessions, sessionFileForward?.id, sessionFileForward?.sharedSpaceMessageId, sessionFileForward?.sharedSpaceMessageIds]);
 
   const loadResurrectStatus = useCallback(async (): Promise<void> => {
     try {
@@ -1786,6 +1806,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   };
 
   const sendTerminalShortcut = async (shortcut: TerminalShortcut): Promise<SubmissionResult> => {
+    switch (shortcut) {
+      case "codex-up": return sendTerminalSequence("\u001b[A");
+      case "codex-down": return sendTerminalSequence("\u001b[B");
+      case "codex-left": return sendTerminalSequence("\u001b[D");
+      case "codex-right": return sendTerminalSequence("\u001b[C");
+    }
+
     const transport = terminalTransportRef.current;
     if (!selectedSession || !transport?.isOpen()) {
       setToast({ message: "The terminal connection is closed.", isError: true });
@@ -1826,6 +1853,11 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
       setToast({ message: "The terminal connection is closed.", isError: true });
       return { ok: false, message: "The terminal connection is closed." };
     }
+    const arrowMatch = /^\u001b(?:\[|O)([ABCD])$/.exec(sequence);
+    const applicationCursorKeys = terminalInstanceRef.current?.modes.applicationCursorKeysMode === true;
+    const terminalSequence = arrowMatch
+      ? `\u001b${applicationCursorKeys ? "O" : "["}${arrowMatch[1]}`
+      : sequence;
     const requestId = ["sequence", Date.now(), Math.random()].join("-");
     const result = await new Promise<SubmissionResult>((resolve) => {
       const timeout = window.setTimeout(() => {
@@ -1838,7 +1870,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         resolve(response);
       });
       try {
-        if (!transport.send({ type: "sequence", requestId, data: sequence })) throw new Error("The terminal connection is closed.");
+        if (!transport.send({ type: "sequence", requestId, data: terminalSequence })) throw new Error("The terminal connection is closed.");
       } catch (error) {
         submissionWaitersRef.current.delete(requestId);
         window.clearTimeout(timeout);
@@ -2260,7 +2292,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
               aria-label="筛选 session"
               placeholder="Filter sessions"
               value={search}
-              onChange={(event) => { setSearch(event.target.value); setSelectedId(null); setTerminalInputEnabled(false); }}
+              onChange={(event) => setSearch(event.target.value)}
             />
           </label>
           <div ref={sessionListRef} className="dashboard-session-list" aria-live="polite">

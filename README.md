@@ -17,6 +17,7 @@
 | Codex History | 搜索不同 Codex home 的会话；当前列表优先只读查询 Codex state SQLite，找不到兼容数据表时回退 app-server，详情通过 app-server 读取。普通续聊使用 Codex SDK，交互审批模式使用 app-server。 |
 | 本机 Demo | 从统一目录发现并打开 Bridge 主机上运行的本地模型/实验 Demo；入口通过 Bridge 代理，不要求手机直连 Demo 的 Python 端口。 |
 | 上传下载 | 系统管理 → 上传下载，支持多选上传、进度、取消和同名自动编号；也可提交链接，由 Mac 通过配置的 VPN/HTTP/SOCKS 代理预览或下载。文件保存到 `~/Downloads`。 |
+| 共享空间 | 已配对设备双向共享文字、链接与附件，离线后恢复同步；支持 WebRTC 直连和独立 TURN 中继配置。详见[共享空间说明](doc/shared-space.md)。 |
 | 设备与运维 | 配对和撤销浏览器设备，查看运行状态；每天凌晨 1 点自动备份 SQLite，也可手动创建、校验和恢复。 |
 
 Tmux Dashboard 默认通过 Composer 给选中的 Codex session 发送消息；需要执行 Shell 命令或操作全屏终端程序时，可以显式开启“终端输入”模式，让 xterm 按键直接进入当前 tmux session。两种输入入口彼此独立。它连接的是 Bridge 主机上的 tmux，不会进入 pane 里可能通过 SSH 登录的另一台机器。

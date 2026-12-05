@@ -7,6 +7,7 @@ import { parseComposerTransferQrPayload } from "./composer-transfer-link.js";
 
 const PAGES = [
   { to: "/tmux-dashboard", label: "Tmux", end: false },
+  { to: "/shared-space", label: "共享空间", end: true },
   { to: "/system-management/apps", label: "App 管理", end: true },
   { to: "/demos", label: "Demo", end: true },
   { to: "/codex-history", label: "Codex 历史", end: true },

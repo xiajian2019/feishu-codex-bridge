@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { normalizeConfiguredBridgeServer, parseMobilePairingInput } from "./mobile-connection.js";
 import {
-  BRIDGE_NETWORK_SETTINGS_EVENT, bridgeOriginForPort, getConfiguredGlobalMacHost,
+  BRIDGE_GLOBAL_MAC_HOST, BRIDGE_NETWORK_SETTINGS_EVENT, bridgeOriginForPort, getConfiguredGlobalMacHost,
   readBridgeNetworkSettings, saveBridgeNetworkSettings, type IosVpnProvider,
 } from "./bridge-global-config.js";
 import { createMobileVpnRetry } from "./mobile-vpn-retry.js";
@@ -229,7 +229,7 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
   }, [editing, mode]);
 
   useEffect(() => {
-    const onVpnReachable = (): void => {
+    const onVpnReadyToRetry = (): void => {
       if (document.visibilityState === "hidden") return;
       if (vpnRetry.onReachable(stateRef.current, editingRef.current)) vpnRecoveryEventsToSkip.current = 2;
     };
@@ -238,12 +238,14 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
     const onOpenVPNConnect = (): void => {
       setVpnMessage("Bridge 不可达，已打开 OpenVPN Connect；请在其中选择已导入的配置并连接。");
     };
-    window.addEventListener("bridge:mobile-vpn-reachable", onVpnReachable);
+    window.addEventListener("bridge:mobile-vpn-reachable", onVpnReadyToRetry);
+    window.addEventListener("bridge:mobile-vpn-connected", onVpnReadyToRetry);
     window.addEventListener("bridge:api-network-unreachable", onApiUnavailable);
     window.addEventListener("bridge:api-reachable", onApiReachable);
     window.addEventListener(MOBILE_OPENVPN_CONNECT_EVENT, onOpenVPNConnect);
     return () => {
-      window.removeEventListener("bridge:mobile-vpn-reachable", onVpnReachable);
+      window.removeEventListener("bridge:mobile-vpn-reachable", onVpnReadyToRetry);
+      window.removeEventListener("bridge:mobile-vpn-connected", onVpnReadyToRetry);
       window.removeEventListener("bridge:api-network-unreachable", onApiUnavailable);
       window.removeEventListener("bridge:api-reachable", onApiReachable);
       window.removeEventListener(MOBILE_OPENVPN_CONNECT_EVENT, onOpenVPNConnect);
@@ -906,7 +908,7 @@ export function MobileAutoVpnSettings({ disabled = false, onApplied = () => {} }
       <label className="mobile-connect-network-field" htmlFor="mobile-global-mac-host">
         <span>全局 IP</span>
         <input id="mobile-global-mac-host" value={globalHost} onChange={(event) => setGlobalHost(event.target.value)}
-          placeholder="例如 10.15.53.70" autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={disabled || busy} />
+          placeholder={`例如 ${BRIDGE_GLOBAL_MAC_HOST}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={disabled || busy} />
         <small>用于私有 Bridge 地址和 SSH 默认主机；修改后无需重新配对。</small>
       </label>
       <label className="mobile-connect-network-field" htmlFor="mobile-bridge-protocol">
@@ -953,7 +955,7 @@ export function MobileAutoVpnSettings({ disabled = false, onApplied = () => {} }
         <span>OpenVPN 配置</span>
         {vpnCapability.profileImport ? <>
           <small>仅通过原生文件选择器导入 .ovpn；配置内容和密钥不会写入网页存储，也不会显示在页面中。</small>
-          <small>首次添加时 iOS 会请求系统 VPN 授权；连接后的设备流量和 DNS 遵循配置及服务器下发的路由。</small>
+          <small>选择“内置 TunnelKit”并保存网络配置、导入配置且通过系统 VPN 授权后，App 启动时会自动检查连接。设备流量和 DNS 遵循配置及服务器下发的路由。</small>
           <button type="button" className="mobile-connect-secondary mobile-connect-network-save" disabled={disabled || busy || vpnProfileBusy}
             onClick={() => { void importVpnProfile(); }}>
             {vpnProfileBusy ? "正在导入…" : "选择并导入 .ovpn"}

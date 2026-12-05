@@ -1,0 +1,105 @@
+.shared-space-page { max-width: 1280px; padding-top: 18px; }
+.shared-space-heading, .shared-space-heading-actions, .shared-space-compose-top, .shared-space-compose-bottom, .shared-space-outbox > div, .shared-space-outbox li, .shared-space-modal-actions { display: flex; align-items: center; gap: 8px; }
+.shared-space-heading { min-height: 36px; margin-bottom: 8px; }
+.shared-space-heading-actions { flex: 0 0 auto; gap: 8px; margin-left: auto; }
+.shared-space-heading button, .shared-space-more, .shared-space-toolbar button, .shared-space-message button, .shared-space-outbox button { min-height: 28px; padding: 3px 7px; font-size: 12px; }
+.shared-space-heading .shared-space-reconnect { display: grid; width: 36px; height: 36px; place-items: center; padding: 0; }
+.shared-space-reconnect svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.shared-space-connection { display: grid; width: 16px; height: 32px; place-items: center; }
+.shared-space-connection-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+.shared-space-connection.is-connected .shared-space-connection-dot { background: var(--accent); }
+.shared-space-connection.is-disconnected .shared-space-connection-dot { background: var(--danger); }
+.shared-space-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.shared-space-hint { min-width: 0; color: var(--muted); font-size: 12px; }
+.shared-space-error, .shared-space-notice { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.shared-space-error { color: var(--danger); }
+.shared-space-notice { color: var(--accent); }
+.shared-space-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 10px; align-items: start; }
+.shared-space-devices, .shared-space-conversation { min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.shared-space-devices { padding: 10px 12px; }
+.shared-space-devices h2 { margin: 0; font-size: 13px; }
+.shared-space-devices ul, .shared-space-outbox ul, .shared-space-selected { padding: 0; list-style: none; }
+.shared-space-devices ul { display: grid; gap: 6px; margin: 9px 0 0; }
+.shared-space-devices li { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.shared-space-device-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-space-dot { width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: #94a3b8; }
+.shared-space-dot.is-online { background: #22a65a; }
+.shared-space-direct { color: #d99b22; font-size: 15px; font-weight: 800; line-height: 1; }
+.shared-space-no-online { display: none; }
+.shared-space-conversation { overflow: hidden; }
+.shared-space-toolbar { display: flex; min-height: 38px; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+.shared-space-toolbar > span { margin-right: auto; color: var(--muted); font-size: 12px; font-weight: 700; }
+.shared-space-message-list { display: grid; gap: 0; max-height: min(58vh, 700px); min-height: 200px; overflow-y: auto; padding: 2px 10px; align-content: start; }
+.shared-space-more { justify-self: center; margin: 6px; }
+.shared-space-empty { display: grid; justify-items: center; align-content: center; gap: 6px; min-height: 190px; color: var(--muted); text-align: center; }
+.shared-space-empty strong { color: var(--ink); }
+.shared-space-message { display: flex; min-width: 0; gap: 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); }
+.shared-space-message:last-child { border-bottom: 0; }
+.shared-space-message.is-selected { background: var(--accent-soft); }
+.shared-space-message-check { display: flex; align-items: flex-start; padding: 6px 2px; }
+.shared-space-message-check input { width: 17px; min-width: 17px; height: 17px; min-height: 17px; padding: 0; margin: 0; accent-color: var(--accent); }
+.shared-space-message-main { flex: 1; min-width: 0; }
+.shared-space-message header { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 7px; row-gap: 2px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.shared-space-message header strong { color: var(--ink); font-size: 12px; }
+.shared-space-message header time, .shared-space-message header small { font-size: 11px; }
+.shared-space-message header time { white-space: nowrap; }
+.shared-space-text { margin: 3px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 13px; line-height: 1.45; }
+.shared-space-text a { color: var(--accent); }
+.shared-space-message-actions { display: inline-flex; justify-content: flex-end; gap: 2px; margin-left: auto; }
+.shared-space-message-actions button { color: var(--muted); border: 0; background: transparent; }
+.shared-space-message-actions button:hover { color: var(--ink); background: var(--paper); }
+:root[data-theme="dark"] .shared-space-message-actions button { border-color: transparent; background: transparent; }
+:root[data-theme="dark"] .shared-space-message-actions button:hover { color: var(--ink); background: var(--paper); }
+.shared-space-attachment { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 4px; }
+.shared-space-attachment-name, .shared-space-selected-name { display: grid; flex: 1; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.shared-space-attachment-name small, .shared-space-selected-name small { color: var(--muted); font-size: 11px; }
+.shared-space-thumbnail, .shared-space-selected-thumbnail { display: grid; flex: 0 0 auto; place-items: center; overflow: hidden; padding: 0 !important; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); }
+.shared-space-thumbnail { width: 100px; height: 74px; }
+.shared-space-selected-thumbnail { width: 56px; height: 48px; }
+.shared-space-thumbnail img, .shared-space-selected-thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.shared-space-thumbnail span { padding: 4px; color: var(--muted); font-size: 11px; font-weight: 400; }
+.shared-space-file-icon { display: grid; width: 42px; height: 42px; flex: 0 0 42px; place-items: center; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 20px; }
+.shared-space-outbox { padding: 8px 10px; border-top: 1px solid var(--line); background: var(--paper); }
+.shared-space-outbox ul { display: grid; gap: 6px; margin: 8px 0 0; }
+.shared-space-outbox > div, .shared-space-outbox li { justify-content: space-between; }
+.shared-space-outbox li span { min-width: 0; overflow-wrap: anywhere; }
+.shared-space-compose { display: grid; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+.shared-space-compose-top, .shared-space-compose-bottom { justify-content: space-between; flex-wrap: wrap; }
+.shared-space-compose-top label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; }
+.shared-space-compose select { min-height: 34px; max-width: min(280px, 56vw); padding: 5px 8px; }
+.shared-space-file-picker { min-height: 34px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.shared-space-file-picker:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.shared-space-file-picker input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.shared-space-compose textarea { width: 100%; min-height: 64px; font-size: 16px; }
+.shared-space-selected { display: grid; gap: 6px; margin: 0; }
+.shared-space-selected li { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.shared-space-selected li > button:last-of-type { min-height: 32px; padding: 2px 9px; }
+.shared-space-compose-bottom small { color: var(--muted); font-size: 11px; }
+.shared-space-modal-backdrop, .shared-space-image-backdrop { position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; padding: 16px; background: #000a; }
+.shared-space-modal { width: min(440px, 100%); padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); box-shadow: 0 18px 45px #0004; }
+.shared-space-modal h2 { margin: 0; font-size: 18px; }
+.shared-space-modal p { color: var(--muted); }
+.shared-space-modal label { display: grid; gap: 6px; font-weight: 700; }
+.shared-space-modal-actions { justify-content: flex-end; margin-top: 16px; }
+.shared-space-image-backdrop { z-index: 1300; }
+.shared-space-image-dialog { display: flex; width: min(1000px, 100%); max-height: 92dvh; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.shared-space-image-dialog header { display: flex; align-items: center; gap: 10px; }
+.shared-space-image-dialog header span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-space-image-dialog header button { min-width: 36px; min-height: 36px; padding: 0; font-size: 20px; }
+.shared-space-image-dialog img { min-height: 0; max-width: 100%; max-height: calc(92dvh - 68px); align-self: center; object-fit: contain; }
+@media (max-width: 700px) {
+  .shared-space-page { padding-top: 10px; }
+  .shared-space-layout { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .shared-space-devices { display: flex; align-items: baseline; gap: 10px; padding: 8px 10px; }
+  .shared-space-devices h2 { flex: 0 0 auto; }
+  .shared-space-devices ul { display: flex; min-width: 0; flex-wrap: wrap; gap: 5px 12px; margin: 0; }
+  .shared-space-devices li.is-offline { display: none; }
+  .shared-space-no-online { display: block; margin: 0; font-size: 12px; }
+  .shared-space-message-list { max-height: 48vh; min-height: 160px; padding: 2px 8px; }
+  .shared-space-message header time { margin-left: 0; }
+  .shared-space-message:not(.is-mine) .shared-space-delivery { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .shared-space-toolbar button, .shared-space-message button { min-height: 32px; }
+  .shared-space-compose-top label { font-size: 12px; }
+  .shared-space-compose select { font-size: 16px; }
+  .shared-space-compose-bottom > button { min-height: 34px; padding: 5px 12px; }
+}

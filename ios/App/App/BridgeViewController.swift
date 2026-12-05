@@ -112,10 +112,6 @@ class BridgeViewController: CAPBridgeViewController {
 #if BRIDGE_TUNNELKIT
         let autoVpnPlugin = BridgeAutoVpnPlugin()
         bridge?.registerPluginInstance(autoVpnPlugin)
-        // Startup checks are deliberately conservative: if iOS cannot provide
-        // a current SSID, the coordinator returns a manual-confirmation state
-        // and does not start or stop any VPN.
-        autoVpnPlugin.startAutomaticCheck()
 #endif
     }
 
@@ -129,6 +125,10 @@ class BridgeViewController: CAPBridgeViewController {
                                                name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillHide),
                                                name: UIResponder.keyboardWillHideNotification, object: nil)
+#if BRIDGE_TUNNELKIT
+        NotificationCenter.default.addObserver(self, selector: #selector(bridgeVpnDidConnect),
+                                               name: BridgeAutoVpnCoordinator.didConnectNotification, object: nil)
+#endif
     }
 
     deinit {
@@ -149,6 +149,13 @@ class BridgeViewController: CAPBridgeViewController {
         bridgeMotionPlugin?.setAppActive(false)
     }
 
+#if BRIDGE_TUNNELKIT
+    @objc private func bridgeVpnDidConnect() {
+        // VPN connectivity does not prove Bridge is reachable; the page will
+        // perform its normal authenticated check before restoring the view.
+        bridge?.triggerWindowJSEvent(eventName: "bridge:mobile-vpn-connected")
+    }
+#endif
     @objc private func keyboardFrameChanged(_ notification: Notification) {
         guard let window = view.window,
               let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }

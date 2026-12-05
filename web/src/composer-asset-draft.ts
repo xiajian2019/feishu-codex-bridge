@@ -2,6 +2,7 @@ import type { Attachment, CreateAttachment } from "@assistant-ui/react";
 import { appendComposerTransferText } from "./composer-transfer-text.js";
 import { composerAssetAttachment, composerAssetFromAttachment, type ComposerAssetAdoption, type ComposerAssetReference } from "./composer-asset-client.js";
 import { getLocalDraftScope } from "./local-draft-scope.js";
+import { sharedSpaceComposerFromAttachment } from "./shared-space-composer.js";
 import { loadDraftMetadata, saveDraftMetadata, type DraftAttachment } from "./tmux-draft-store.js";
 
 export interface AssetDraftComposer {
@@ -14,6 +15,8 @@ export function serializeComposerDraftAttachments(attachments: readonly Attachme
   return attachments.flatMap((attachment) => {
     const remote = composerAssetFromAttachment(attachment);
     if (remote) return [{ id: attachment.id, name: remote.name, contentType: remote.contentType, size: remote.sizeBytes, lastModified: 0, remote }];
+    const shared = sharedSpaceComposerFromAttachment(attachment);
+    if (shared) return [{ id: attachment.id, name: shared.name, contentType: shared.contentType, size: shared.sizeBytes, lastModified: 0, shared }];
     if (attachment.status.type === "complete" || !attachment.file) return [];
     return [{ id: attachment.id, name: attachment.name, contentType: attachment.contentType ?? "application/octet-stream", size: attachment.file.size, lastModified: attachment.file.lastModified }];
   });
