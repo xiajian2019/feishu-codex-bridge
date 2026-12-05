@@ -97,6 +97,35 @@ describe("WebPairingAuth", () => {
     } finally { touch.mockRestore(); db.close(); }
   });
 
+  it("does not renew a replaced, expired, revoked, or longer database session", () => {
+    const now = Date.parse("2026-10-27T08:00:00Z");
+    const db = new StateDatabase(":memory:");
+    const auth = new WebPairingAuth({ db, now: () => now });
+    try {
+      const remote = fakeRequest("203.0.113.20");
+      auth.claimPairing(remote, auth.startPairing().code);
+      const session = db.listWebAuthSessions()[0]!;
+      const proposed = new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const later = new Date(now + 365 * 24 * 60 * 60 * 1000).toISOString();
+      db.updateWebAuthSessionExpiry(session.sessionId, later);
+      db.renewWebAuthSessionExpiry(session.sessionId, session.tokenHash, new Date(now).toISOString(), proposed);
+      expect(db.listWebAuthSessions()[0]!.expiresAt).toBe(later);
+
+      const soon = new Date(now + 1000).toISOString();
+      db.updateWebAuthSessionExpiry(session.sessionId, soon);
+      db.renewWebAuthSessionExpiry(session.sessionId, "replaced-token-hash", new Date(now).toISOString(), proposed);
+      expect(db.listWebAuthSessions()[0]!.expiresAt).toBe(soon);
+      const expired = new Date(now - 1000).toISOString();
+      db.updateWebAuthSessionExpiry(session.sessionId, expired);
+      db.renewWebAuthSessionExpiry(session.sessionId, session.tokenHash, new Date(now).toISOString(), proposed);
+      expect(db.listWebAuthSessions()[0]!.expiresAt).toBe(expired);
+      db.updateWebAuthSessionExpiry(session.sessionId, soon);
+      db.revokeWebAuthSession(session.sessionId, new Date(now).toISOString());
+      db.renewWebAuthSessionExpiry(session.sessionId, session.tokenHash, new Date(now).toISOString(), proposed);
+      expect(db.listWebAuthSessions()[0]!.expiresAt).toBe(soon);
+    } finally { db.close(); }
+  });
+
   it("pairs a non-local device and restores its session after restart", async () => {
     const directory = await mkdtemp(join(tmpdir(), "bridge-web-auth-"));
     temporaryDirectories.push(directory);

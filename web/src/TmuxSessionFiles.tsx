@@ -38,6 +38,7 @@ type FilePreview =
   | { name: string; relativePath: string; size: number; type: "markdown" | "text"; text: string };
 
 type SessionFileAction = "view" | "download" | "copy" | "forward";
+type SessionFileToolbarAction = "back" | "refresh" | "upload";
 
 interface SessionFileMarkdownLinkContextValue {
   sessionId: string;
@@ -47,6 +48,16 @@ interface SessionFileMarkdownLinkContextValue {
 }
 
 const SESSION_FILE_MARKDOWN_LINK_CONTEXT = createContext<SessionFileMarkdownLinkContextValue | null>(null);
+
+function SessionFileToolbarIcon({ action }: { action: SessionFileToolbarAction }): ReactElement {
+  if (action === "back") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7M8 12h12" /></svg>;
+  }
+  if (action === "refresh") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v4h-4M4 17v-4h4" /><path d="M5.5 10a7 7 0 0 1 12-2L20 11M4 13l2.5 3a7 7 0 0 0 12-2" /></svg>;
+  }
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L8 8m4-4 4 4M4 16.5v3h16v-3" /></svg>;
+}
 
 function SessionFileActionIcon({ action }: { action: SessionFileAction }): ReactElement {
   if (action === "view") {
@@ -606,55 +617,61 @@ export function TmuxSessionFiles(): ReactElement {
   return (
     <main className={`tmux-files-page${navigationCollapsed ? " is-navigation-collapsed" : ""}`}>
       <header className="tmux-files-header">
+        <button className="tmux-files-back" type="button" onClick={goBackToSession} aria-label="返回 Session" title="返回 Session">
+          <SessionFileToolbarIcon action="back" />
+        </button>
         <div className="tmux-files-title">
           <h1>{currentDirectoryName}</h1>
           <p title={currentDirectoryPath}>{currentDirectoryPath}</p>
         </div>
-        <button className="tmux-files-back" type="button" onClick={goBackToSession}>返回 <span>Session</span></button>
-      </header>
-
-      <section className="tmux-files-body" aria-label="Session 文件管理器">
-        <div className="tmux-files-location">
-          <div className="tmux-files-location-bar">
-            <nav aria-label="文件路径">
-              <button type="button" onClick={() => navigateToPath("")} title={listing?.root ?? "Session root"}>Session 根目录</button>
+        {breadcrumbSegments.length > 0 ? (
+          <nav className="tmux-files-path" aria-label="文件路径">
+            <button className="tmux-files-root" type="button" onClick={() => navigateToPath("")} aria-label="返回 Session 根目录" title={listing?.root ? `Session 根目录：${listing.root}` : "Session 根目录"}>
+              <span>Session </span>根目录
+            </button>
+            <div className="tmux-files-crumbs">
               {breadcrumbSegments.map((segment, index) => {
                 const path = breadcrumbSegments.slice(0, index + 1).join("/");
                 return (
                   <span className="tmux-files-crumb" key={path}>
                     <span aria-hidden="true">/</span>
-                    <button type="button" onClick={() => navigateToPath(path)}>{segment}</button>
+                    <button type="button" onClick={() => navigateToPath(path)} aria-current={index === breadcrumbSegments.length - 1 ? "page" : undefined}>{segment}</button>
                   </span>
                 );
               })}
-            </nav>
-            <div className="tmux-files-actions">
-              <button type="button" onClick={refresh} disabled={loading || Boolean(uploading)}>刷新</button>
-              <button className="is-upload" type="button" onClick={() => uploadInputRef.current?.click()} disabled={loading || Boolean(uploading) || !listing}>
-                {uploading ? "上传中…" : "上传"}
-              </button>
-              <input ref={uploadInputRef} type="file" multiple hidden onChange={(event) => void uploadFiles(event.currentTarget.files ?? [])} />
             </div>
-          </div>
-          <label className="tmux-files-search">
-            <span aria-hidden="true">⌕</span>
-            <input
-              type="search"
-              value={filenameQuery}
-              onChange={(event) => setFilenameQuery(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  void navigateFromPathInput();
-                }
-              }}
-              placeholder="按文件名检索，输入相对路径后回车"
-              aria-label="按文件名检索或输入相对路径跳转"
-              disabled={pathNavigationBusy}
-            />
-            {filenameQuery ? <span className="tmux-files-search-count">{visibleEntries.length} 项</span> : null}
-          </label>
+          </nav>
+        ) : null}
+        <div className="tmux-files-actions">
+          <button type="button" onClick={refresh} disabled={loading || Boolean(uploading)} aria-label="刷新目录" title="刷新目录">
+            <SessionFileToolbarIcon action="refresh" />
+          </button>
+          <button className="is-upload" type="button" onClick={() => uploadInputRef.current?.click()} disabled={loading || Boolean(uploading) || !listing} aria-label={uploading ? "上传中" : "上传文件"} title={uploading ? "上传中" : "上传文件"}>
+            <SessionFileToolbarIcon action="upload" />
+          </button>
+          <input ref={uploadInputRef} type="file" multiple hidden onChange={(event) => void uploadFiles(event.currentTarget.files ?? [])} />
         </div>
+      </header>
+
+      <section className="tmux-files-body" aria-label="Session 文件管理器">
+        <label className="tmux-files-search">
+          <span aria-hidden="true">⌕</span>
+          <input
+            type="search"
+            value={filenameQuery}
+            onChange={(event) => setFilenameQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void navigateFromPathInput();
+              }
+            }}
+            placeholder="按文件名检索，输入相对路径后回车"
+            aria-label="按文件名检索或输入相对路径跳转"
+            disabled={pathNavigationBusy}
+          />
+          {filenameQuery ? <span className="tmux-files-search-count">{visibleEntries.length} 项</span> : null}
+        </label>
 
         {error ? <div className="tmux-files-message is-error" role="alert">{error}</div> : null}
         {notice ? <div className="tmux-files-message" role="status">{notice}</div> : null}

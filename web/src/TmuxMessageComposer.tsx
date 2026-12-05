@@ -9,7 +9,7 @@ import {
   type ChatModelAdapter,
   type ThreadUserMessage,
 } from "@assistant-ui/react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactElement } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 
 import {
@@ -40,43 +40,35 @@ import {
   type DraftAttachment,
 } from "./tmux-draft-store.js";
 import { readCodexSkillCache, writeCodexSkillCache } from "./skill-cache.js";
-import { getLocalDraftScope } from "./local-draft-scope.js";
+import { getLocalDraftScope, LOCAL_DRAFT_SCOPE_EVENT, LOCAL_DRAFT_SCOPE_WILL_CHANGE_EVENT } from "./local-draft-scope.js";
 import { isMobileApp, shareMobileBlob } from "./mobile-runtime.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import { uploadFileInChunks, type DownloadUploadPhase, type UploadMetric } from "./download-upload.js";
 import { imageSwipeDirection } from "./composer-image-swipe.js";
+import { ComposerTransferReceiver } from "./ComposerTransferReceiver.js";
+import { appendComposerTransferText } from "./composer-transfer-text.js";
+import { prepareSharedSpaceComposerImport, sharedSpaceComposerAttachment, sharedSpaceComposerFromAttachment, type SharedSpaceComposerReference } from "./shared-space-composer.js";
+import { readSharedAttachment, resolveSharedComposerAttachments } from "./shared-space-api.js";
+import { TmuxDirectionPad } from "./TmuxDirectionPad.js";
+import { ComposerAssetRequestError, acknowledgeComposerAdoption, adoptComposerTransfer, composerAssetAttachment, composerAssetFromAttachment, pendingComposerAdoptions, readComposerAsset, releaseComposerAsset, resolveComposerAssets, supportsComposerAssets, touchComposerAssets, type ComposerAssetAdoption, type ComposerAssetReference } from "./composer-asset-client.js";
+import { applyComposerAssetAdoption, serializeComposerDraftAttachments } from "./composer-asset-draft.js";
+import { shouldAcceptComposerDraftSnapshot } from "./tmux-draft-snapshot-guard.js";
+import { createComposerImeGuard } from "./composer-ime.js";
 
 const TmuxShortcutPalette = lazy(() => import("./TmuxShortcutPalette.js").then((module) => ({ default: module.TmuxShortcutPalette })));
 
 const API_ROOT = "/tmux-dashboard/api";
-
-function macComposerTerminalShortcut(event: KeyboardEvent, composerEmpty: boolean): TerminalShortcut | null {
-  if (
-    typeof navigator === "undefined"
-    || !navigator.platform.toLowerCase().startsWith("mac")
-    || event.isComposing
-    || event.metaKey
-    || event.altKey
-    || event.shiftKey
-  ) return null;
-
-  if (event.ctrlKey) {
-    const key = event.key.toLowerCase();
-    if (key === "c") return "codex-interrupt";
-    if (!composerEmpty) return null;
-    if (key === "l") return "ctrl-l";
-    if (key === "r") return "ctrl-r";
-    return null;
-  }
-
-  if (!composerEmpty) return null;
-  switch (event.key) {
-    case "Escape": return "codex-escape";
-    case "ArrowUp": return "codex-up";
-    case "ArrowDown": return "codex-down";
-    case "Enter": return "codex-enter";
-    default: return null;
-  }
+type HotDraftRecovery = { callbacks: Set<() => void>; timer: number };
+const hotDraftRecovery: HotDraftRecovery = import.meta.hot?.data.hotDraftRecovery ?? { callbacks: new Set(), timer: 0 };
+if (import.meta.hot) {
+  const hot = import.meta.hot;
+  hot.data.hotDraftRecovery = hotDraftRecovery;
+  const afterUpdate = (): void => {
+    window.clearTimeout(hotDraftRecovery.timer);
+    hotDraftRecovery.timer = window.setTimeout(() => { for (const callback of hotDraftRecovery.callbacks) callback(); }, 250);
+  };
+  hot.on("vite:afterUpdate", afterUpdate);
+  hot.dispose(() => hot.off("vite:afterUpdate", afterUpdate));
 }
 
 function isCodexSkillTrigger(event: KeyboardEvent): boolean {
@@ -134,7 +126,7 @@ async function fetchSessionCodexSkills(
 export type ComposerSubmissionResult = { ok: boolean; message?: string };
 export type { TerminalShortcut };
 export type SessionFileForwardImage = { name: string; url: string };
-export type SessionFileForwardRequest = { id: string; sessionId: string; text: string; images?: SessionFileForwardImage[] };
+export type SessionFileForwardRequest = { id: string; sessionId: string; text: string; images?: SessionFileForwardImage[]; sharedSpaceMessageId?: string; sharedSpaceMessageIds?: string[]; sessionCreatedAt?: number; scope?: string };
 
 type TmuxMessageComposerProps = {
   sessionId: string | null;
@@ -273,14 +265,68 @@ function ImagePreview({ file, onOpen }: { file: File; onOpen: () => void }): Rea
   );
 }
 
-function ImageLightbox({ file, position, total, onNavigate, onClose }: {
-  file: File;
+type ComposerPreviewAsset = ComposerAssetReference | SharedSpaceComposerReference;
+type ComposerPreviewItem = { id: string; name: string; file?: File; asset?: ComposerPreviewAsset };
+function previewAssetId(asset: ComposerPreviewAsset): string { return "messageId" in asset ? asset.messageId : asset.assetId; }
+async function readPreviewAsset(asset: ComposerPreviewAsset, sessionId: string, signal: AbortSignal, thumbnail = false): Promise<Blob | null> {
+  if ("messageId" in asset) {
+    const scope = getLocalDraftScope();
+    if (!scope) throw new Error("设备授权已变化。");
+    const blob = await readSharedAttachment(scope, asset.messageId, signal);
+    return new Blob([blob], { type: asset.contentType });
+  }
+  return readComposerAsset(sessionId, asset.sessionCreatedAt, asset.assetId, signal, thumbnail);
+}
+
+function RemoteImagePreview({ asset, sessionId, onOpen }: { asset: ComposerPreviewAsset; sessionId: string; onOpen: () => void }): ReactElement {
+  const [preview, setPreview] = useState<{ id: string; url: string } | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const assetId = previewAssetId(asset);
+  useEffect(() => {
+    const controller = new AbortController();
+    let url = "";
+    setPreview(null);
+    setUnavailable(false);
+    const timer = window.setTimeout(() => {
+      void readPreviewAsset(asset, sessionId, controller.signal, true).then((blob) => {
+        if (controller.signal.aborted || !blob) return;
+        url = URL.createObjectURL(blob);
+        setPreview({ id: assetId, url });
+      }).catch(() => { if (!controller.signal.aborted) setUnavailable(true); });
+    }, 0);
+    return () => { window.clearTimeout(timer); controller.abort(); if (url) URL.revokeObjectURL(url); };
+  }, [assetId, asset.sessionCreatedAt, sessionId]);
+  return <button className="dashboard-composer-image-preview" type="button" aria-label={"Preview " + asset.name} title={unavailable ? "图片暂不可用，点击重试" : "点击放大预览"} onClick={onOpen}>
+    {preview?.id === assetId ? <img src={preview.url} alt={asset.name} /> : <span>{unavailable ? "不可用" : "IMG"}</span>}
+  </button>;
+}
+
+function ImageLightbox({ source, sessionId, position, total, onNavigate, onClose }: {
+  source: ComposerPreviewItem;
+  sessionId: string | null;
   position: number;
   total: number;
   onNavigate: (direction: -1 | 1) => void;
   onClose: () => void;
 }): ReactElement {
   useMobileBack(true, onClose, 500);
+  const [remoteFile, setRemoteFile] = useState<{ id: string; file: File } | null>(null);
+  const [remoteError, setRemoteError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    setRemoteFile(null);
+    setRemoteError("");
+    const timer = window.setTimeout(() => {
+      if (source.asset && sessionId) {
+        const asset = source.asset;
+        void readPreviewAsset(asset, sessionId, controller.signal).then((blob) => {
+          if (!controller.signal.aborted && blob) setRemoteFile({ id: previewAssetId(asset), file: new File([blob], asset.name, { type: asset.contentType || blob.type }) });
+        }).catch((error: unknown) => { if (!controller.signal.aborted) setRemoteError(error instanceof Error ? `图片暂不可用：${error.message}` : "图片暂不可用。"); });
+      }
+    }, 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [source.id, source.asset && previewAssetId(source.asset), source.asset?.sessionCreatedAt, sessionId]);
+  const file = source.file ?? (remoteFile && source.asset && remoteFile.id === previewAssetId(source.asset) ? remoteFile.file : null);
   const previewUrl = useFileObjectUrl(file);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -293,7 +339,7 @@ function ImageLightbox({ file, position, total, onNavigate, onClose }: {
 
   useEffect(() => {
     if (contentRef.current) contentRef.current.scrollTop = 0;
-  }, [file]);
+  }, [source.id]);
 
   useEffect(() => {
     const previousFocus = document.activeElement;
@@ -329,7 +375,7 @@ function ImageLightbox({ file, position, total, onNavigate, onClose }: {
       className="dashboard-image-lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label={"Preview " + file.name}
+      aria-label={"Preview " + source.name}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -371,11 +417,11 @@ function ImageLightbox({ file, position, total, onNavigate, onClose }: {
         {previewUrl ? (
           <img
             src={previewUrl}
-            alt={file.name}
-            onLoad={(event) => logImagePreviewResult("lightbox-loaded", file, event.currentTarget)}
-            onError={(event) => logImagePreviewResult("lightbox-failed", file, event.currentTarget)}
+            alt={source.name}
+            onLoad={(event) => { if (file) logImagePreviewResult("lightbox-loaded", file, event.currentTarget); }}
+            onError={(event) => { if (file) logImagePreviewResult("lightbox-failed", file, event.currentTarget); }}
           />
-        ) : <span>图片加载中…</span>}
+        ) : <span>{remoteError || "图片加载中…"}</span>}
       </div>
     </div>,
     document.body,
@@ -397,16 +443,23 @@ function downloadDebugLog(file: File): void | Promise<void> {
 
 type ComposerFieldsProps = TmuxMessageComposerProps & {
   preparing: boolean;
+  assetResolving: boolean;
   attachmentProgress: Readonly<Record<string, AttachmentUploadProgress>>;
   onSendStart: () => void;
+  onImportAssets: (adoption: ComposerAssetAdoption) => Promise<void>;
+  onDraftUserAction: () => void;
 };
 
-function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, disabled, sendDisabled, sending, placeholder, preparing, attachmentProgress, onSendStart, onSubmit, onSubmitCommand, onAttachmentError, onOpenFiles, onTerminalShortcut, onTerminalSequence, onScrollToTop, onScrollToBottom, onExportScrollDiagnostics }: ComposerFieldsProps): ReactElement {
+function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, disabled, sendDisabled, sending, placeholder, preparing, assetResolving, attachmentProgress, onSendStart, onSubmit, onSubmitCommand, onAttachmentError, onOpenFiles, onTerminalShortcut, onTerminalSequence, onScrollToTop, onScrollToBottom, onExportScrollDiagnostics, onImportAssets, onDraftUserAction }: ComposerFieldsProps): ReactElement {
   const aui = useAui();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [directionPadOpen, setDirectionPadOpen] = useState(false);
   const [shortcutCategory, setShortcutCategory] = useState<ShortcutCategory>("favorites");
   const [shortcutStore, setShortcutStore] = useState<ShortcutStore>(() => readShortcutConfigCache() ?? { groups: [], shortcuts: [] });
-  const [preview, setPreview] = useState<{ items: { id: string; file: File }[]; position: number } | null>(null);
+  const [preview, setPreview] = useState<{ items: ComposerPreviewItem[]; position: number } | null>(null);
+  const [phoneTransferOpen, setPhoneTransferOpen] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [addingDroppedFiles, setAddingDroppedFiles] = useState(false);
   useEffect(() => setPreview(null), [sessionId]);
   const [codexSkills, setCodexSkills] = useState<CodexSkillOption[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
@@ -414,6 +467,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
   const [skillsPickerOpen, setSkillsPickerOpen] = useState(false);
   useMobileBack(skillsPickerOpen, () => setSkillsPickerOpen(false), 45);
   useMobileBack(shortcutsOpen, () => setShortcutsOpen(false), 61);
+  useMobileBack(directionPadOpen, () => setDirectionPadOpen(false), 60, { escape: false, restoreFocus: false });
   const [skillSearchQuery, setSkillSearchQuery] = useState("");
   const [activeSkillIndex, setActiveSkillIndex] = useState(0);
   const skillsRequestRef = useRef<AbortController | null>(null);
@@ -423,10 +477,14 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
   const [debugLogActive, setDebugLogActive] = useState(() => isDebugLogCaptureActive());
   const [debugLogBusy, setDebugLogBusy] = useState(false);
   const inputDisabled = disabled || sending || preparing || debugLogBusy;
-  const controlsDisabled = disabled || sendDisabled || sending || preparing || debugLogBusy;
+  const controlsDisabled = disabled || sendDisabled || sending || preparing || debugLogBusy || addingDroppedFiles;
   const debugLogControlsDisabled = sending || preparing || debugLogBusy || (disabled && !debugLogActive);
+  useEffect(() => {
+    if (controlsDisabled) setDraggingFiles(false);
+  }, [controlsDisabled]);
   const composerFormRef = useRef<HTMLFormElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const imeGuard = useRef(createComposerImeGuard()).current;
   const skillButtonRef = useRef<HTMLButtonElement | null>(null);
   const skillSearchRef = useRef<HTMLInputElement | null>(null);
   const skillPickerRef = useRef<HTMLDivElement | null>(null);
@@ -851,6 +909,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
   }, [shortcutsOpen]);
 
   const openShortcutPalette = (category: ShortcutCategory): void => {
+    setDirectionPadOpen(false);
     if (shortcutsOpen && shortcutCategory === category) {
       setShortcutsOpen(false);
       return;
@@ -906,8 +965,8 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
 
   const renderComposerAction = (shortcut: ShortcutDefinition): ReactElement | null => {
     const track = (): void => { void handleShortcutUse(shortcut.id); };
-    const terminalAction = (value: string): ReactElement => (
-      <button key={shortcut.id} className={`dashboard-keybar-button is-icon${shortcut.actionKey === "terminal-enter" ? " is-enter" : ""}`} type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={controlsDisabled} onClick={() => { track(); void onTerminalShortcut(value as TerminalShortcut); }}>
+    const terminalAction = (value: string, closePalette = false): ReactElement => (
+      <button key={shortcut.id} className={`dashboard-keybar-button is-icon${shortcut.actionKey === "terminal-enter" ? " is-enter" : ""}`} type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={controlsDisabled} onClick={() => { track(); if (closePalette) setShortcutsOpen(false); void onTerminalShortcut(value as TerminalShortcut); }}>
         {shortcut.actionKey === "terminal-enter"
           ? <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 4v7a4 4 0 0 1-4 4H4m5-5-5 5 5 5" /></svg>
           : shortcut.title}
@@ -916,6 +975,8 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     switch (shortcut.actionKey) {
       case "attachment":
         return <ComposerPrimitive.AddAttachment key={shortcut.id} className="dashboard-keybar-button is-attachment" type="button" multiple disabled={controlsDisabled} onClick={track}>{shortcut.title === "附件" ? "＋" : shortcut.title}</ComposerPrimitive.AddAttachment>;
+      case "phone-transfer":
+        return <button key={shortcut.id} className="dashboard-keybar-button is-phone-transfer" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={!sessionId || controlsDisabled} onClick={() => { track(); setShortcutsOpen(false); setDirectionPadOpen(false); setPhoneTransferOpen(true); }}>{shortcut.title || "手机"}</button>;
       case "skill-picker":
         return <button key={shortcut.id} ref={skillButtonRef} className="dashboard-keybar-button is-skill-picker" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} aria-haspopup="dialog" aria-expanded={skillsPickerOpen} disabled={!sessionId || controlsDisabled} onPointerDown={rememberComposerSelection} onClick={() => { track(); openSkillsPicker(); }}>{shortcut.title || "$"}</button>;
       case "scroll-top":
@@ -934,7 +995,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
       case "terminal-enter":
         return terminalAction(shortcut.value);
       case "terminal-answer":
-        return terminalAction("codex-answer");
+        return terminalAction("codex-answer", true);
       case "terminal-prompt-back":
         return terminalAction("codex-prompt-back");
       case "terminal-warnings":
@@ -955,6 +1016,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
   const skillPickerId = "tmux-skill-picker-" + (sessionId ?? "none").replace(/[^A-Za-z0-9_-]/g, "-");
   const skillPickerListId = skillPickerId + "-list";
   const openSkillsPicker = (triggerRange?: { start: number; end: number }): void => {
+    setDirectionPadOpen(false);
     if (skillsPickerOpen) {
       closeSkillPicker(false);
       return;
@@ -973,11 +1035,39 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     setSkillsPickerOpen(true);
   };
 
+  const handleFileDrag = (event: DragEvent<HTMLFormElement>): void => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = controlsDisabled ? "none" : "copy";
+    if (!controlsDisabled) setDraggingFiles(true);
+  };
+
   return (
     <>
       <ComposerPrimitive.Root
-        className="dashboard-composer"
+        className={"dashboard-composer" + (draggingFiles && !controlsDisabled ? " is-file-dragging" : "")}
         ref={composerFormRef}
+        onDragEnter={handleFileDrag}
+        onDragOver={handleFileDrag}
+        onDragLeave={(event) => {
+          const next = event.relatedTarget;
+          if (!(next instanceof Node) || !event.currentTarget.contains(next)) setDraggingFiles(false);
+        }}
+        onDrop={(event) => {
+          const files = Array.from(event.dataTransfer.files);
+          if (files.length === 0 && !Array.from(event.dataTransfer.types).includes("Files")) return;
+          event.preventDefault();
+          setDraggingFiles(false);
+          if (controlsDisabled || files.length === 0) return;
+          setAddingDroppedFiles(true);
+          void Promise.all(files.map(async (file) => {
+            try {
+              await aui.composer.addAttachment(file);
+            } catch (error) {
+              onAttachmentError(error instanceof Error ? error.message : "添加附件失败。");
+            }
+          })).finally(() => setAddingDroppedFiles(false));
+        }}
         onSubmit={(event: FormEvent<HTMLFormElement>) => {
           if (controlsDisabled) {
             event.preventDefault();
@@ -990,6 +1080,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
           onSendStart();
         }}
       >
+        {draggingFiles && !controlsDisabled ? <span className="dashboard-composer-drop-hint" aria-hidden="true">松开以添加附件</span> : null}
         <div className="dashboard-composer-images" aria-label="Attachments to send">
           <ComposerPrimitive.Attachments>
             {({ attachment }) => {
@@ -997,19 +1088,27 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
               const percent = progress && progress.total > 0
                 ? Math.min(100, Math.floor(progress.bytes / progress.total * 100))
                 : 0;
+              const remote = composerAssetFromAttachment(attachment);
+              const shared = sharedSpaceComposerFromAttachment(attachment);
+              const previewAsset = remote ?? shared;
+              const isImage = attachment.file?.type.startsWith("image/") || previewAsset?.contentType.startsWith("image/");
+              const openPreview = (): void => {
+                const items = aui.composer.getState().attachments.flatMap((item): ComposerPreviewItem[] => {
+                  if (item.file?.type.startsWith("image/")) return [{ id: item.id, name: item.name, file: item.file }];
+                  const asset = composerAssetFromAttachment(item) ?? sharedSpaceComposerFromAttachment(item);
+                  return asset?.contentType.startsWith("image/") ? [{ id: item.id, name: asset.name, asset }] : [];
+                });
+                const position = items.findIndex((item) => item.id === attachment.id);
+                if (position !== -1) setPreview({ items, position });
+              };
               return <AttachmentPrimitive.Root
-                className={"dashboard-composer-image" + (attachment.file?.type.startsWith("image/") ? "" : " is-file")}
+                className={"dashboard-composer-image" + (isImage ? "" : " is-file")}
                 key={attachment.id}
               >
                 {attachment.file?.type.startsWith("image/")
-                  ? <ImagePreview file={attachment.file} onOpen={() => {
-                    const items = aui.composer.getState().attachments.flatMap((item) =>
-                      item.file?.type.startsWith("image/") ? [{ id: item.id, file: item.file }] : [],
-                    );
-                    const position = items.findIndex((item) => item.id === attachment.id);
-                    if (position !== -1) setPreview({ items, position });
-                  }} />
-                  : <span className="dashboard-composer-file-name" title={attachment.name}>{attachment.name}</span>}
+                  ? <ImagePreview file={attachment.file} onOpen={openPreview} />
+                  : previewAsset && isImage && sessionId ? <RemoteImagePreview asset={previewAsset} sessionId={sessionId} onOpen={openPreview} />
+                    : <span className="dashboard-composer-file-name" title={attachment.name}>{attachment.name}</span>}
                 {progress ? <span className="dashboard-composer-upload-progress" role="status" aria-live="polite">
                   <progress max={progress.total || 1} value={Math.min(progress.bytes, progress.total || 1)} aria-label={`${attachment.name} 上传进度`} />
                   <span>{uploadPhaseText(progress.phase)} {percent}%</span>
@@ -1019,6 +1118,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
                   type="button"
                   aria-label={"Remove " + attachment.name}
                   disabled={controlsDisabled}
+                  onClick={() => { onDraftUserAction(); if (remote && sessionId) void releaseComposerAsset(sessionId, remote.sessionCreatedAt, remote.assetId).catch(() => {}); }}
                 >×</AttachmentPrimitive.Remove>
               </AttachmentPrimitive.Root>;
             }}
@@ -1034,11 +1134,18 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             minRows={2}
             maxRows={6}
             disabled={inputDisabled}
-            submitMode={sendDisabled ? "none" : "enter"}
+            submitMode={controlsDisabled ? "none" : "enter"}
             unstable_insertNewlineOnTouchEnter
             unstable_focusOnRunStart={false}
             unstable_focusOnScrollToBottom={false}
             unstable_focusOnThreadSwitched={false}
+            onInputCapture={onDraftUserAction}
+            onCompositionStart={() => imeGuard.start()}
+            onCompositionEnd={(event) => imeGuard.end(event.timeStamp)}
+            onKeyDownCapture={(event) => {
+              // Leave the native IME action intact while keeping it away from the submit handler.
+              if (imeGuard.isImeEnter(event.nativeEvent)) event.stopPropagation();
+            }}
             onKeyDown={(event) => {
               if (isCodexSkillTrigger(event.nativeEvent)) {
                 const input = event.currentTarget;
@@ -1054,22 +1161,16 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
                 openSkillsPicker(triggerRange);
                 return;
               }
-              const shortcut = macComposerTerminalShortcut(
-                event.nativeEvent,
-                aui.composer.getState().isEmpty,
-              );
-              if (!shortcut) return;
-              event.preventDefault();
-              event.stopPropagation();
-              void onTerminalShortcut(shortcut);
             }}
             onBlur={(event) => {
+              imeGuard.reset();
               inputSelectionRef.current = {
                 start: event.currentTarget.selectionStart,
                 end: event.currentTarget.selectionEnd,
               };
             }}
             onFocus={() => {
+              setDirectionPadOpen(false);
               if (!shortcutsOpen) return;
               logDebugDiagnostic("tmux-shortcut", "composer-focus-close", { category: shortcutCategory });
               setShortcutsOpen(false);
@@ -1163,17 +1264,38 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
               <>{composerShortcutsFor("closed").map(renderComposerAction)}</>
             )}
           </div>
+          <button
+            className="dashboard-direction-pad-trigger dashboard-keybar-button"
+            type="button"
+            aria-label={directionPadOpen ? "收起方向键" : "打开方向键"}
+            aria-expanded={directionPadOpen}
+            aria-controls="tmux-direction-pad"
+            title={directionPadOpen ? "收起方向键" : "打开方向键"}
+            disabled={controlsDisabled && !directionPadOpen}
+            onClick={() => {
+              inputRef.current?.blur();
+              setShortcutsOpen(false);
+              setSkillsPickerOpen(false);
+              setDirectionPadOpen((open) => !open);
+            }}
+          ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 7 3-3 3 3M9 17l3 3 3-3M7 9l-3 3 3 3m10-6 3 3-3 3" /></svg></button>
           <ComposerPrimitive.Send
             className="dashboard-compose-send"
             type="button"
             disabled={controlsDisabled}
-            aria-label={sendDisabled ? "等待连接恢复后发送" : sending || preparing ? "正在发送" : "发送消息"}
+            aria-label={sendDisabled ? "等待连接恢复后发送" : addingDroppedFiles ? "正在添加附件" : sending || preparing ? "正在发送" : "发送消息"}
             title={sendDisabled ? "连接不可用，恢复后可发送" : undefined}
-          ><span className="dashboard-send-label">{sending || preparing ? "发送中…" : "发送"}</span><span aria-hidden="true">↑</span></ComposerPrimitive.Send>
+          ><span className="dashboard-send-label">{addingDroppedFiles ? "添加附件中…" : assetResolving ? "准备附件…" : sending || preparing ? "发送中…" : "发送"}</span><span aria-hidden="true">↑</span></ComposerPrimitive.Send>
         </div>
       </ComposerPrimitive.Root>
+      {directionPadOpen ? <TmuxDirectionPad
+        disabled={controlsDisabled}
+        onClose={() => setDirectionPadOpen(false)}
+        onTerminalShortcut={onTerminalShortcut}
+      /> : null}
       {preview ? <ImageLightbox
-        file={preview.items[preview.position]!.file}
+        source={preview.items[preview.position]!}
+        sessionId={sessionId}
         position={preview.position}
         total={preview.items.length}
         onNavigate={(direction) => setPreview((current) => current ? {
@@ -1181,6 +1303,18 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
           position: Math.max(0, Math.min(current.items.length - 1, current.position + direction)),
         } : null)}
         onClose={() => setPreview(null)}
+      /> : null}
+      {phoneTransferOpen ? <ComposerTransferReceiver
+        sessionId={sessionId}
+        sessionCreatedAt={sessionCreatedAt}
+        onImportText={(incoming) => {
+          const current = aui.composer.getState().text;
+          const next = appendComposerTransferText(current, incoming);
+          if (next !== current) aui.composer.setText(next);
+        }}
+        onImportFile={(file) => aui.composer.addAttachment(file).then(() => undefined)}
+        onImportAssets={onImportAssets}
+        onClose={() => setPhoneTransferOpen(false)}
       /> : null}
       <Suspense fallback={null}>
         <TmuxShortcutPalette
@@ -1200,11 +1334,57 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
   );
 }
 
+function localDraftRestorationFilter(attachments: readonly { name: string; file?: File }[]): (file: File) => boolean {
+  const key = (file: File): string => JSON.stringify([file.name, file.size, file.type, file.lastModified]);
+  const remaining = new Map<string, number>();
+  for (const item of attachments) if (item.file) remaining.set(key(item.file), (remaining.get(key(item.file)) ?? 0) + 1);
+  return (file) => {
+    const value = key(file), count = remaining.get(value) ?? 0;
+    if (count > 0) { remaining.set(value, count - 1); return false; }
+    return true;
+  };
+}
+
+function subscribeComposerDraftScope(listener: () => void): () => void {
+  window.addEventListener(LOCAL_DRAFT_SCOPE_EVENT, listener);
+  return () => window.removeEventListener(LOCAL_DRAFT_SCOPE_EVENT, listener);
+}
+
 export function TmuxMessageComposer(props: TmuxMessageComposerProps): ReactElement {
+  const scope = useSyncExternalStore(subscribeComposerDraftScope, getLocalDraftScope, () => null);
+  return <ScopedTmuxMessageComposer key={JSON.stringify([scope, props.sessionId, props.sessionCreatedAt])} {...props} />;
+}
+
+function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElement {
   const [preparing, setPreparing] = useState(false);
+  const [assetResolving, setAssetResolving] = useState(false);
   const [attachmentProgress, setAttachmentProgress] = useState<Record<string, AttachmentUploadProgress>>({});
   const runtimeRef = useRef<AssistantRuntime | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const attachmentUploads = useRef(new Set<AbortController>());
+  const assetImportState = useRef<{ key: string; imported: Set<string>; operations: Map<string, Promise<void>> }>({ key: "", imported: new Set(), operations: new Map() });
+  const assetTouchAt = useRef(new Map<string, number>());
+  const draftUserAction = useRef(false);
+  const draftUserRevision = useRef(0);
+  const draftResetRevision = useRef(0);
+  const contextKey = JSON.stringify([getLocalDraftScope(), props.sessionId, props.sessionCreatedAt]);
+  const contextKeyRef = useRef(contextKey);
+  contextKeyRef.current = contextKey;
+  if (assetImportState.current.key !== contextKey) assetImportState.current = { key: contextKey, imported: new Set(), operations: new Map() };
+  const importAssets = async (adoption: ComposerAssetAdoption): Promise<void> => {
+    const sessionId = props.sessionId;
+    const sessionCreatedAt = props.sessionCreatedAt;
+    const scope = getLocalDraftScope();
+    const state = assetImportState.current;
+    const composer = runtimeRef.current?.thread.composer;
+    if (!sessionId || sessionCreatedAt === null || !composer || !scope) throw new Error("当前 Session 或设备尚未准备好。");
+    const pending = state.operations.get(adoption.transferId);
+    if (pending) return pending;
+    const operation = applyComposerAssetAdoption(composer, sessionId, sessionCreatedAt, adoption, state.imported, scope, () => mountedRef.current && contextKeyRef.current === state.key);
+    state.operations.set(adoption.transferId, operation);
+    try { await operation; } finally { if (state.operations.get(adoption.transferId) === operation) state.operations.delete(adoption.transferId); }
+  };
   useEffect(() => {
     setAttachmentProgress({});
     return () => {
@@ -1275,68 +1455,163 @@ export function TmuxMessageComposer(props: TmuxMessageComposerProps): ReactEleme
         return { content: [] };
       }
 
-      const messageText = userMessage.content
+      const originalMessageText = userMessage.content
         .filter((part) => part.type === "text")
         .map((part) => part.text)
-        .join("\n")
-        .trim();
-      const uploadedAttachments = userMessage.attachments.flatMap((attachment) =>
-        (attachment.content ?? [])
-          .filter((part) => part.type === "text")
-          .map((part) => ({
-            path: part.text,
-            name: attachment.name,
-            isImage: (attachment.contentType ?? attachment.file?.type ?? "").startsWith("image/"),
-          })),
-      );
-      const imageAttachments = uploadedAttachments.filter((attachment) => attachment.isImage);
-      const fileAttachments = uploadedAttachments.filter((attachment) => !attachment.isImage);
-      const imageNote = imageAttachments.length > 0
-        ? "请打开并查看我附上的图片，再结合上面的文字处理：\n" + imageAttachments
-          .map((attachment, index) => `<image name=[Image #${index + 1}] path="${attachment.path}">`)
-          .join("\n")
-        : "";
-      const fileNote = fileAttachments.length > 0
-        ? "请读取我附上的文件，再结合上面的文字处理：\n" + fileAttachments
-          .map((attachment) => `<file name="${escapePromptAttribute(attachment.name)}" path="${attachment.path}">`)
-          .join("\n")
-        : "";
-      const text = [messageText, imageNote, fileNote].filter(Boolean).join("\n\n");
+        .join("\n");
+      const messageText = originalMessageText.trim();
+      const remoteAssets = userMessage.attachments.flatMap((attachment) => {
+        const asset = composerAssetFromAttachment(attachment);
+        return asset ? [asset] : [];
+      });
+      const draftScopeAtSend = getLocalDraftScope();
+      const contextAtSend = JSON.stringify([draftScopeAtSend, props.sessionId, props.sessionCreatedAt]);
+      const sharedAssets = userMessage.attachments.flatMap((attachment) => {
+        const asset = sharedSpaceComposerFromAttachment(attachment);
+        return asset ? [asset] : [];
+      });
       let result: ComposerSubmissionResult;
       try {
+        if (sharedAssets.length && (!props.sessionId || props.sessionCreatedAt === null || !draftScopeAtSend
+          || sharedAssets.some((asset) => asset.sessionCreatedAt !== props.sessionCreatedAt))) {
+          throw new Error("共享附件属于已变化的 Session，请重新添加。");
+        }
+        if (remoteAssets.length && (!props.sessionId || props.sessionCreatedAt === null
+          || remoteAssets.some((asset) => asset.sessionCreatedAt !== props.sessionCreatedAt))) {
+          throw new Error("草稿附件属于已变化的 Session，请重新添加。");
+        }
+        let resolved = new Map<string, { path: string; name: string; contentType: string }>();
+        if (remoteAssets.length && props.sessionId && props.sessionCreatedAt !== null) {
+          setAssetResolving(true);
+          for (const transferId of new Set(remoteAssets.map((asset) => asset.transferId))) {
+            await acknowledgeComposerAdoption(props.sessionId, props.sessionCreatedAt, transferId);
+          }
+          const items = await resolveComposerAssets(props.sessionId, props.sessionCreatedAt, remoteAssets);
+          if (!mountedRef.current || contextKeyRef.current !== contextAtSend || getLocalDraftScope() !== draftScopeAtSend) throw new Error("Bridge、设备或 Session 已变化，附件未发送。");
+          resolved = new Map(items.map((item) => [item.assetId, item]));
+        }
+        if (sharedAssets.length) setAssetResolving(true);
+        const sharedResolved = sharedAssets.length && props.sessionId && props.sessionCreatedAt !== null && draftScopeAtSend
+          ? await resolveSharedComposerAttachments(draftScopeAtSend, props.sessionId, props.sessionCreatedAt, sharedAssets.map((asset) => asset.messageId)) : [];
+        if (!mountedRef.current || contextKeyRef.current !== contextAtSend || getLocalDraftScope() !== draftScopeAtSend) throw new Error("Bridge、设备或 Session 已变化，附件未发送。");
+        const sharedById = new Map(sharedResolved.map((item) => [item.messageId, item]));
+        const uploadedAttachments = userMessage.attachments.flatMap((attachment) => {
+          const shared = sharedSpaceComposerFromAttachment(attachment);
+          if (shared) {
+            const item = sharedById.get(shared.messageId);
+            if (!item) throw new Error("共享附件尚未准备好，请重试。");
+            return [{ path: item.path, name: item.name, isImage: item.contentType.startsWith("image/") }];
+          }
+          const remote = composerAssetFromAttachment(attachment);
+          if (remote) {
+            const item = resolved.get(remote.assetId);
+            if (!item) throw new Error("草稿附件尚未准备好，请重试。");
+            return [{ path: item.path, name: item.name, isImage: item.contentType.startsWith("image/") }];
+          }
+          return (attachment.content ?? [])
+            .filter((part) => part.type === "text")
+            .map((part) => ({ path: part.text, name: attachment.name, isImage: (attachment.contentType ?? attachment.file?.type ?? "").startsWith("image/") }));
+        });
+        const imageAttachments = uploadedAttachments.filter((attachment) => attachment.isImage);
+        const fileAttachments = uploadedAttachments.filter((attachment) => !attachment.isImage);
+        const imageNote = imageAttachments.length > 0
+          ? "请打开并查看我附上的图片，再结合上面的文字处理：\n" + imageAttachments
+            .map((attachment, index) => `<image name=[Image #${index + 1}] path="${attachment.path}">`)
+            .join("\n")
+          : "";
+        const fileNote = fileAttachments.length > 0
+          ? "请读取我附上的文件，再结合上面的文字处理：\n" + fileAttachments
+            .map((attachment) => `<file name="${escapePromptAttribute(attachment.name)}" path="${attachment.path}">`)
+            .join("\n")
+          : "";
+        const text = [messageText, imageNote, fileNote].filter(Boolean).join("\n\n");
+        if (!mountedRef.current || contextKeyRef.current !== contextAtSend || getLocalDraftScope() !== draftScopeAtSend) throw new Error("Bridge、设备或 Session 已变化，消息未发送。");
         result = await submitRef.current(text);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "草稿附件处理失败，请重试。";
+        attachmentErrorRef.current(message);
+        result = { ok: false, message };
       } finally {
+        setAssetResolving(false);
         setPreparing(false);
       }
 
-      if (result.ok && props.sessionId) {
-        clearDraftMetadata(props.sessionId);
+      if (result.ok && props.sessionId && mountedRef.current && contextKeyRef.current === contextAtSend && getLocalDraftScope() === draftScopeAtSend) {
+        draftResetRevision.current += 1;
+        clearDraftMetadata(props.sessionId, draftScopeAtSend);
         await clearDraftAttachments(props.sessionId);
+        if (assetImportState.current.key === contextAtSend) assetImportState.current.imported.clear();
       }
 
       if (!result.ok) {
         const composer = runtimeRef.current?.thread.composer;
-        composer?.setText(messageText);
-        window.setTimeout(() => {
-          for (const attachment of userMessage.attachments) {
-            if (attachment.file) {
-              void composer?.addAttachment(attachment.file).catch((error: unknown) => {
-                attachmentErrorRef.current(error instanceof Error ? error.message : "Could not restore the image draft.");
-              });
+        if (mountedRef.current && contextKeyRef.current === contextAtSend && getLocalDraftScope() === draftScopeAtSend) {
+          composer?.setText(originalMessageText);
+          window.setTimeout(() => {
+            if (!mountedRef.current || contextKeyRef.current !== contextAtSend || getLocalDraftScope() !== draftScopeAtSend) return;
+            for (const attachment of userMessage.attachments) {
+              const remote = composerAssetFromAttachment(attachment);
+              const shared = sharedSpaceComposerFromAttachment(attachment);
+              const source = remote ? composerAssetAttachment(remote) : shared ? sharedSpaceComposerAttachment(shared) : attachment.file;
+              if (source) {
+                void composer?.addAttachment(source).catch((error: unknown) => {
+                  attachmentErrorRef.current(error instanceof Error ? error.message : "Could not restore the image draft.");
+                });
+              }
             }
-          }
-        }, 0);
+          }, 0);
+        }
       }
 
       return {
         content: [{ type: "text", text: result.ok ? "Delivered to the tmux session." : "Delivery status is uncertain or the message was rejected." }],
       };
     },
-  }), [props.sessionId]);
+  }), [props.sessionId, props.sessionCreatedAt]);
 
   const runtime = useLocalRuntime(chatModel, { adapters: { attachments: attachmentAdapter } });
   runtimeRef.current = runtime;
   const runtimeLoading = useSyncExternalStore(runtime.thread.subscribe, () => runtime.thread.getState().isLoading);
+
+  useEffect(() => {
+    const sessionId = props.sessionId;
+    if (!import.meta.hot || !sessionId) return;
+    let cancelled = false;
+    const recoverAfterUpdate = (): void => {
+      const revision = draftUserRevision.current;
+      const scope = getLocalDraftScope();
+      const key = contextKey;
+      void (async () => {
+          if (cancelled || revision !== draftUserRevision.current || !scope || scope !== getLocalDraftScope() || contextKeyRef.current !== key) return;
+          const currentRuntime = runtimeRef.current;
+          if (!currentRuntime || currentRuntime.thread.getState().isLoading) return;
+          const composer = currentRuntime.thread.composer;
+          const draft = loadDraftMetadata(sessionId);
+          if (!draft || (!draft.text && !draft.attachments.length)) return;
+          if (assetImportState.current.key === key) for (const id of draft.importedTransferIds ?? []) assetImportState.current.imported.add(id);
+          if (draft.text && !composer.getState().text) composer.setText(draft.text);
+          const shouldRestoreLocal = localDraftRestorationFilter(composer.getState().attachments);
+          for (const attachment of draft.attachments) {
+            if (cancelled || revision !== draftUserRevision.current || scope !== getLocalDraftScope() || contextKeyRef.current !== key) return;
+            if (attachment.remote) {
+              if (!composer.getState().attachments.some((entry) => composerAssetFromAttachment(entry)?.assetId === attachment.remote!.assetId)) {
+                await composer.addAttachment(composerAssetAttachment(attachment.remote));
+              }
+            } else if (attachment.shared) {
+              if (!composer.getState().attachments.some((entry) => sharedSpaceComposerFromAttachment(entry)?.messageId === attachment.shared!.messageId)) {
+                await composer.addAttachment(sharedSpaceComposerAttachment(attachment.shared));
+              }
+            } else {
+              const file = await loadDraftAttachment(sessionId, attachment.id);
+              if (cancelled || revision !== draftUserRevision.current || !file) continue;
+              if (shouldRestoreLocal(file)) await composer.addAttachment(file);
+            }
+          }
+      })().catch((error: unknown) => { if (!cancelled) attachmentErrorRef.current(error instanceof Error ? error.message : "恢复草稿失败。"); });
+    };
+    hotDraftRecovery.callbacks.add(recoverAfterUpdate);
+    return () => { cancelled = true; hotDraftRecovery.callbacks.delete(recoverAfterUpdate); };
+  }, [contextKey, props.sessionId, props.sessionCreatedAt]);
 
   useEffect(() => {
     const sessionId = props.sessionId;
@@ -1350,28 +1625,44 @@ export function TmuxMessageComposer(props: TmuxMessageComposerProps): ReactEleme
     // The runtime can detach before this effect cleans up. Keep the last real
     // composer state rather than reading its temporary empty replacement.
     let latestState = composer.getState();
+    let resetRevision = draftResetRevision.current;
+    let explicitSnapshotPending = false;
 
     const flushDraft = (): void => {
-      if (!restored || cancelled) return;
+      if (!restored || cancelled || resetRevision !== draftResetRevision.current) return;
       const state = latestState;
-      const attachments: DraftAttachment[] = state.attachments
-        .filter((attachment) => attachment.status.type !== "complete")
-        .map((attachment) => ({
-          id: attachment.id,
-          name: attachment.name,
-          contentType: attachment.contentType ?? "application/octet-stream",
-          size: attachment.file?.size ?? 0,
-          lastModified: attachment.file?.lastModified ?? 0,
-        }));
-      if (!state.text && attachments.length === 0) {
+      const attachments: DraftAttachment[] = serializeComposerDraftAttachments(state.attachments);
+      const previous = loadDraftMetadata(sessionId);
+      if (!explicitSnapshotPending && previous && !shouldAcceptComposerDraftSnapshot(previous, { text: state.text, attachments }, false)) return;
+      const imported = assetImportState.current.key === contextKey ? [...assetImportState.current.imported].slice(-1000) : [];
+      if (!state.text && attachments.length === 0 && imported.length === 0) {
         clearDraftMetadata(sessionId, draftScope);
+        explicitSnapshotPending = false;
         return;
       }
-      saveDraftMetadata(sessionId, { text: state.text, attachments }, draftScope);
+      if (saveDraftMetadata(sessionId, { text: state.text, attachments, importedTransferIds: imported }, draftScope)) explicitSnapshotPending = false;
+      const remote = attachments.flatMap((attachment) => attachment.remote ? [attachment.remote] : []);
+      if (supportsComposerAssets() && props.sessionCreatedAt !== null && remote.length && contextKeyRef.current === contextKey
+        && remote.every((asset) => asset.sessionCreatedAt === props.sessionCreatedAt)) {
+        const touchKey = contextKey + ":" + remote.map((asset) => asset.assetId).sort().join(",");
+        if (Date.now() - (assetTouchAt.current.get(touchKey) ?? 0) > 12 * 60 * 60 * 1_000) {
+          assetTouchAt.current.set(touchKey, Date.now());
+          void touchComposerAssets(sessionId, props.sessionCreatedAt, remote).catch(() => { assetTouchAt.current.delete(touchKey); });
+        }
+      }
     };
     const persist = (): void => {
       if (!restored || cancelled || runtime.thread.getState().isLoading) return;
-      latestState = composer.getState();
+      const nextState = composer.getState();
+      if (resetRevision !== draftResetRevision.current) {
+        resetRevision = draftResetRevision.current;
+      } else if (!shouldAcceptComposerDraftSnapshot(latestState, nextState, draftUserAction.current)) {
+        draftUserAction.current = false;
+        return;
+      }
+      explicitSnapshotPending ||= draftUserAction.current;
+      draftUserAction.current = false;
+      latestState = nextState;
       window.clearTimeout(saveTimer);
       saveTimer = window.setTimeout(flushDraft, 180);
     };
@@ -1383,23 +1674,34 @@ export function TmuxMessageComposer(props: TmuxMessageComposerProps): ReactEleme
 
     const unsubscribe = composer.subscribe(persist);
     window.addEventListener("pagehide", flushBeforePageHide);
+    window.addEventListener(LOCAL_DRAFT_SCOPE_WILL_CHANGE_EVENT, flushBeforePageHide);
     document.addEventListener("visibilitychange", flushWhenHidden);
     const restore = async (): Promise<void> => {
       const draft = loadDraftMetadata(sessionId);
       if (cancelled) return;
 
       if (draft) {
+        if (assetImportState.current.key === contextKey) for (const id of draft.importedTransferIds ?? []) assetImportState.current.imported.add(id);
         if (!composer.getState().text && draft.text) composer.setText(draft.text);
-        if (composer.getState().attachments.length === 0) {
-          for (const attachment of draft.attachments) {
-            const file = await loadDraftAttachment(sessionId, attachment.id);
-            if (cancelled || !file) continue;
-            if (composer.getState().attachments.some((current) => current.name === file.name && current.file?.size === file.size)) continue;
-            try {
-              await composer.addAttachment(file);
-            } catch (error) {
-              attachmentErrorRef.current(error instanceof Error ? error.message : "Could not restore the image draft.");
+        const shouldRestoreLocal = localDraftRestorationFilter(composer.getState().attachments);
+        for (const attachment of draft.attachments) {
+          if (cancelled) return;
+          try {
+            if (attachment.remote) {
+              if (!composer.getState().attachments.some((current) => composerAssetFromAttachment(current)?.assetId === attachment.remote!.assetId)) {
+                await composer.addAttachment(composerAssetAttachment(attachment.remote));
+              }
+            } else if (attachment.shared) {
+              if (!composer.getState().attachments.some((current) => sharedSpaceComposerFromAttachment(current)?.messageId === attachment.shared!.messageId)) {
+                await composer.addAttachment(sharedSpaceComposerAttachment(attachment.shared));
+              }
+            } else {
+              const file = await loadDraftAttachment(sessionId, attachment.id);
+              if (cancelled || !file) continue;
+              if (shouldRestoreLocal(file)) await composer.addAttachment(file);
             }
+          } catch (error) {
+            attachmentErrorRef.current(error instanceof Error ? error.message : "Could not restore the image draft.");
           }
         }
       }
@@ -1408,7 +1710,37 @@ export function TmuxMessageComposer(props: TmuxMessageComposerProps): ReactEleme
         props.sessionFileForward?.sessionId === sessionId
         && processedForwardIdRef.current !== props.sessionFileForward.id
       ) {
-        processedForwardIdRef.current = props.sessionFileForward.id;
+        const forward = props.sessionFileForward;
+        if (forward.sharedSpaceMessageId || forward.sharedSpaceMessageIds?.length) {
+          try {
+            if (!forward.scope || forward.scope !== getLocalDraftScope() || forward.sessionCreatedAt !== props.sessionCreatedAt) {
+              throw new Error("Bridge、设备或目标 Session 已变化，请重新选择。");
+            }
+            const ids = forward.sharedSpaceMessageIds ?? [forward.sharedSpaceMessageId!];
+            const imported = await prepareSharedSpaceComposerImport(forward.scope, ids, sessionId, forward.sessionCreatedAt);
+            if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
+            for (const item of imported.attachments) {
+              if (!composer.getState().attachments.some((entry) => sharedSpaceComposerFromAttachment(entry)?.messageId === item.messageId)) {
+                await composer.addAttachment(sharedSpaceComposerAttachment(item));
+              }
+              if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
+            }
+            for (const file of imported.legacyFiles) {
+              await composer.addAttachment(file);
+              if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
+            }
+            if (imported.text) composer.setText(appendComposerTransferText(composer.getState().text, imported.text));
+            processedForwardIdRef.current = forward.id;
+            forwardConsumedRef.current(forward.id);
+          } catch (error) {
+            if (!cancelled) {
+              attachmentErrorRef.current(error instanceof Error ? error.message : "共享空间内容导入失败。");
+              processedForwardIdRef.current = forward.id;
+              forwardConsumedRef.current(forward.id);
+            }
+          }
+        } else {
+        processedForwardIdRef.current = forward.id;
         const currentText = composer.getState().text;
         const trimmedEnd = currentText.replace(/\n+$/, "");
         const lines = trimmedEnd.split("\n");
@@ -1438,31 +1770,79 @@ export function TmuxMessageComposer(props: TmuxMessageComposerProps): ReactEleme
           }
         }
         if (!cancelled) forwardConsumedRef.current(props.sessionFileForward.id);
+        }
       }
       if (!cancelled) {
         restored = true;
         persist();
+        void recoverPendingAssets();
       }
     };
+    let recovering = false;
+    let recoveryTimer = 0;
+    let recoveryAttempts = 0;
+    const recoverPendingAssets = async (): Promise<void> => {
+      if (recovering || cancelled || !restored || document.visibilityState !== "visible" || !supportsComposerAssets() || props.sessionCreatedAt === null) return;
+      recovering = true;
+      let retryPreparing = false;
+      try {
+        const pending = await pendingComposerAdoptions(sessionId, props.sessionCreatedAt);
+        const adoptions = [...pending.adoptions];
+        for (const item of pending.preparing) {
+          if (cancelled || contextKeyRef.current !== contextKey || getLocalDraftScope() !== draftScope) return;
+          try { adoptions.push(await adoptComposerTransfer(sessionId, props.sessionCreatedAt, item.targetId, item.transferId)); }
+          catch (error) {
+            if (error instanceof ComposerAssetRequestError && error.status !== 409 && error.status < 500) throw error;
+            retryPreparing = true;
+          }
+        }
+        for (const adoption of adoptions) {
+          if (cancelled || contextKeyRef.current !== contextKey || getLocalDraftScope() !== draftScope) return;
+          await importAssets(adoption);
+          if (cancelled || contextKeyRef.current !== contextKey || getLocalDraftScope() !== draftScope) return;
+          await acknowledgeComposerAdoption(sessionId, props.sessionCreatedAt, adoption.transferId);
+        }
+      } catch (error) {
+        if (!cancelled && navigator.onLine && contextKeyRef.current === contextKey) {
+          attachmentErrorRef.current(error instanceof Error ? error.message : "恢复手机附件失败，请重试。");
+        }
+      } finally {
+        recovering = false;
+        if (retryPreparing && !cancelled) {
+          const delay = Math.min(30_000, 2_000 * 2 ** Math.min(recoveryAttempts++, 4));
+          recoveryTimer = window.setTimeout(() => { void recoverPendingAssets(); }, delay);
+        } else recoveryAttempts = 0;
+      }
+    };
+    const recoverWhenVisible = (): void => { if (document.visibilityState === "visible") void recoverPendingAssets(); };
+    window.addEventListener("online", recoverWhenVisible);
+    document.addEventListener("visibilitychange", recoverWhenVisible);
     void restore();
 
     return () => {
       window.clearTimeout(saveTimer);
+      window.clearTimeout(recoveryTimer);
       flushDraft();
       cancelled = true;
       forwardImageController.abort();
       unsubscribe();
       window.removeEventListener("pagehide", flushBeforePageHide);
+      window.removeEventListener(LOCAL_DRAFT_SCOPE_WILL_CHANGE_EVENT, flushBeforePageHide);
       document.removeEventListener("visibilitychange", flushWhenHidden);
+      window.removeEventListener("online", recoverWhenVisible);
+      document.removeEventListener("visibilitychange", recoverWhenVisible);
     };
-  }, [props.sessionFileForward, props.sessionId, runtime, runtimeLoading]);
+  }, [props.sessionFileForward, props.sessionId, props.sessionCreatedAt, contextKey, runtime, runtimeLoading]);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ComposerFields
         {...props}
         preparing={preparing}
+        assetResolving={assetResolving}
         attachmentProgress={attachmentProgress}
+        onImportAssets={importAssets}
+        onDraftUserAction={() => { draftUserAction.current = true; draftUserRevision.current += 1; }}
         onSendStart={() => {
           if (!runtime.thread.composer.getState().isEmpty) setPreparing(true);
         }}

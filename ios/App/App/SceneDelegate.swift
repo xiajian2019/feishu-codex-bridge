@@ -14,6 +14,18 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         SceneDelegateProxy.shared.scene(scene, willConnectTo: session, options: connectionOptions)
     }
 
+    func sceneDidBecomeActive(_ scene: UIScene) {
+#if BRIDGE_TUNNELKIT
+        BridgeAutoVpnCoordinator.shared.applicationDidBecomeActive()
+#endif
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+#if BRIDGE_TUNNELKIT
+        BridgeAutoVpnCoordinator.shared.applicationWillResignActive()
+#endif
+    }
+
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         SceneDelegateProxy.shared.scene(scene, openURLContexts: URLContexts)
     }

@@ -1,12 +1,26 @@
-import { readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { defineConfig, normalizePath } from "vite";
 import react from "@vitejs/plugin-react";
+import { noVncCompatibility } from "./novnc-compat.js";
 
 const webRoot = fileURLToPath(new URL(".", import.meta.url));
+const cacheDir = join(webRoot, "../node_modules/.cache", `feishu-codex-bridge-vite-${process.pid}`);
+// Vite reloads this config in the same process. Register one exit handler for
+// all of its process-owned cache directories, not one handler per reload.
+const cacheCleanupKey = Symbol.for("feishu-codex-bridge.vite-cache-cleanup");
+const cacheCleanupRegistry = process as unknown as Record<symbol, Set<string> | undefined>;
+const processCaches = cacheCleanupRegistry[cacheCleanupKey] ??= new Set<string>();
+if (processCaches.size === 0) {
+  process.once("exit", () => {
+    for (const path of processCaches) {
+      try { rmSync(path, { recursive: true, force: true }); } catch { /* Cache cleanup is best effort. */ }
+    }
+  });
+}
+processCaches.add(cacheDir);
 const apiTarget = process.env.BRIDGE_WEB_API_TARGET ?? "http://127.0.0.1:17310";
 const tmuxApiTarget = process.env.BRIDGE_TMUX_API_TARGET ?? apiTarget;
 const tmuxWebSocketTarget = tmuxApiTarget.replace(/^http/, "ws");
@@ -32,13 +46,13 @@ const clientAddress = (request: import("node:http").IncomingMessage): string | u
 
 export default defineConfig({
   root: webRoot,
-  // Separate Vite processes must not replace each other's optimized files while
-  // a long-lived browser still references them. The OS can clean up old caches.
-  cacheDir: join(tmpdir(), `feishu-codex-bridge-vite-${process.pid}`),
+  // Keep each process isolated without putting live optimized dependencies in
+  // the OS temporary directory, where cleanup can remove them mid-session.
+  cacheDir,
   // These are loaded lazily by the photo/live scanner and must be available
   // before a phone opens the pairing screen.
-  optimizeDeps: { include: ["jsqr", "qr-scanner"] },
-  plugins: [react()],
+  optimizeDeps: { include: ["jsqr", "qr-scanner"], exclude: ["@novnc/novnc"] },
+  plugins: [noVncCompatibility(), react()],
   resolve: {
     alias: [
       { find: /^\.\/mobile-runtime\.js$/, replacement: fileURLToPath(new URL("./src/mobile-runtime.browser.ts", import.meta.url)) },
@@ -52,13 +66,14 @@ export default defineConfig({
   },
   server: {
     host: "0.0.0.0",
+    allowedHosts: ["xx-mac.local"],
     port: 5173,
     strictPort: true,
     ...(dualProxy ? { hmr: { clientPort: Number(process.env.BRIDGE_DEV_PUBLIC_PORT) || 5173 } } : {}),
     cors: {
       origin: ["capacitor://localhost", "http://localhost", "https://localhost"],
       methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Accept", "Authorization", "Content-Type", "X-Bridge-Action-Token"],
+      allowedHeaders: ["Accept", "Authorization", "Content-Type", "X-Bridge-Action-Token", "X-Bridge-Transfer-Token", "X-Bridge-Transfer-Code", "X-Bridge-Session-Created-At"],
     },
     watch: {
       // Native projects and generated assets must not invalidate the Web dev server.
@@ -97,6 +112,38 @@ export default defineConfig({
             const forwardedPort = Array.isArray(forwardedPortHeader) ? forwardedPortHeader[0] : forwardedPortHeader;
             if (forwardedPort) proxyRequest.setHeader("X-Forwarded-Port", forwardedPort.split(",", 1)[0]!.trim());
 
+            const address = clientAddress(request);
+            if (address) proxyRequest.setHeader("X-Forwarded-For", address);
+          });
+        },
+      },
+      "/shared-space/stream": {
+        target: apiTarget.replace(/^http/, "ws"),
+        ws: true,
+        configure: (proxy) => {
+          proxy.on("proxyReqWs", (proxyRequest, request) => {
+            const host = request.headers.host;
+            if (host) proxyRequest.setHeader("X-Forwarded-Host", host);
+            const forwarded = request.headers["x-forwarded-proto"];
+            const proto = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",", 1)[0]?.trim();
+            const secure = Boolean((request.socket as typeof request.socket & { encrypted?: boolean }).encrypted);
+            proxyRequest.setHeader("X-Forwarded-Proto", proto || (secure ? "https" : "http"));
+            const address = clientAddress(request);
+            if (address) proxyRequest.setHeader("X-Forwarded-For", address);
+          });
+        },
+      },
+      "/remote-desktop/stream": {
+        target: apiTarget.replace(/^http/, "ws"),
+        ws: true,
+        configure: (proxy) => {
+          proxy.on("proxyReqWs", (proxyRequest, request) => {
+            const host = request.headers.host;
+            if (host) proxyRequest.setHeader("X-Forwarded-Host", host);
+            const forwarded = request.headers["x-forwarded-proto"];
+            const proto = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",", 1)[0]?.trim();
+            const secure = Boolean((request.socket as typeof request.socket & { encrypted?: boolean }).encrypted);
+            proxyRequest.setHeader("X-Forwarded-Proto", proto || (secure ? "https" : "http"));
             const address = clientAddress(request);
             if (address) proxyRequest.setHeader("X-Forwarded-For", address);
           });

@@ -5,6 +5,10 @@ import XCTest
 private func ignorePacket(_ packet: UnsafePointer<UInt8>?, _ length: Int, _ context: UnsafeMutableRawPointer?) {}
 
 final class BridgeLwIPTests: XCTestCase {
+    func testSerialFallbackFailsExplicitly() {
+        XCTAssertEqual(bridge_lwip_test_serial_open_is_unsupported(), 1)
+    }
+
     func testStartStopAndRestart() {
         var invalid = bridge_lwip_config(local_address: nil, address_mask: nil, gateway_address: nil, mtu: 1400)
         XCTAssertEqual(bridge_lwip_start(&invalid, ignorePacket, nil), -1)

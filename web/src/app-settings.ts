@@ -3,6 +3,7 @@ export const VCONSOLE_VISIBILITY_CHANGE_EVENT = "feishu-codex-bridge:vconsole-vi
 const VCONSOLE_VISIBILITY_STORAGE_KEY = "feishu-codex-bridge.vconsole-visible";
 export const MOBILE_SHAKE_PREFERENCE_EVENT = "bridge:shake-preference";
 const MOBILE_SHAKE_KEY = "bridge.mobile.shake-enabled";
+let vConsoleVisible = false;
 let shakeEnabled = true;
 export function readMobileShakeEnabled(): boolean {
   try { return window.localStorage.getItem(MOBILE_SHAKE_KEY) !== "false"; } catch { return shakeEnabled; }
@@ -14,16 +15,17 @@ export function writeMobileShakeEnabled(enabled: boolean): void {
 }
 
 export function readVConsoleVisible(): boolean {
-  if (typeof window === "undefined") return true;
+  if (typeof window === "undefined") return false;
   try {
     const saved = window.localStorage.getItem(VCONSOLE_VISIBILITY_STORAGE_KEY);
-    return saved === null ? import.meta.env.VITE_BRIDGE_MOBILE !== "true" : saved !== "false";
+    return saved === "true";
   } catch {
-    return true;
+    return vConsoleVisible;
   }
 }
 
 export function writeVConsoleVisible(visible: boolean): void {
+  vConsoleVisible = visible;
   try {
     window.localStorage.setItem(VCONSOLE_VISIBILITY_STORAGE_KEY, String(visible));
   } catch {
