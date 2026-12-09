@@ -137,6 +137,47 @@ it("resolves existing shared attachments for the exact Session without uploading
   expect(forbidden.status).toBe(403);
 }, 20_000);
 
+it("edits shared text and hides messages only for the current device", async () => {
+  const f = await fixture();
+  const a = await f.pair(), b = await f.pair(), c = await f.pair();
+  const id = randomUUID();
+  const body = { id, recipientId: b.id, text: "original", attachmentId: null };
+  expect((await f.request(a, "/api/shared-space/messages", { method: "POST", body: JSON.stringify(body) })).status).toBe(201);
+  const peerA = await f.socket(a), peerB = await f.socket(b), peerC = await f.socket(c);
+  const edit = (device: typeof a, text: string, revision: number) => f.request(device, `/api/shared-space/messages/${id}`, {
+    method: "PATCH", body: JSON.stringify({ text, revision }),
+  });
+  expect((await edit(c, "forbidden", 0)).status).toBe(404);
+  expect((await edit(b, "edited by receiver", 0)).status).toBe(200);
+  await waitFor(() => peerA.messages.some((message) => message.type === "message" && message.id === id));
+  expect(peerC.messages.some((message) => message.type === "message" && message.id === id)).toBe(false);
+  expect((await edit(a, "stale", 0)).status).toBe(409);
+  expect((await edit(a, "", 1)).status).toBe(400);
+  expect((await edit(a, "a".repeat(65_537), 1)).status).toBe(400);
+  const proof = await (await f.request(a, `/api/shared-space/messages/${id}/proof`)).json() as { message: { textSha256: string; revision: number } };
+  expect(proof.message.textSha256).toBe(createHash("sha256").update("edited by receiver").digest("hex"));
+  expect(proof.message.revision).toBe(1);
+  expect((await f.request(a, "/api/shared-space/messages", { method: "POST", body: JSON.stringify(body) })).status).toBe(201);
+  const eventCountA = peerA.messages.length, eventCountB = peerB.messages.length;
+  const hide = (device: typeof a, hidden: boolean) => f.request(device, `/api/shared-space/messages/${id}/visibility`, {
+    method: "PUT", body: JSON.stringify({ hidden }),
+  });
+  expect((await hide(c, true)).status).toBe(404);
+  expect((await hide(b, true)).status).toBe(200);
+  await waitFor(() => peerB.messages.slice(eventCountB).some((message) => message.type === "message" && message.id === id));
+  expect(peerA.messages.slice(eventCountA).some((message) => message.type === "message" && message.id === id)).toBe(false);
+  const withoutToken = await fetch(f.base + `/api/shared-space/messages/${id}/visibility`, {
+    method: "PUT", headers: { "Content-Type": "application/json", Cookie: b.cookie, Origin: f.base }, body: JSON.stringify({ hidden: false }),
+  });
+  expect(withoutToken.status).toBe(403);
+  await f.restart();
+  const read = async (device: typeof a) => (await (await f.request(device, `/api/shared-space/messages/${id}`)).json()) as { message: { text: string; hidden: boolean; revision: number } };
+  expect((await read(a)).message).toMatchObject({ text: "edited by receiver", hidden: false, revision: 1 });
+  expect((await read(b)).message).toMatchObject({ text: "edited by receiver", hidden: true, revision: 1 });
+  expect((await hide(b, false)).status).toBe(200);
+  expect((await read(b)).message.hidden).toBe(false);
+}, 20_000);
+
 it("routes signaling between authorized peers and closes a revoked device", async () => {
   const f = await fixture();
   const a = await f.pair(), b = await f.pair();

@@ -36,6 +36,7 @@
 .shared-space-message { display: flex; min-width: 0; gap: 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); }
 .shared-space-message:last-child { border-bottom: 0; }
 .shared-space-message.is-selected { background: var(--accent-soft); }
+.shared-space-message.is-hidden { background: var(--paper); }
 .shared-space-message-check { display: flex; align-items: flex-start; padding: 6px 2px; }
 .shared-space-message-check input { width: 17px; min-width: 17px; height: 17px; min-height: 17px; padding: 0; margin: 0; accent-color: var(--accent); }
 .shared-space-message-main { flex: 1; min-width: 0; }
@@ -45,7 +46,9 @@
 .shared-space-message header time { white-space: nowrap; }
 .shared-space-text { margin: 3px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 13px; line-height: 1.45; }
 .shared-space-text a { color: var(--accent); }
-.shared-space-message-actions { display: inline-flex; justify-content: flex-end; gap: 2px; margin-left: auto; }
+.shared-space-message-actions { display: inline-flex; flex: 0 0 auto; justify-content: flex-end; gap: 2px; margin-left: auto; }
+.shared-space-page .shared-space-icon-button, .shared-space-edit-modal .shared-space-icon-button { display: inline-grid; width: 36px; min-width: 36px; height: 36px; min-height: 36px; flex: 0 0 36px; place-items: center; padding: 0; }
+.shared-space-icon-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .shared-space-message-actions button { color: var(--muted); border: 0; background: transparent; }
 .shared-space-message-actions button:hover { color: var(--ink); background: var(--paper); }
 :root[data-theme="dark"] .shared-space-message-actions button { border-color: transparent; background: transparent; }
@@ -67,7 +70,9 @@
 .shared-space-compose-top, .shared-space-compose-bottom { justify-content: space-between; flex-wrap: wrap; }
 .shared-space-compose-top label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; }
 .shared-space-compose select { min-height: 34px; max-width: min(280px, 56vw); padding: 5px 8px; }
-.shared-space-file-picker { min-height: 34px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.shared-space-file-picker { color: var(--ink); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.shared-space-file-picker:hover { background: var(--paper); }
+.shared-space-file-picker:has(input:disabled) { opacity: .5; cursor: default; }
 .shared-space-file-picker:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .shared-space-file-picker input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .shared-space-compose textarea { width: 100%; min-height: 64px; font-size: 16px; }
@@ -81,6 +86,10 @@
 .shared-space-modal p { color: var(--muted); }
 .shared-space-modal label { display: grid; gap: 6px; font-weight: 700; }
 .shared-space-modal-actions { justify-content: flex-end; margin-top: 16px; }
+.shared-space-edit-modal { display: grid; width: min(640px, 100%); max-height: calc(100dvh - 32px); gap: 12px; overflow-y: auto; }
+.shared-space-edit-modal textarea { width: 100%; min-height: min(32dvh, 200px); font-size: 16px; resize: vertical; }
+.shared-space-edit-modal .shared-space-error { margin: 0; color: var(--danger); }
+.shared-space-edit-modal .shared-space-modal-actions { margin-top: 0; }
 .shared-space-image-backdrop { z-index: 1300; }
 .shared-space-image-dialog { display: flex; width: min(1000px, 100%); max-height: 92dvh; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .shared-space-image-dialog header { display: flex; align-items: center; gap: 10px; }

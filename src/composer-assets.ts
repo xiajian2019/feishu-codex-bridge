@@ -249,23 +249,29 @@ export class ComposerAssetStore {
   private async requireDestination(asset: StoredComposerDraftAsset, item: StoredComposerTransferItem): Promise<string> {
     if (!STORAGE_NAME.test(asset.storage_name) || basename(asset.storage_name) !== asset.storage_name) throw new ComposerTransferError(409, "草稿附件路径无效。");
     const root = await realpath(this.attachmentDirectory).catch(() => null);
-    const path = join(this.attachmentDirectory, asset.storage_name);
+    if (!root) throw new ComposerTransferError(404, "草稿附件文件不存在或已变化。");
+    // Resolve the parent, not the hard-linked file: macOS may resolve a file
+    // to another link (including its still-present upload source).
+    const path = join(root, asset.storage_name);
     const info = await lstat(path).catch(() => null);
-    const canonical = info?.isFile() && !info.isSymbolicLink() ? await realpath(path).catch(() => null) : null;
-    if (!root || !canonical || dirname(canonical) !== root || info?.size !== item.size_bytes || !asset.file_identity
-      || await fileIdentity(path) !== asset.file_identity) throw new ComposerTransferError(404, "草稿附件文件不存在或已变化。");
-    return canonical;
+    if (!info?.isFile() || info.isSymbolicLink() || info.size !== item.size_bytes || !asset.file_identity
+      || await fileIdentity(path).catch(() => null) !== asset.file_identity) {
+      throw new ComposerTransferError(404, "草稿附件文件不存在或已变化。");
+    }
+    return path;
   }
 
   private async sourcePath(item: StoredComposerTransferItem): Promise<string | null> {
     const root = await realpath(this.transferDirectory).catch(() => null);
     const info = await lstat(item.local_path).catch(() => null);
     if (!info) return null;
-    const canonical = info.isFile() && !info.isSymbolicLink() ? await realpath(item.local_path).catch(() => null) : null;
-    if (!root || !canonical || !canonical.startsWith(root + sep) || dirname(canonical) !== join(root, item.transfer_id) || info.size !== item.size_bytes) {
+    // A source may already have another hard link in the attachment directory.
+    const parent = await realpath(dirname(item.local_path)).catch(() => null);
+    if (!root || !parent || !parent.startsWith(root + sep) || parent !== join(root, item.transfer_id)
+      || !info.isFile() || info.isSymbolicLink() || info.size !== item.size_bytes) {
       throw new ComposerTransferError(409, "传输文件路径无效或大小已变化。");
     }
-    return canonical;
+    return join(parent, basename(item.local_path));
   }
 
   private copyTempPath(asset: StoredComposerDraftAsset): string {

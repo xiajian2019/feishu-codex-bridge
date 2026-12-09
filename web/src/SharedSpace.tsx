@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 import { readBridgeJson } from "./bridge-json.js";
 import { getLocalDraftScope, LOCAL_DRAFT_SCOPE_EVENT, scopedStorageKey } from "./local-draft-scope.js";
 import { copyMobileText, downloadBridgeFile, isMobileApp, MOBILE_RESUME_EVENT } from "./mobile-runtime.js";
-import { acknowledgeSharedMessages, readOlderSharedMessages, readSharedAttachment, readSharedSpace, sendSharedOutboxItem, verifySharedDirectMessage, type SharedSpaceDevice, type SharedSpaceMessage, type SharedSpaceState } from "./shared-space-api.js";
+import { acknowledgeSharedMessages, editSharedMessage, readOlderSharedMessages, readSharedAttachment, readSharedMessage, readSharedSpace, sendSharedOutboxItem, setSharedMessageHidden, verifySharedDirectMessage, type SharedSpaceDevice, type SharedSpaceMessage, type SharedSpaceState } from "./shared-space-api.js";
 import { listSharedSpaceOutbox, removeSharedSpaceOutbox, saveSharedSpaceOutboxBatch, type SharedSpaceOutboxItem } from "./shared-space-outbox.js";
 import { SharedSpaceRealtime, type SharedSpacePeer } from "./shared-space-realtime.js";
 import "./shared-space.css";
@@ -21,7 +22,18 @@ function newId(): string {
 
 function mergeMessages(current: SharedSpaceMessage[], incoming: SharedSpaceMessage[]): SharedSpaceMessage[] {
   const byId = new Map(current.map((message) => [message.id, message]));
-  for (const message of incoming) byId.set(message.id, message);
+  for (const message of incoming) {
+    const previous = byId.get(message.id);
+    if (!previous) { byId.set(message.id, message); continue; }
+    const merged = { ...message };
+    if ((previous.revision ?? 0) > (message.revision ?? 0)) {
+      merged.text = previous.text; merged.revision = previous.revision; merged.editedAt = previous.editedAt;
+    }
+    if ((previous.visibilityRevision ?? 0) > (message.visibilityRevision ?? 0)) {
+      merged.hidden = previous.hidden; merged.visibilityRevision = previous.visibilityRevision;
+    }
+    byId.set(message.id, merged);
+  }
   return [...byId.values()].sort((a, b) => a.seq - b.seq);
 }
 
@@ -41,6 +53,8 @@ export function SharedSpace(): ReactElement {
   const [me, setMe] = useState<{ id: string; name: string } | null>(null);
   const [devices, setDevices] = useState<SharedSpaceDevice[]>([]);
   const [messages, setMessages] = useState<SharedSpaceMessage[]>([]);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const [peers, setPeers] = useState<SharedSpacePeer[]>([]);
   const [connection, setConnection] = useState<"connecting" | "connected" | "disconnected">("connecting");
   const [turnConfigured, setTurnConfigured] = useState(false);
@@ -56,8 +70,10 @@ export function SharedSpace(): ReactElement {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasOlder, setHasOlder] = useState(true);
   const [selecting, setSelecting] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [targetMessages, setTargetMessages] = useState<SharedSpaceMessage[] | null>(null);
+  const [editingMessage, setEditingMessage] = useState<SharedSpaceMessage | null>(null);
   const [targets, setTargets] = useState<SessionTarget[]>([]);
   const [targetId, setTargetId] = useState("");
   const [targetBusy, setTargetBusy] = useState(false);
@@ -82,7 +98,7 @@ export function SharedSpace(): ReactElement {
 
   useEffect(() => {
     setText(""); setFiles([]); setRecipient(""); setMessages([]); setDevices([]); setMe(null); setOutbox([]); setError(""); setNotice(""); setHasOlder(true);
-    setSelecting(false); setSelectedIds(new Set()); setTargetMessages(null);
+    setSelecting(false); setShowHidden(false); setSelectedIds(new Set()); setTargetMessages(null); setEditingMessage(null);
     if (!scope) return;
     const key = scopedStorageKey("shared-space-draft", "", scope);
     try { if (key) setText(window.localStorage.getItem(key) ?? ""); } catch { /* Keep the input usable without storage. */ }
@@ -121,6 +137,20 @@ export function SharedSpace(): ReactElement {
       });
     };
     refreshRef.current = refresh;
+    const refreshLoadedHistory = async (): Promise<void> => {
+      const loaded = messagesRef.current;
+      if (loaded.length <= 100) return;
+      const earliest = loaded[0]!.seq;
+      let before = loaded[loaded.length - 100]!.seq;
+      try {
+        while (!disposed && before > earliest) {
+          const result = await readOlderSharedMessages(scope, before);
+          if (disposed || scope !== getLocalDraftScope() || !result.messages.length) return;
+          setMessages((current) => mergeMessages(current, result.messages));
+          before = result.messages[0]!.seq;
+        }
+      } catch { /* A later reconnect or manual history load can retry. */ }
+    };
     const loadOutbox = async (): Promise<SharedSpaceOutboxItem[]> => {
       const items = await listSharedSpaceOutbox(scope);
       if (!disposed && scope === getLocalDraftScope()) setOutbox(items);
@@ -170,7 +200,10 @@ export function SharedSpace(): ReactElement {
       onStatus: (status) => {
         if (disposed) return;
         setConnection(status);
-        if (status === "connected") window.setTimeout(() => { if (!disposed) void flush(); }, 600);
+        if (status === "connected") {
+          void refreshLoadedHistory();
+          window.setTimeout(() => { if (!disposed) void flush(); }, 600);
+        }
       },
       onPeers: (next) => {
         if (disposed) return;
@@ -178,8 +211,13 @@ export function SharedSpace(): ReactElement {
         const key = JSON.stringify(next.map((peer) => [peer.id, peer.deviceId, peer.name]).sort((a, b) => a[0]!.localeCompare(b[0]!)));
         if (key !== rosterKey) { rosterKey = key; refresh(); }
       },
-      onUpdate: () => {
+      onUpdate: (id) => {
         if (disposed) return;
+        // Refresh the specific message as well: it may be older than the latest page.
+        void readSharedMessage(scope, id).then((message) => {
+          if (!disposed && scope === getLocalDraftScope()) setMessages((current) =>
+            current.some((item) => item.id === message.id) ? mergeMessages(current, [message]) : current);
+        }).catch(() => { /* The page refresh below remains the fallback. */ });
         window.clearTimeout(refreshTimer);
         refreshTimer = window.setTimeout(refresh, 650);
       },
@@ -287,9 +325,36 @@ export function SharedSpace(): ReactElement {
     finally { setTargetBusy(false); }
   };
 
+  const editMessage = async (message: SharedSpaceMessage, nextText: string, revision: number): Promise<void> => {
+    if (!scope) throw new Error("设备授权已失效，请重新进入共享空间。");
+    try {
+      const updated = await editSharedMessage(scope, message.id, nextText, revision);
+      if (scope !== getLocalDraftScope()) return;
+      setMessages((current) => mergeMessages(current, [updated]));
+      setError("");
+    } catch (cause) {
+      // Keep the user's draft while refreshing the current revision after a conflict.
+      try {
+        const latest = await readSharedMessage(scope, message.id);
+        if (scope === getLocalDraftScope()) setMessages((current) => mergeMessages(current, [latest]));
+      } catch { /* Preserve the original error. */ }
+      throw cause;
+    }
+  };
+  const setHidden = async (message: SharedSpaceMessage, hidden: boolean): Promise<void> => {
+    if (!scope) throw new Error("设备授权已失效，请重新进入共享空间。");
+    const updated = await setSharedMessageHidden(scope, message.id, hidden);
+    if (scope !== getLocalDraftScope()) return;
+    setMessages((current) => mergeMessages(current, [updated]));
+    if (hidden) setShowHidden(false);
+    setSelectedIds((current) => { const next = new Set(current); next.delete(message.id); return next; });
+    setError("");
+  };
+
   const onlineIds = new Set(peers.map((peer) => peer.deviceId));
   if (me && connection === "connected") onlineIds.add(me.id);
-  const selectedMessages = messages.filter((message) => selectedIds.has(message.id));
+  const visibleMessages = showHidden ? messages : messages.filter((message) => !message.hidden);
+  const selectedMessages = visibleMessages.filter((message) => selectedIds.has(message.id));
   const connectionLabel = connection === "connected" ? "空间已连接" : connection === "connecting" ? "正在连接…" : "连接已中断";
   return <main className="page-main shared-space-page" aria-label="共享空间">
     <header className="shared-space-heading">
@@ -327,20 +392,22 @@ export function SharedSpace(): ReactElement {
       </aside>
       <section className="shared-space-conversation" aria-label="共享消息">
         <div className="shared-space-toolbar">
-          {selecting ? <><span role="status">已选 {selectedIds.size} 条</span>
-            <button type="button" onClick={() => setSelectedIds(new Set(messages.map((message) => message.id)))}>全选已加载</button>
-            <button type="button" onClick={() => { setSelecting(false); setSelectedIds(new Set()); }}>取消</button>
-            <button type="button" className="primary" disabled={!selectedMessages.length} onClick={() => void selectTarget(selectedMessages)}>加入 Session 草稿</button></>
-            : <><span>消息</span><button type="button" disabled={!messages.length} onClick={() => setSelecting(true)}>多选</button></>}
+          {selecting ? <><span role="status">已选 {selectedMessages.length} 条</span>
+            <button type="button" className="shared-space-icon-button" aria-label="全选已加载消息" title="全选已加载消息" onClick={() => setSelectedIds(new Set(visibleMessages.map((message) => message.id)))}><SpaceIcon name="selectAll" /></button>
+            <button type="button" className="shared-space-icon-button" aria-label="取消多选" title="取消多选" onClick={() => { setSelecting(false); setSelectedIds(new Set()); }}><SpaceIcon name="cancel" /></button>
+            <button type="button" className="primary shared-space-icon-button" aria-label="将所选消息加入 Session 草稿" title="将所选消息加入 Session 草稿" disabled={!selectedMessages.length} onClick={() => void selectTarget(selectedMessages)}><SpaceIcon name="draft" /></button></>
+            : <><span>消息</span><button type="button" className="shared-space-icon-button" aria-label={showHidden ? "不显示已隐藏消息" : "显示已隐藏消息"} title={showHidden ? "不显示已隐藏消息" : "显示已隐藏消息"} aria-pressed={showHidden} onClick={() => setShowHidden((value) => !value)}><SpaceIcon name={showHidden ? "hide" : "show"} /></button>
+              <button type="button" className="shared-space-icon-button" aria-label="多选消息" title="多选消息" disabled={!visibleMessages.length} onClick={() => setSelecting(true)}><SpaceIcon name="select" /></button></>}
         </div>
         <div ref={messageList} className="shared-space-message-list" onScroll={(event) => {
           const list = event.currentTarget;
           followLatest.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
         }}>
           {hasOlder && messages.length >= 100 ? <button type="button" className="shared-space-more" disabled={loadingOlder} onClick={() => void loadOlder()}>{loadingOlder ? "正在加载…" : "加载更早消息"}</button> : null}
-          {messages.length ? messages.map((message) => <SharedSpaceMessageCard key={message.id} message={message} mine={message.senderId === me?.id} scope={scope} devices={devices}
+          {visibleMessages.length ? visibleMessages.map((message) => <SharedSpaceMessageCard key={message.id} message={message} mine={message.senderId === me?.id} scope={scope} devices={devices}
             selecting={selecting} selected={selectedIds.has(message.id)} onSelect={(checked) => setSelectedIds((current) => { const next = new Set(current); if (checked) next.add(message.id); else next.delete(message.id); return next; })}
-            onImport={() => void selectTarget([message])} onError={setError} />) : <div className="shared-space-empty"><strong>从一条消息开始</strong><span>发送文字、链接或附件，其他设备上线后会在这里看到。</span></div>}
+            onImport={() => void selectTarget([message])} onStartEdit={() => setEditingMessage(message)}
+            onSetHidden={(hidden) => setHidden(message, hidden)} onError={setError} />) : <div className="shared-space-empty"><strong>{messages.length ? "暂无可见消息" : "从一条消息开始"}</strong><span>{messages.length ? "可通过上方图标显示已隐藏消息。" : "发送文字、链接或附件，其他设备上线后会在这里看到。"}</span></div>}
         </div>
         {outbox.length ? <section className="shared-space-outbox" aria-label="待发送队列"><div><strong>待发送 {outbox.length} 项</strong><button type="button" onClick={() => flushRef.current()} disabled={!!sending}>重试</button></div>
           <ul>{outbox.map((item) => <li key={item.id}><span>{item.fileName || item.text.slice(0, 48) || "消息"}{sending === item.id ? ` · 正在发送 ${progress}` : " · 等待重试"}</span>
@@ -348,7 +415,7 @@ export function SharedSpace(): ReactElement {
         </section> : null}
         <form className="shared-space-compose" onSubmit={(event) => void submit(event)}>
           <div className="shared-space-compose-top"><label>发送给 <select value={recipient} disabled={queueing} onChange={(event) => setRecipient(event.target.value)} aria-label="发送目标"><option value="">所有设备</option>{devices.filter((device) => device.id !== me?.id).map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>
-            <label className="shared-space-file-picker">添加附件<input ref={fileInput} type="file" multiple disabled={queueing} onChange={(event) => { const selected = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; setFiles((current) => [...current, ...selected]); }} /></label></div>
+            <label className="shared-space-file-picker shared-space-icon-button" title="添加附件"><SpaceIcon name="attachment" /><input ref={fileInput} aria-label="添加附件" type="file" multiple disabled={queueing} onChange={(event) => { const selected = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; setFiles((current) => [...current, ...selected]); }} /></label></div>
           <textarea aria-label="共享内容" placeholder="输入文字或粘贴链接…" disabled={queueing} value={text} onChange={(event) => updateText(event.target.value)} />
           {files.length ? <ul className="shared-space-selected">{files.map((file, index) => <SelectedAttachment key={`${file.name}:${file.lastModified}:${index}`} file={file} disabled={queueing} onRemove={() => setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))} />)}</ul> : null}
           <div className="shared-space-compose-bottom"><small>接收方离线时保留，重新上线后同步。</small><button type="submit" className="primary" disabled={!scope || queueing || (!text.trim() && files.length === 0)}>{queueing ? "正在保存…" : "发送"}</button></div>
@@ -360,9 +427,88 @@ export function SharedSpace(): ReactElement {
         {error ? <p className="shared-space-error" role="alert">{error}</p> : null}
         <label>目标 Session<select aria-label="目标 Session" value={targetId} onChange={(event) => setTargetId(event.target.value)} disabled={targetBusy}><option value="">请选择</option>{targets.map((target) => <option key={`${target.id}:${target.createdAt}`} value={target.id}>{target.name}</option>)}</select></label>
         {!targetBusy && !targets.length ? <p className="muted">没有可用的 Session。</p> : null}
-        <div className="shared-space-modal-actions"><button type="button" disabled={targetBusy} onClick={() => setTargetMessages(null)}>取消</button><button className="primary" type="button" disabled={targetBusy || !targetId} onClick={() => void importToSession()}>{targetBusy ? "正在确认…" : "加入草稿"}</button></div>
+        <div className="shared-space-modal-actions"><button type="button" disabled={targetBusy} onClick={() => setTargetMessages(null)}>取消</button><button className="primary shared-space-icon-button" type="button" disabled={targetBusy || !targetId} aria-label={targetBusy ? "正在确认" : "加入草稿"} title={targetBusy ? "正在确认" : "加入草稿"} onClick={() => void importToSession()}><SpaceIcon name="draft" /></button></div>
       </section></div> : null}
+    {editingMessage ? <MessageEditDialog message={editingMessage} onEdit={(nextText, revision) => editMessage(editingMessage, nextText, revision)} onClose={() => setEditingMessage(null)} /> : null}
   </main>;
+}
+
+type SpaceIconName = "copy" | "draft" | "attachment" | "download" | "edit" | "hide" | "show" | "save" | "cancel" | "select" | "selectAll" | "check";
+function SpaceIcon({ name }: { name: SpaceIconName }): ReactElement {
+  const paths: Record<SpaceIconName, ReactElement> = {
+    copy: <><rect x="8" y="8" width="11" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2" /></>,
+    draft: <><path d="M5 4h10l4 4v12H5zM15 4v4h4M8 12h8M8 16h5" /><path d="M18 13v6M15 16h6" /></>,
+    attachment: <path d="m8 12 6.5-6.5a3 3 0 0 1 4.2 4.2l-8.5 8.5a4.5 4.5 0 0 1-6.4-6.4l8-8M7 14l7-7" />,
+    download: <><path d="M12 3v12m-4-4 4 4 4-4M5 17v3h14v-3" /></>,
+    edit: <><path d="m4 20 4-.8L19 8.2 15.8 5 4.8 16zM14.5 6.3l3.2 3.2" /></>,
+    hide: <><path d="M3 3l18 18M10.7 10.7a2 2 0 0 0 2.6 2.6M9.3 5.3A10.4 10.4 0 0 1 12 5c4.7 0 8 4 9 7a11.8 11.8 0 0 1-3 4M6.2 6.3A12.3 12.3 0 0 0 3 12c1 3 4.3 7 9 7a10 10 0 0 0 3-.5" /></>,
+    show: <><path d="M3 12c1-3 4.3-7 9-7s8 4 9 7c-1 3-4.3 7-9 7s-8-4-9-7z" /><circle cx="12" cy="12" r="2.5" /></>,
+    save: <><path d="M5 4h12l2 2v14H5zM8 4v6h8V4M8 20v-6h8v6" /></>,
+    cancel: <path d="M5 5l14 14M19 5 5 19" />,
+    select: <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="m8 12 2.5 2.5L16 9" /></>,
+    selectAll: <><path d="M4 11V4h7M13 4h7v7M20 13v7h-7M11 20H4v-7" /><path d="m8 12 2.5 2.5L16 9" /></>,
+    check: <path d="m5 12 4 4L19 6" />,
+  };
+  return <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">{paths[name]}</svg>;
+}
+
+function MessageEditDialog({ message, onEdit, onClose }: {
+  message: SharedSpaceMessage; onEdit: (text: string, revision: number) => Promise<void>; onClose: () => void;
+}): ReactElement {
+  const [text, setText] = useState(message.text);
+  const [revision] = useState(message.revision ?? 0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const dialogRef = useRef<HTMLElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const stateRef = useRef({ busy, onClose });
+  stateRef.current = { busy, onClose };
+
+  useEffect(() => {
+    const previous = document.activeElement;
+    inputRef.current?.focus({ preventScroll: true });
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.preventDefault(); event.stopPropagation();
+        if (!stateRef.current.busy) stateRef.current.onClose();
+      } else if (event.key === "Tab") {
+        const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>("textarea:not(:disabled), button:not(:disabled)") ?? []);
+        if (!controls.length) { event.preventDefault(); return; }
+        const first = controls[0]!, last = controls[controls.length - 1]!;
+        if (event.shiftKey && (document.activeElement === first || !dialogRef.current?.contains(document.activeElement))) {
+          event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !dialogRef.current?.contains(document.activeElement))) {
+          event.preventDefault(); first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
+  const save = async (): Promise<void> => {
+    if (!text.trim()) { setError("文字消息不能为空。"); return; }
+    if (new TextEncoder().encode(text).byteLength > 64 * 1024) { setError("文字不能超过 64 KiB，请拆分后发送。"); return; }
+    setBusy(true); setError("");
+    try { await onEdit(text, revision); onClose(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "编辑消息失败。"); }
+    finally { setBusy(false); }
+  };
+
+  return createPortal(<div className="shared-space-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
+    <section ref={dialogRef} className="shared-space-modal shared-space-edit-modal" role="dialog" aria-modal="true" aria-label="编辑消息">
+      <h2>编辑消息</h2>
+      <textarea ref={inputRef} aria-label="编辑消息内容" value={text} disabled={busy} onChange={(event) => setText(event.target.value)} />
+      {error ? <p className="shared-space-error" role="alert">{error}</p> : null}
+      <div className="shared-space-modal-actions">
+        <button className="shared-space-icon-button" type="button" aria-label="取消编辑" title="取消编辑" disabled={busy} onClick={onClose}><SpaceIcon name="cancel" /></button>
+        <button className="primary shared-space-icon-button" type="button" aria-label="保存编辑" title="保存编辑" disabled={busy} onClick={() => void save()}><SpaceIcon name="save" /></button>
+      </div>
+    </section>
+  </div>, document.body);
 }
 
 function isPreviewableImage(type: string): boolean {
@@ -448,11 +594,19 @@ function SharedImage({ scope, message }: { scope: string | null; message: Shared
   </>;
 }
 
-function SharedSpaceMessageCard({ message, mine, scope, devices, selecting, selected, onSelect, onImport, onError }: {
+function SharedSpaceMessageCard({ message, mine, scope, devices, selecting, selected, onSelect, onImport, onStartEdit, onSetHidden, onError }: {
   message: SharedSpaceMessage; mine: boolean; scope: string | null; devices: SharedSpaceDevice[]; selecting: boolean; selected: boolean;
-  onSelect: (selected: boolean) => void; onImport: () => void; onError: (message: string) => void;
+  onSelect: (selected: boolean) => void; onImport: () => void; onStartEdit: () => void;
+  onSetHidden: (hidden: boolean) => Promise<void>; onError: (message: string) => void;
 }): ReactElement {
   const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const toggleHidden = async (): Promise<void> => {
+    setBusy(true);
+    try { await onSetHidden(!message.hidden); }
+    catch (cause) { onError(cause instanceof Error ? cause.message : "修改消息显示状态失败。"); }
+    finally { setBusy(false); }
+  };
   const attachment = message.attachment;
   const download = async (): Promise<void> => {
     if (!attachment) return;
@@ -482,17 +636,20 @@ function SharedSpaceMessageCard({ message, mine, scope, devices, selecting, sele
   };
   const targetName = message.recipientId ? devices.find((device) => device.id === message.recipientId)?.name || "指定设备" : "所有设备";
   const delivery = mine ? (message.delivery.total ? `已送达 ${message.delivery.delivered}/${message.delivery.total}` : "已保存到 Bridge") : "已收到";
-  return <article className={`shared-space-message${mine ? " is-mine" : ""}${selected ? " is-selected" : ""}`}>
+  return <article className={`shared-space-message${mine ? " is-mine" : ""}${selected ? " is-selected" : ""}${message.hidden ? " is-hidden" : ""}`}>
     {selecting ? <label className="shared-space-message-check"><input type="checkbox" checked={selected} onChange={(event) => onSelect(event.target.checked)} aria-label={`选择 ${message.senderName} 的消息`} /></label> : null}
     <div className="shared-space-message-main">
-      <header><strong>{message.senderName}</strong><span>→ {targetName}</span><time title={new Date(message.createdAt).toLocaleString("zh-CN", { hour12: false })}>{formatMessageTime(message.createdAt)}</time><small className="shared-space-delivery">{delivery}</small>
-        {!selecting ? <span className="shared-space-message-actions">{message.text ? <button type="button" onClick={() => void copy()}>{copied ? "已复制" : "复制"}</button> : null}<button type="button" onClick={onImport} aria-label="加入 Session 草稿">加入草稿</button></span> : null}
+      <header><strong>{message.senderName}</strong><span>→ {targetName}</span><time title={new Date(message.createdAt).toLocaleString("zh-CN", { hour12: false })}>{formatMessageTime(message.createdAt)}</time><small className="shared-space-delivery">{delivery}</small>{message.editedAt ? <small>已编辑</small> : null}{message.hidden ? <small>已隐藏</small> : null}
+        {!selecting ? <span className="shared-space-message-actions">{message.text ? <><button className="shared-space-icon-button" type="button" aria-label={copied ? "已复制" : "复制消息"} title={copied ? "已复制" : "复制消息"} onClick={() => void copy()}><SpaceIcon name={copied ? "check" : "copy"} /></button>
+          <button className="shared-space-icon-button" type="button" aria-label="编辑消息" title="编辑消息" onClick={onStartEdit}><SpaceIcon name="edit" /></button></> : null}
+          <button className="shared-space-icon-button" type="button" onClick={onImport} aria-label="加入 Session 草稿" title="加入 Session 草稿"><SpaceIcon name="draft" /></button>
+          <button className="shared-space-icon-button" type="button" disabled={busy} onClick={() => void toggleHidden()} aria-label={message.hidden ? "恢复显示消息" : "隐藏消息"} title={message.hidden ? "恢复显示消息" : "隐藏消息"}><SpaceIcon name={message.hidden ? "show" : "hide"} /></button></span> : null}
       </header>
       {message.text ? <p className="shared-space-text">{message.text.split(/(https?:\/\/[^\s<>]+)/g).map((part, index) => /^https?:\/\//.test(part) ? <a key={index} href={part} target="_blank" rel="noopener noreferrer">{part}</a> : part)}</p> : null}
       {attachment ? <div className="shared-space-attachment">
         {isPreviewableImage(attachment.mime) ? <SharedImage scope={scope} message={message} /> : <span className="shared-space-file-icon" aria-hidden="true">▤</span>}
         <span className="shared-space-attachment-name" title={attachment.mime.startsWith("image/") ? undefined : attachment.name}>{attachment.mime.startsWith("image/") ? null : attachment.name}<small>{formatSize(attachment.size)}</small></span>
-        <button type="button" onClick={() => void download()}>下载</button>
+        <button className="shared-space-icon-button" type="button" aria-label="下载附件" title="下载附件" onClick={() => void download()}><SpaceIcon name="download" /></button>
       </div> : null}
     </div>
   </article>;

@@ -4564,10 +4564,11 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
 
   public renewWebAuthSessionExpiry(sessionId: string, tokenHash: string, now: string, expiresAt: string): void {
     try {
-      this.db.prepare(`UPDATE web_auth_sessions SET expires_at = ?
+      // Renewal is best effort: never stall an authenticated read behind a writer.
+      this.withoutBusyWait(() => this.db.prepare(`UPDATE web_auth_sessions SET expires_at = ?
         WHERE session_id = ? AND token_hash = ? AND revoked_at IS NULL
           AND expires_at > ? AND expires_at < ?`)
-        .run(expiresAt, sessionId, tokenHash, now, expiresAt);
+        .run(expiresAt, sessionId, tokenHash, now, expiresAt));
     } catch (error) {
       if (!isSqliteBusyError(error)) throw error;
       // Keep the current valid expiry and retry on the next browser request.

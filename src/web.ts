@@ -3167,6 +3167,28 @@ export class DashboardServer {
         sendJson(response, 200, { message });
         return;
       }
+      if (request.method === "PATCH" && messageMatch) {
+        const body = await readJsonBody(request, 512 * 1024);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (typeof body.text !== "string" || Buffer.byteLength(body.text, "utf8") > 64 * 1024
+          || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new SharedSpaceError(400, "消息内容或版本无效。");
+        const message = store.editMessage(deviceId, messageMatch[1]!, body.text, Number(body.revision));
+        if (!message) throw new SharedSpaceError(404, "消息不存在。");
+        hub.announceMessage(message);
+        sendJson(response, 200, { message });
+        return;
+      }
+      const visibilityMatch = /^\/api\/shared-space\/messages\/([0-9a-f-]+)\/visibility$/i.exec(url.pathname);
+      if (request.method === "PUT" && visibilityMatch) {
+        const body = await readJsonBody(request);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (typeof body.hidden !== "boolean") throw new SharedSpaceError(400, "消息显示状态无效。");
+        const message = store.setMessageHidden(deviceId, visibilityMatch[1]!, body.hidden);
+        if (!message) throw new SharedSpaceError(404, "消息不存在。");
+        hub.announceVisibility(message.id, deviceId);
+        sendJson(response, 200, { message });
+        return;
+      }
       if (request.method === "POST" && url.pathname === "/api/shared-space/messages") {
         const body = await readJsonBody(request, 512 * 1024);
         if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
