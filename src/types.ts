@@ -281,6 +281,13 @@ export interface BridgeConfig {
   };
   codex: {
     cliPath: string;
+    /** Opt-in MCP access for Bridge-owned Codex runs; never changes a Codex home. */
+    openViking?: {
+      taskDesk: boolean;
+      direct: boolean;
+      mcpUrl: string;
+      bearerTokenEnvVar?: string;
+    };
     env: {
       HTTP_PROXY?: string;
       HTTPS_PROXY?: string;

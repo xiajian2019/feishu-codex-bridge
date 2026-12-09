@@ -1725,13 +1725,12 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
               }
               if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
             }
-            for (const file of imported.legacyFiles) {
-              await composer.addAttachment(file);
-              if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
-            }
             if (imported.text) composer.setText(appendComposerTransferText(composer.getState().text, imported.text));
             processedForwardIdRef.current = forward.id;
             forwardConsumedRef.current(forward.id);
+            if (imported.needsUpgrade) attachmentErrorRef.current(imported.text.trim()
+              ? "文字已加入；附件需升级 Bridge，原件保留。"
+              : "附件未加入，请升级 Bridge；原件仍在共享空间。");
           } catch (error) {
             if (!cancelled) {
               attachmentErrorRef.current(error instanceof Error ? error.message : "共享空间内容导入失败。");

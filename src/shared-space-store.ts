@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { SqliteDatabase } from "./sqlite.js";
 
 export class SharedSpaceError extends Error {
@@ -15,6 +16,10 @@ export interface SharedSpaceMessage {
   attachment: { id: string; name: string; mime: string; size: number; sha256: string } | null;
   delivery: { total: number; delivered: number };
   deliveredAt: number | null;
+  revision: number;
+  editedAt: number | null;
+  hidden: boolean;
+  visibilityRevision: number;
 }
 
 export interface SharedSpaceUpload {
@@ -63,6 +68,21 @@ CREATE TABLE IF NOT EXISTS shared_space_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_shared_space_messages_sender ON shared_space_messages(sender_id, seq);
 CREATE INDEX IF NOT EXISTS idx_shared_space_messages_recipient ON shared_space_messages(recipient_id, seq);
+CREATE TABLE IF NOT EXISTS shared_space_message_edits (
+  message_id TEXT PRIMARY KEY,
+  original_text_sha256 TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  edited_at INTEGER NOT NULL,
+  FOREIGN KEY(message_id) REFERENCES shared_space_messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS shared_space_message_visibility (
+  message_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  hidden INTEGER NOT NULL CHECK(hidden IN (0, 1)),
+  revision INTEGER NOT NULL,
+  PRIMARY KEY(message_id, device_id),
+  FOREIGN KEY(message_id) REFERENCES shared_space_messages(message_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS shared_space_receipts (
   message_id TEXT NOT NULL,
   device_id TEXT NOT NULL,
@@ -72,12 +92,18 @@ CREATE TABLE IF NOT EXISTS shared_space_receipts (
 );
 `;
 
+const textDigest = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+
 const MESSAGE_SELECT = `SELECT m.*,
   u.file_name, u.mime_type, u.size_bytes, u.sha256,
   (SELECT count(*) FROM shared_space_receipts r WHERE r.message_id = m.message_id) AS receipt_total,
   (SELECT count(*) FROM shared_space_receipts r WHERE r.message_id = m.message_id AND r.delivered_at IS NOT NULL) AS receipt_delivered,
-  (SELECT r.delivered_at FROM shared_space_receipts r WHERE r.message_id = m.message_id AND r.device_id = ?) AS viewer_delivered_at
-  FROM shared_space_messages m LEFT JOIN shared_space_uploads u ON u.upload_id = m.attachment_id`;
+  (SELECT r.delivered_at FROM shared_space_receipts r WHERE r.message_id = m.message_id AND r.device_id = ?) AS viewer_delivered_at,
+  coalesce(e.revision, 0) AS edit_revision, e.edited_at,
+  coalesce(v.hidden, 0) AS viewer_hidden, coalesce(v.revision, 0) AS visibility_revision
+  FROM shared_space_messages m LEFT JOIN shared_space_uploads u ON u.upload_id = m.attachment_id
+  LEFT JOIN shared_space_message_edits e ON e.message_id = m.message_id
+  LEFT JOIN shared_space_message_visibility v ON v.message_id = m.message_id AND v.device_id = ?`;
 
 export class SharedSpaceStore {
   constructor(private readonly db: SqliteDatabase, private readonly now: () => number = Date.now) { db.exec(SCHEMA); }
@@ -101,22 +127,23 @@ export class SharedSpaceStore {
     const rows = this.db.prepare(`${MESSAGE_SELECT}
       WHERE (m.sender_id = ? OR m.recipient_id IS NULL OR m.recipient_id = ?)
         AND (? IS NULL OR m.seq < ?)
-      ORDER BY m.seq DESC LIMIT ?`).all(viewer, viewer, viewer, before, before, Math.max(1, Math.min(100, limit))) as Record<string, unknown>[];
+      ORDER BY m.seq DESC LIMIT ?`).all(viewer, viewer, viewer, viewer, before, before, Math.max(1, Math.min(100, limit))) as Record<string, unknown>[];
     return rows.reverse().map(mapMessage);
   }
 
   getMessage(viewer: string, id: string): SharedSpaceMessage | null {
     const row = this.db.prepare(`${MESSAGE_SELECT}
       WHERE m.message_id = ? AND (m.sender_id = ? OR m.recipient_id IS NULL OR m.recipient_id = ?)`)
-      .get(viewer, id, viewer, viewer) as Record<string, unknown> | undefined;
+      .get(viewer, viewer, id, viewer, viewer) as Record<string, unknown> | undefined;
     return row ? mapMessage(row) : null;
   }
 
   createMessage(input: { id: string; senderId: string; senderName: string; recipientId: string | null; text: string; attachmentId: string | null }, recipients: string[]): SharedSpaceMessage {
     const previous = this.getMessage(input.senderId, input.id);
     if (previous) {
+      const edit = this.db.prepare("SELECT original_text_sha256 FROM shared_space_message_edits WHERE message_id = ?").get(input.id) as { original_text_sha256: string } | undefined;
       if (previous.senderId !== input.senderId || previous.recipientId !== input.recipientId
-        || previous.text !== input.text || (previous.attachment?.id ?? null) !== input.attachmentId) {
+        || (edit ? edit.original_text_sha256 !== textDigest(input.text) : previous.text !== input.text) || (previous.attachment?.id ?? null) !== input.attachmentId) {
         throw new SharedSpaceError(409, "消息编号已用于其他内容。") ;
       }
       return previous;
@@ -142,6 +169,40 @@ export class SharedSpaceStore {
       throw error;
     }
     return this.getMessage(input.senderId, input.id)!;
+  }
+
+  editMessage(viewer: string, id: string, text: string, expectedRevision: number): SharedSpaceMessage | null {
+    const message = this.getMessage(viewer, id);
+    if (!message) return null;
+    if (!message.text || !text.trim()) throw new SharedSpaceError(400, "只能编辑非空文字消息。");
+    if (message.revision !== expectedRevision) throw new SharedSpaceError(409, "消息已被其他设备修改，请重新打开编辑。");
+    if (message.text === text) return message;
+    this.db.exec("SAVEPOINT shared_space_edit");
+    try {
+      this.db.prepare(`INSERT OR IGNORE INTO shared_space_message_edits(message_id, original_text_sha256, revision, edited_at)
+        VALUES (?, ?, 0, ?)`).run(id, textDigest(message.text), this.now());
+      const updated = this.db.prepare(`UPDATE shared_space_message_edits SET revision = revision + 1, edited_at = ?
+        WHERE message_id = ? AND revision = ?`).run(this.now(), id, expectedRevision);
+      if (!updated.changes) throw new SharedSpaceError(409, "消息已被其他设备修改，请重新打开编辑。");
+      this.db.prepare("UPDATE shared_space_messages SET text = ? WHERE message_id = ?").run(text, id);
+      this.db.exec("RELEASE SAVEPOINT shared_space_edit");
+    } catch (error) {
+      this.db.exec("ROLLBACK TO SAVEPOINT shared_space_edit");
+      this.db.exec("RELEASE SAVEPOINT shared_space_edit");
+      throw error;
+    }
+    return this.getMessage(viewer, id)!;
+  }
+
+  setMessageHidden(viewer: string, id: string, hidden: boolean): SharedSpaceMessage | null {
+    const message = this.getMessage(viewer, id);
+    if (!message) return null;
+    if (message.hidden !== hidden) {
+      this.db.prepare(`INSERT INTO shared_space_message_visibility(message_id, device_id, hidden, revision) VALUES (?, ?, ?, 1)
+        ON CONFLICT(message_id, device_id) DO UPDATE SET hidden = excluded.hidden, revision = shared_space_message_visibility.revision + 1`)
+        .run(id, viewer, hidden ? 1 : 0);
+    }
+    return this.getMessage(viewer, id)!;
   }
 
   acknowledge(viewer: string, id: string): SharedSpaceMessage | null {
@@ -204,6 +265,8 @@ function mapMessage(row: Record<string, unknown>): SharedSpaceMessage {
     attachment: row.attachment_id == null ? null : { id: String(row.attachment_id), name: String(row.file_name), mime: String(row.mime_type), size: Number(row.size_bytes), sha256: String(row.sha256) },
     delivery: { total: Number(row.receipt_total), delivered: Number(row.receipt_delivered) },
     deliveredAt: row.viewer_delivered_at == null ? null : Number(row.viewer_delivered_at),
+    revision: Number(row.edit_revision), editedAt: row.edited_at == null ? null : Number(row.edited_at),
+    hidden: Boolean(row.viewer_hidden), visibilityRevision: Number(row.visibility_revision),
   };
 }
 

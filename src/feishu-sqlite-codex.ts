@@ -35,6 +35,7 @@ import {
   type CodexAppServerQueryClient,
 } from "./codex-app-server.js";
 import { isDirectExecutionMode } from "./config.js";
+import { buildOpenVikingCodexConfig } from "./openviking-codex.js";
 import type { StateDatabase } from "./db.js";
 import {
   resolveSharedFeishuCredentials,
@@ -235,9 +236,14 @@ export class FeishuSqliteCodexRuntime {
         clientName: "feishu_codex_bridge_readonly",
         clientTitle: "Feishu Codex Bridge (read-only)",
       }));
+    const codexEnvironment = buildDirectCodexEnvironment(config);
+    const openVikingConfig = buildOpenVikingCodexConfig(
+      config, "direct", codexEnvironment, (message) => this.logger.warn(message),
+    );
     this.codex = new Codex({
       codexPathOverride: config.codex.cliPath,
-      env: buildDirectCodexEnvironment(config),
+      env: codexEnvironment,
+      ...(openVikingConfig ? { config: openVikingConfig } : {}),
     });
     this.stopped = new Promise<void>((resolvePromise) => {
       this.resolveStopped = resolvePromise;
