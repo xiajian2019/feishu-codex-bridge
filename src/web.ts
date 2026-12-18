@@ -13,6 +13,7 @@ import { SharedSpaceError } from "./shared-space-store.js";
 import { MobileIosOta } from "./mobile-ios-ota.js";
 import { MobileIosTestflight } from "./mobile-ios-testflight.js";
 import { WorkbenchError, WorkbenchService } from "./workbench.js";
+import { ResetCreditError, ResetCreditService } from "./codex-reset-credits.js";
 import {
   checkBridgeBackupUpgradeCompatibility,
   createBridgeBackup,
@@ -35,7 +36,8 @@ import {
 } from "./codex-history.js";
 import { writeProjectRegistrySnapshot } from "./project-registry.js";
 import type { TmuxDashboardApi } from "./tmux-dashboard-api.js";
-import { resolveBridgeProjectRoot } from "./portable-runtime.js";
+import { latestWebRelease, revisionPattern } from "./mobile-web-bundle.js";
+import { resolveBridgeDataRoot, resolveBridgeProjectRoot } from "./portable-runtime.js";
 import { GitWorkspaceError, inspectTaskWorkspace, inspectUnmanagedWorktree, listGitWorktrees, removeTaskWorkspaceDirectory, resolveGitRoot, verifyTaskWorkspace } from "./git-workspaces.js";
 import { readBridgeVersion, readSystemHealth } from "./system-health.js";
 import { bridgeBackupSchedule } from "./backup-scheduler.js";
@@ -49,6 +51,7 @@ import { RemoteDesktopProxy, type RemoteDesktopConnector } from "./remote-deskto
 import { listRemoteDesktopDisplays, type RemoteDesktopDisplay } from "./remote-desktop-displays.js";
 import { MobileApkStore, type MobileApkMetadata } from "./mobile-apk.js";
 import { MobileAndroidBuild } from "./mobile-android-build.js";
+import { MobileWebBuild } from "./mobile-web-build.js";
 import { MobileIosDeviceInstall } from "./mobile-ios-device-install.js";
 import { DemoBrowserAccess } from "./demo-browser-access.js";
 import {
@@ -94,10 +97,38 @@ const TASK_FILE_TEXT_EXTENSIONS = new Set([
   "log", "lua", "md", "markdown", "mjs", "py", "rb", "rs", "sh", "sql", "svg", "toml", "ts", "tsx", "txt", "xml", "yaml", "yml",
 ]);
 
-const LOCAL_DEMO_PROXY_TARGETS = [
+interface LocalDemoProxyTarget {
+  id: string;
+  prefix: string;
+  title: string;
+  category: string;
+  description: string;
+  steps: readonly string[];
+  pinned?: boolean;
+  sortOrder: number;
+  openPath: string;
+  healthPath: string;
+  hostname: string;
+  port: number;
+  workingDirectory: string;
+  startScript: string;
+  startArgs: readonly string[];
+  /** Forward the public demo prefix upstream instead of stripping it. */
+  preservePrefix?: boolean;
+}
+
+const LOCAL_DEMO_PROXY_TARGETS: readonly LocalDemoProxyTarget[] = [
   {
     id: "food-photo",
     prefix: "/api/local-demos/food-photo",
+    title: "食物拍照识别",
+    category: "视觉识别 · FAST PATH",
+    description: "YOLOE/Core ML 在本机分割一桌菜，按区域裁剪并输出可视化结果。",
+    steps: ["上传图片", "识别分区", "检索确认"],
+    pinned: true,
+    sortOrder: 20,
+    openPath: "/api/local-demos/food-photo/?scene=multidish",
+    healthPath: "/api/local-demos/food-photo/api/multidish/health",
     hostname: "127.0.0.1",
     port: 43127,
     workingDirectory: "food-photo-fast-path",
@@ -107,6 +138,13 @@ const LOCAL_DEMO_PROXY_TARGETS = [
   {
     id: "openai-clip",
     prefix: "/api/local-demos/openai-clip",
+    title: "OpenAI CLIP 食物检索",
+    category: "视觉检索 · CLIP",
+    description: "本地 OpenAI CLIP 编码图片，使用 SQLite-vec 检索食物文本向量并返回 Top-K 候选。",
+    steps: ["上传图片", "SQLite 向量", "Top-K 候选"],
+    sortOrder: 30,
+    openPath: "/api/local-demos/openai-clip/",
+    healthPath: "/api/local-demos/openai-clip/api/health",
     hostname: "127.0.0.1",
     port: 43128,
     workingDirectory: "openai-clip-sqlite-vec",
@@ -116,6 +154,13 @@ const LOCAL_DEMO_PROXY_TARGETS = [
   {
     id: "sqlite-vec-admin",
     prefix: "/api/local-demos/sqlite-vec-admin",
+    title: "SQLite-vec 索引管理",
+    category: "数据管理 · DATASET",
+    description: "通过 Datasette 浏览同一个 SQLite-vec 数据库、vec0 表和 SQL 查询；图片关联样本仍可从 CLIP Demo 查看。",
+    steps: ["SQLite 表", "vec0 SQL", "关联图片"],
+    sortOrder: 40,
+    openPath: "/api/local-demos/sqlite-vec-admin/",
+    healthPath: "/api/local-demos/sqlite-vec-admin/.json",
     hostname: "127.0.0.1",
     port: 8001,
     workingDirectory: "openai-clip-sqlite-vec",
@@ -125,13 +170,55 @@ const LOCAL_DEMO_PROXY_TARGETS = [
   {
     id: "food-semantic-search",
     prefix: "/api/local-demos/food-semantic-search",
+    title: "食物实体与语义搜索",
+    category: "文本检索 · QWEN EMBEDDING",
+    description: "本地规则和 DeepSeek 可选解析，结合 Meilisearch 中文文本检索、千问 Embedding 与 SQLite-vec。",
+    steps: ["输入食物描述", "Meilisearch 文本召回", "主体校验与混合检索"],
+    pinned: true,
+    sortOrder: 10,
+    openPath: "/api/local-demos/food-semantic-search/",
+    healthPath: "/api/local-demos/food-semantic-search/api/health",
     hostname: "127.0.0.1",
     port: 43129,
     workingDirectory: "food-semantic-search",
     startScript: "start_food_search.sh",
     startArgs: ["--host", "127.0.0.1", "--port", "43129"],
   },
-] as const;
+  {
+    id: "ai-infra",
+    prefix: "/api/local-demos/ai-infra",
+    title: "AI Infra 学习台",
+    category: "学习工作台 · AI INFRA",
+    description: "按故障任务推进推理延迟、GPU 平台与模型服务学习，记录关卡证据、模拟实验和每周复盘。",
+    steps: ["选择故障关卡", "运行模拟实验", "保存证据与复盘"],
+    pinned: true,
+    sortOrder: 5,
+    openPath: "/api/local-demos/ai-infra/",
+    healthPath: "/api/local-demos/ai-infra/api/v1/health",
+    hostname: "127.0.0.1",
+    port: 3303,
+    workingDirectory: process.env.FEISHU_CODEX_AI_INFRA_ROOT?.trim()
+      || resolve(process.cwd(), "..", "ai-infra-learning-app"),
+    startScript: "scripts/start-demo.sh",
+    startArgs: [],
+  },
+];
+
+const LOCAL_DEMO_RESERVED_ROUTES = new Set(["start", "logs", "browser-ticket", "browser-open"]);
+
+function localDemoOpenPath(target: LocalDemoProxyTarget, value: string): URL | null {
+  if (!value || value.includes("\\") || value.includes("#")) return null;
+  const url = new URL(value, "http://bridge.invalid");
+  if (url.origin !== "http://bridge.invalid" || url.username || url.password) return null;
+  if (url.pathname !== target.prefix && !url.pathname.startsWith(`${target.prefix}/`)) return null;
+  const suffix = url.pathname.slice(target.prefix.length).replace(/^\/+/, "");
+  const firstSegment = suffix.split("/", 1)[0] ?? "";
+  if (LOCAL_DEMO_RESERVED_ROUTES.has(firstSegment)) return null;
+  let decodedPath: string;
+  try { decodedPath = decodeURIComponent(url.pathname); } catch { return null; }
+  if (decodedPath.split("/").some((segment) => segment === "." || segment === "..")) return null;
+  return url;
+}
 
 function localDemoRoot(): string {
   return resolve(
@@ -170,6 +257,7 @@ export interface DashboardServerOptions {
   downloadsDirectory?: string;
   /** Local debug APK exposed only to authenticated native App clients. */
   mobileApkPath?: string;
+  mobileWebReleaseDirectory?: string;
   iosOtaDirectory?: string;
   iosOtaSource?: string;
   jjTools?: JjToolsService;
@@ -204,6 +292,7 @@ export class DashboardServer {
   private readonly mobileApks: MobileApkStore;
   private readonly managedMobileApkCache = new Map<string, { key: string; latest: MobileApkMetadata | null; error: string | null }>();
   private readonly mobileAndroidBuild = new MobileAndroidBuild();
+  private readonly mobileWebBuild: MobileWebBuild;
   private readonly mobileIosOta: MobileIosOta;
   private readonly mobileIosTestflight: MobileIosTestflight;
   private readonly mobileIosDeviceInstall: MobileIosDeviceInstall;
@@ -211,6 +300,7 @@ export class DashboardServer {
   private readonly downloadUploads: DownloadUploadsService;
   private readonly jjTools: JjToolsService;
   private readonly workbench: WorkbenchService;
+  private readonly resetCredits: ResetCreditService;
   private readonly eventClients = new Map<ServerResponse, () => boolean>();
   private readonly mobileStreamTickets = new MobileStreamTickets();
   private readonly remoteDesktop: RemoteDesktopProxy;
@@ -240,14 +330,17 @@ export class DashboardServer {
         ?? join(process.cwd(), "android", "app", "build", "outputs", "apk", "debug", "app-debug.apk"),
     );
     this.mobileApks = new MobileApkStore(mobileApkPath, join(dirname(mobileApkPath), ".bridge-updates"));
+    this.mobileWebBuild = new MobileWebBuild(this.mobileWebReleaseDirectory());
     this.mobileIosOta = new MobileIosOta({ directory: options.iosOtaDirectory, source: options.iosOtaSource });
     this.mobileIosTestflight = new MobileIosTestflight();
     this.mobileIosDeviceInstall = new MobileIosDeviceInstall();
     this.linkTools = new LinkToolsService({ proxy: options.linkToolProxy });
     this.downloadUploads = new DownloadUploadsService({ directory: options.downloadsDirectory });
     this.jjTools = options.jjTools ?? new JjToolsService();
+    this.resetCredits = new ResetCreditService(options.db.resetCredits, options.codexHistory);
     this.workbench = new WorkbenchService({ db: options.db, history: options.codexHistory,
-      tmuxAvailable: Boolean(options.tmuxDashboard), actions: options.actions, logger: options.logger });
+      tmuxAvailable: Boolean(options.tmuxDashboard), requirementsTmux: options.tmuxDashboard?.requirementTmux(),
+      actions: options.actions, logger: options.logger });
   }
 
   public async start(): Promise<string> {
@@ -304,6 +397,7 @@ export class DashboardServer {
         this.authorizationCheckTimer = setInterval(() => this.revalidateConnections(), 1_000);
         this.authorizationCheckTimer.unref?.();
         this.workbench.start();
+        this.resetCredits.start();
         const address = server.address();
         const port = typeof address === "object" && address ? address.port : this.options.port;
         resolve(`http://${this.options.host}:${port}`);
@@ -320,6 +414,7 @@ export class DashboardServer {
     this.unsubscribeFromAuth = null;
     if (this.authorizationCheckTimer) clearInterval(this.authorizationCheckTimer);
     this.authorizationCheckTimer = null;
+    await this.resetCredits.stop();
     await this.workbench.stop();
     for (const client of this.eventClients.keys()) client.end();
     this.eventClients.clear();
@@ -361,6 +456,26 @@ export class DashboardServer {
     }
     if (request.method === "POST" && url.pathname === "/api/auth/mobile/pair") {
       await this.claimPairing(request, response, true);
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/api/mobile/web-updates/")) {
+      if (!this.auth.isBearerAuthorized(request)) { sendJson(response, 401, { error: "bearer token required" }); return; }
+      const directory = this.mobileWebReleaseDirectory();
+      const resource = url.pathname.slice("/api/mobile/web-updates/".length);
+      response.setHeader("Cache-Control", "private, no-store");
+      if (resource === "latest") {
+        sendJson(response, 200, { release: await latestWebRelease(directory) });
+      } else if (revisionPattern.test(resource)) {
+        const path = join(directory, resource, "payload.bin");
+        const info = await stat(path).catch(() => null);
+        if (!info?.isFile()) { sendJson(response, 404, { error: "页面包不存在。" }); return; }
+        response.setHeader("Content-Type", "application/octet-stream");
+        response.setHeader("Content-Length", info.size);
+        const file = createReadStream(path);
+        response.once("close", () => file.destroy());
+        file.once("error", error => response.destroy(error));
+        file.pipe(response);
+      } else sendJson(response, 404, { error: "页面包不存在。" });
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/mobile/update") {
@@ -453,7 +568,7 @@ export class DashboardServer {
         ...(status.authenticated ? { client: {
           schemaVersion: 1, protocolVersion: 1, minimumClientProtocol: 1,
           version: await readBridgeVersion(),
-          features: ["download-uploads", "mobile-apk-update", "mobile-ios-ota", "mobile-ios-testflight", "mobile-app-management", "backups", "remote-desktop", "shared-space",
+          features: ["mobile-web-updates", "download-uploads", "mobile-apk-update", "mobile-ios-ota", "mobile-ios-testflight", "mobile-app-management", "backups", "remote-desktop", "shared-space",
             ...(this.options.tmuxDashboard ? ["tmux", "composer-transfer-assets", "shared-space-composer-references"] : []),
             ...(this.options.codexHistory ? ["codex-history"] : [])],
         } } : {}),
@@ -640,7 +755,7 @@ export class DashboardServer {
       response.setHeader("Referrer-Policy", "no-referrer");
       const appMatch = /^\/api\/mobile\/apps\/([^/]+)$/.exec(url.pathname);
       const androidDownloadMatch = /^\/api\/mobile\/apps\/([^/]+)\/android\/download$/.exec(url.pathname);
-      const appActionMatch = /^\/api\/mobile\/apps\/([^/]+)\/(?:ios\/(?:testflight\/upload|install)|android\/build)$/.exec(url.pathname);
+      const appActionMatch = /^\/api\/mobile\/apps\/([^/]+)\/(?:ios\/(?:testflight\/upload|install)|android\/build|web\/build)$/.exec(url.pathname);
       if (request.method === "GET" && androidDownloadMatch) {
         const app = this.options.db.getMobileApp(decodeURIComponent(androidDownloadMatch[1]!));
         if (!app?.android) { sendJson(response, 404, { error: "Android App 不存在或未配置 APK。" }); return; }
@@ -673,11 +788,18 @@ export class DashboardServer {
           if (app.android && this.mobileAndroidBuild.status(app).state === "running") {
             sendJson(response, 409, { error: "Android 构建正在进行中，请完成后再编辑配置。" }); return;
           }
+          if ((await this.mobileWebBuild.status(app))?.state === "running") {
+            sendJson(response, 409, { error: "页面资源构建正在进行中，请完成后再编辑配置。" }); return;
+          }
           const updated = this.options.db.updateMobileApp(app.id, parseMobileAppPatch(await readJsonBody(request), app));
           if (!updated) sendJson(response, 404, { error: "App 不存在。" });
           else sendJson(response, 200, await this.mobileAppPayload(updated));
         } else if (request.method === "POST" && url.pathname.endsWith("/android/build")) {
           this.mobileAndroidBuild.start(app);
+          sendJson(response, 202, await this.mobileAppPayload(this.options.db.getMobileApp(app.id)!));
+        } else if (request.method === "POST" && url.pathname.endsWith("/web/build")) {
+          const body = await readJsonBody(request);
+          await this.mobileWebBuild.start(app, body.notes);
           sendJson(response, 202, await this.mobileAppPayload(this.options.db.getMobileApp(app.id)!));
         } else if (request.method === "POST" && url.pathname.endsWith("/ios/testflight/upload")) {
           if (!app.ios) { sendJson(response, 409, { error: "该 App 未配置 iOS。" }); return; }
@@ -746,8 +868,10 @@ export class DashboardServer {
     if (url.pathname === "/api/workbench" || url.pathname.startsWith("/api/workbench/")) {
       if (mutating && !this.requireActionAuthorization(request, response)) return;
       try {
+        const isAuthorized = this.auth.connectionAuthorization(request);
         const body = mutating ? await readJsonBody(request) : {};
-        const result = await this.workbench.request(request.method ?? "GET", url, body);
+        if (mutating && !isAuthorized()) throw new WorkbenchError(401, "设备授权已失效，请重新连接。");
+        const result = await this.workbench.request(request.method ?? "GET", url, body, isAuthorized);
         sendJson(response, result.status, result.body);
       } catch (error) {
         const message = error instanceof Error ? error.message : "workbench request failed";
@@ -768,6 +892,26 @@ export class DashboardServer {
       await this.handleJj(request, response, url);
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/local-demos") {
+      response.setHeader("Cache-Control", "no-store");
+      const demos = [...LOCAL_DEMO_PROXY_TARGETS]
+        .sort((left, right) => Number(right.pinned === true) - Number(left.pinned === true)
+          || left.sortOrder - right.sortOrder || left.id.localeCompare(right.id))
+        .map((demo) => ({
+          id: demo.id,
+          title: demo.title,
+          category: demo.category,
+          description: demo.description,
+          steps: demo.steps,
+          pinned: demo.pinned,
+          openPath: demo.openPath,
+          healthPath: demo.healthPath,
+          startPath: `${demo.prefix}/start`,
+          logsPath: `${demo.prefix}/logs`,
+        }));
+      sendJson(response, 200, { demos });
+      return;
+    }
     const demoTicket = /^\/api\/local-demos\/([^/]+)\/browser-ticket$/.exec(url.pathname);
     if (request.method === "POST" && demoTicket) {
       if (!this.auth.isBearerAuthorized(request) || !this.requireActionAuthorization(request, response)) {
@@ -777,8 +921,7 @@ export class DashboardServer {
       const target = LOCAL_DEMO_PROXY_TARGETS.find((demo) => demo.id === demoTicket[1]);
       const body = await readJsonBody(request);
       const path = typeof body.path === "string" ? body.path : "";
-      if (!target || !path.startsWith(target.prefix + "/") || path.includes("\\") || path.includes("#")
-        || new URL(path, "http://bridge.invalid").pathname !== target.prefix + "/") {
+      if (!target || !localDemoOpenPath(target, path)) {
         sendJson(response, 400, { error: "Demo 打开地址无效。" }); return;
       }
       const ticket = this.demoBrowserAccess.issue(target.id, path, this.auth.connectionAuthorization(request));
@@ -970,7 +1113,7 @@ export class DashboardServer {
         sendJson(response, 200, {
           ...usage,
           accounts: usage.accounts.map((account) => ({
-            ...account,
+            ...this.resetCredits.decorate(account),
             renewalAt: renewals.get(account.homeId) ?? null,
           })),
         });
@@ -1029,6 +1172,37 @@ export class DashboardServer {
       }
       return;
     }
+    if (request.method === "POST" && url.pathname === "/api/codex/usage/reset-credit/schedule") {
+      if (!this.requireActionAuthorization(request, response)) return;
+      try {
+        const body = await readJsonBody(request);
+        const homeId = typeof body.homeId === "string" ? body.homeId.trim() : "";
+        const creditId = typeof body.creditId === "string" ? body.creditId.trim() : "";
+        const scheduledAt = typeof body.scheduledAt === "number" ? body.scheduledAt : NaN;
+        const schedule = await this.resetCredits.schedule(homeId, creditId, scheduledAt, this.auth.connectionAuthorization(request));
+        sendJson(response, 201, { schedule });
+      } catch (error) {
+        sendJson(response, error instanceof ResetCreditError ? error.status : 502, {
+          error: error instanceof ResetCreditError ? error.message : "无法读取重置卡状态，请刷新后重试。",
+        });
+      }
+      return;
+    }
+    const resetScheduleCancel = /^\/api\/codex\/usage\/reset-credit\/schedules\/([^/]+)\/cancel$/.exec(url.pathname);
+    if (request.method === "POST" && resetScheduleCancel) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      try {
+        const body = await readJsonBody(request);
+        const homeId = typeof body.homeId === "string" ? body.homeId.trim() : "";
+        const schedule = this.resetCredits.cancel(decodeURIComponent(resetScheduleCancel[1]!), homeId);
+        sendJson(response, 200, { schedule });
+      } catch (error) {
+        sendJson(response, error instanceof ResetCreditError ? error.status : 400, {
+          error: error instanceof Error ? error.message : "取消计划失败。",
+        });
+      }
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/api/codex/usage/reset-credit/consume") {
       const history = this.options.codexHistory;
       if (!history) {
@@ -1051,10 +1225,12 @@ export class DashboardServer {
         return;
       }
       try {
-        const result = await history.consumeResetCredit(homeId, creditId, idempotencyKey);
+        const result = await this.resetCredits.consumeNow(homeId, creditId, idempotencyKey, this.auth.connectionAuthorization(request));
         sendJson(response, 200, result);
-      } catch {
-        sendJson(response, 502, { error: "重置卡消费结果未确认，请使用相同请求重试或刷新账户状态。" });
+      } catch (error) {
+        sendJson(response, error instanceof ResetCreditError ? error.status : 502, {
+          error: error instanceof ResetCreditError ? error.message : "重置卡读取失败，请刷新账户后重试。",
+        });
       }
       return;
     }
@@ -1536,6 +1712,11 @@ export class DashboardServer {
     stream.pipe(response);
   }
 
+  private mobileWebReleaseDirectory(): string {
+    return resolve(this.options.mobileWebReleaseDirectory ?? process.env.BRIDGE_WEB_RELEASE_DIR
+      ?? join(resolveBridgeDataRoot(import.meta.url), "runtime/mobile-web-updates"));
+  }
+
   private managedMobileApkStore(app: StoredMobileApp): MobileApkStore {
     if (!app.android) throw new Error("该 App 未配置 Android APK。");
     return new MobileApkStore(app.android.apk_path, app.android.snapshot_directory, {
@@ -1571,7 +1752,7 @@ export class DashboardServer {
       }
       android = { config: app.android, build, latest: artifact.latest, error: artifact.error };
     }
-    return { app, ios, android };
+    return { app, ios, android, web: await this.mobileWebBuild.status(app) };
   }
 
   private async downloadManagedMobileApk(app: StoredMobileApp, revision: string, response: ServerResponse): Promise<void> {
@@ -3219,7 +3400,10 @@ export class DashboardServer {
           if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
           const message = store.getMessage(deviceId, id);
           if (!message?.attachment) throw new SharedSpaceError(404, "共享附件不存在或不可访问。");
-          const path = await hub.resolveAttachmentPath(message, authorized);
+          const source = await hub.resolveAttachmentPath(message, authorized);
+          const path = body.retainForSchedule === true
+            ? await dashboard.retainScheduledSharedAttachment(source, message.attachment.name, message.attachment.mime, authorized)
+            : source;
           assets.push({ messageId: id, path, name: message.attachment.name, contentType: message.attachment.mime, sizeBytes: message.attachment.size });
         }
         if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
@@ -3652,7 +3836,7 @@ export class DashboardServer {
     request: IncomingMessage,
     response: ServerResponse,
     url: URL,
-    target: (typeof LOCAL_DEMO_PROXY_TARGETS)[number],
+    target: LocalDemoProxyTarget,
   ): Promise<void> {
     const mutating = request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS";
     const origin = request.headers.origin;
@@ -3663,7 +3847,7 @@ export class DashboardServer {
       return;
     }
     const suffix = url.pathname.slice(target.prefix.length) || "/";
-    const targetPath = `${suffix}${url.search}`;
+    const targetPath = `${target.preservePrefix ? url.pathname : suffix}${url.search}`;
     await new Promise<void>((resolve) => {
       const headers = { ...request.headers };
       delete headers.host;
@@ -4108,6 +4292,7 @@ function isSpaRoute(pathname: string): boolean {
     || pathname === "/direct-tasks"
     || pathname === "/system-management/projects"
     || pathname === "/tasks"
+    || pathname === "/requirements"
     || pathname === "/composer-transfer"
     || pathname === "/shared-space"
     || /^\/tasks\/(?:desk|direct|aamp)\/[^/]+$/.test(pathname)

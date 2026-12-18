@@ -33,6 +33,7 @@ import {
   type TmuxReviewTarget,
 } from "./tmux-review.js";
 import * as tmux from "./tmux-dashboard.js";
+import { createRequirementTmux } from "./tmux-requirements.js";
 
 const API_PREFIX = "/tmux-dashboard/api";
 const MAX_SESSION_FILE_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -247,7 +248,7 @@ export interface TmuxDashboardApiOptions {
     expectedBaseSha: string;
   }) => Promise<StoredTask>;
   operations?: Pick<typeof tmux, "createSession" | "findSession" | "killSession" | "listSessions">
-    & Partial<Pick<typeof tmux, "getCurrentPanePath" | "inspectCodexHome" | "setCodexHomeForSession" | "capturePane" | "inspectReviewPane" | "pasteTextToPane" | "sendEnterToPane" | "updateSession">>;
+    & Partial<Pick<typeof tmux, "getActivePaneId" | "getCurrentPanePath" | "inspectCodexHome" | "setCodexHomeForSession" | "capturePane" | "capturePaneView" | "inspectReviewPane" | "pasteTextToPane" | "sendEnterToPane" | "updateSession">>;
   terminalRuntime?: Pick<ReturnType<typeof getBunRuntime>, "spawn">;
   /** Internal interval override for bounded connection-liveness tests. */
   heartbeatIntervalMs?: number;
@@ -413,6 +414,28 @@ export class TmuxDashboardApi {
       // Once paste-buffer succeeds, leave the file for the shell wrapper. If
       // paste itself failed, no shell command can consume it.
       if (!commandBuffered) await unlink(taskFile).catch(() => undefined);
+    }
+  }
+
+  /** Internal adapter for scheduled text; normal HTTP and WebSocket authorization remain unchanged. */
+  public requirementTmux() {
+    return createRequirementTmux({ db: this.db, operations: this.operations, attachmentDirectories: this.attachmentDirectories });
+  }
+
+  /** Keep a shared-space attachment available independently of the source message. */
+  public async retainScheduledSharedAttachment(source: string, name: string, contentType: string, authorized: () => boolean): Promise<string> {
+    await this.ensureAttachmentStorage();
+    if (!authorized()) throw new Error("设备授权已失效。");
+    const destination = join(this.attachmentDirectory, attachmentStorageName(name, contentType));
+    try {
+      await copyFile(source, destination, constants.COPYFILE_EXCL);
+      await chmod(destination, 0o600);
+      if (!authorized()) throw new Error("设备授权已失效。");
+      return destination;
+    } catch (error) {
+      // COPYFILE_EXCL never owns a destination that was already present.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") await unlink(destination).catch(() => undefined);
+      throw error;
     }
   }
 

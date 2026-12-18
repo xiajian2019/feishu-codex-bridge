@@ -16,6 +16,9 @@ import { decodePairingImage } from "./pairing-qr.js";
 import "./nearby-transfer.css";
 
 export function NearbyTransferPage(): ReactElement {
+  useEffect(() => {
+    if (import.meta.env.VITE_BRIDGE_MOBILE === "true") void import("./mobile-web-update.js").then(m => m.markWebReady()).catch(() => {});
+  }, []);
   const session = useSyncExternalStore(subscribeNearbyTransferSession, getNearbyTransferSessionSnapshot, getNearbyTransferSessionSnapshot);
   const { available, server, network, peers, connections, offers, progress, received, diagnostics } = session;
   const [hotspotHost, setHotspotHost] = useState(network?.gateway ?? "");

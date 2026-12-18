@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactElement } from "react";
 import {
-  buildMobileAppOnAndroid, createMobileApp, fetchMobileApps, installMobileAppOnIos, updateMobileApp, uploadMobileAppToTestflight,
+  buildMobileAppOnAndroid, buildMobileAppWeb, createMobileApp, fetchMobileApps, installMobileAppOnIos, updateMobileApp, uploadMobileAppToTestflight,
   type MobileAppInput, type MobileAppView,
 } from "./api.js";
 import { downloadBridgeFile, isMobileApp } from "./mobile-runtime.js";
@@ -60,6 +60,8 @@ export function AppManagement(): ReactElement {
   const [editing, setEditing] = useState<string | null>(null);
   const [form, setForm] = useState<MobileAppInput>(emptyForm);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [webTarget, setWebTarget] = useState<MobileAppView | null>(null);
+  const [webNotes, setWebNotes] = useState("");
   const selected = apps.find((view) => view.app.id === selectedId) ?? null;
   const visibleApps = useMemo(() => {
     const query = filter.trim().toLocaleLowerCase();
@@ -81,7 +83,7 @@ export function AppManagement(): ReactElement {
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
-    if (!apps.some((view) => view.ios?.testflight.state === "running" || view.ios?.deviceInstall.state === "running" || view.android?.build.state === "running")) return;
+    if (!apps.some((view) => view.ios?.testflight.state === "running" || view.ios?.deviceInstall.state === "running" || view.android?.build.state === "running" || view.web?.state === "running")) return;
     const timer = window.setInterval(() => { void load(); }, 3_000);
     return () => window.clearInterval(timer);
   }, [apps, load]);
@@ -122,6 +124,18 @@ export function AppManagement(): ReactElement {
     catch (cause) { setError(cause instanceof Error ? cause.message : "iOS本地安装失败。"); }
     finally { setBusyId(null); }
   };
+  const openWebBuild = (view: MobileAppView): void => {
+    if (!view.web?.available || busyId) return;
+    setWebNotes(""); setError(""); setWebTarget(view);
+  };
+  const publishWebBuild = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (!webTarget || !webNotes.trim() || busyId) return;
+    setBusyId(webTarget.app.id); setError("");
+    try { await buildMobileAppWeb(webTarget.app.id, webNotes.trim()); setWebTarget(null); await load(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "页面资源构建启动失败。"); }
+    finally { setBusyId(null); }
+  };
   const downloadApk = async (view: MobileAppView): Promise<void> => {
     const latest = view.android?.latest;
     if (!latest) return;
@@ -130,33 +144,53 @@ export function AppManagement(): ReactElement {
     catch (cause) { setError(cause instanceof Error ? cause.message : "APK下载失败。"); }
   };
 
-  if (selected) return <><AppDetail view={selected} busy={busyId === selected.app.id} error={error} onBack={() => setSelectedId(null)} onEdit={() => openEdit(selected)} onRefresh={() => void load()} onUpload={() => void upload(selected)} onBuild={() => void buildAndroid(selected)} onDownload={() => void downloadApk(selected)} onInstall={() => void installSelected(selected, load, setError, setBusyId)} />{formOpen ? <AppFormDialog form={form} editing={Boolean(editing)} busy={busyId === "form"} error={error} onChange={setForm} onClose={() => setFormOpen(false)} onSubmit={save} /> : null}</>;
+  const webDialog = webTarget ? <div className="dialog-backdrop app-management-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busyId) setWebTarget(null); }}>
+    <section className="dialog app-management-dialog app-management-web-dialog" role="dialog" aria-modal="true" aria-labelledby="app-management-web-title">
+      <header><h2 id="app-management-web-title">打包并发布 Web 资源</h2><button type="button" onClick={() => setWebTarget(null)} disabled={Boolean(busyId)} aria-label="关闭">×</button></header>
+      <form onSubmit={publishWebBuild}>
+        <p>从 {webTarget.web?.sourcePath} 构建签名资源包，成功后发布给连接此 Bridge 的 iOS 和 Android App。</p>
+        <p>当前发布版本：{webTarget.web?.latest?.build ?? "尚未发布"}。只有已安装资源更新功能且信任相同签名的 App 可以下载。</p>
+        <label>更新说明<textarea required maxLength={2048} rows={3} value={webNotes} disabled={Boolean(busyId)} onChange={(event) => setWebNotes(event.currentTarget.value)} placeholder="描述本次页面更新" /></label>
+        {error ? <p className="app-management-error" role="alert">{error}</p> : null}
+        <div className="delivery-actions"><button className="primary" type="submit" disabled={Boolean(busyId) || !webNotes.trim()}>{busyId ? "正在启动…" : "开始打包并发布"}</button><button type="button" disabled={Boolean(busyId)} onClick={() => setWebTarget(null)}>取消</button></div>
+      </form>
+    </section>
+  </div> : null;
+
+  if (selected) return <><AppDetail view={selected} busy={busyId === selected.app.id} error={error} onBack={() => setSelectedId(null)} onEdit={() => openEdit(selected)} onRefresh={() => void load()} onUpload={() => void upload(selected)} onBuild={() => void buildAndroid(selected)} onDownload={() => void downloadApk(selected)} onInstall={() => void installSelected(selected, load, setError, setBusyId)} onWebBuild={() => openWebBuild(selected)} />{webDialog}{formOpen ? <AppFormDialog form={form} editing={Boolean(editing)} busy={busyId === "form"} error={error} onChange={setForm} onClose={() => setFormOpen(false)} onSubmit={save} /> : null}</>;
   return <main className="page-main app-management-page">
     <header className="app-management-header app-list-header"><div><h1>App管理</h1></div><div className="app-management-header-actions"><button className="app-management-icon-button" type="button" onClick={() => void load()} disabled={loading} aria-label="刷新App列表" title="刷新App列表"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 11a8 8 0 0 0-14.93-4M4 4v4h4M4 13a8 8 0 0 0 14.93 4M20 20v-4h-4" /></svg></button><button className="primary" type="button" onClick={openNew}>新增App</button></div></header>
     {error ? <p className="app-management-error" role="alert">{error}</p> : null}
     <section className="app-management-toolbar"><label><span aria-hidden="true">⌕</span><input type="search" value={filter} onChange={(event) => setFilter(event.currentTarget.value)} placeholder="搜索App、Bundle ID或包名" aria-label="搜索App" /></label><span>{visibleApps.length} / {apps.length}个App</span></section>
     {loading && apps.length === 0 ? <p className="app-management-muted">正在读取App配置…</p> : null}
-    <section className="app-management-list" aria-label="App列表">{visibleApps.map((view) => <AppCard key={view.app.id} view={view} busy={busyId === view.app.id} onOpen={() => setSelectedId(view.app.id)} onEdit={() => openEdit(view)} onUpload={() => void upload(view)} onBuild={() => void buildAndroid(view)} onDownload={() => void downloadApk(view)} onInstall={() => void install(view)} />)}</section>
+    <section className="app-management-list" aria-label="App列表">{visibleApps.map((view) => <AppCard key={view.app.id} view={view} busy={busyId === view.app.id} onOpen={() => setSelectedId(view.app.id)} onEdit={() => openEdit(view)} onUpload={() => void upload(view)} onBuild={() => void buildAndroid(view)} onDownload={() => void downloadApk(view)} onInstall={() => void install(view)} onWebBuild={() => openWebBuild(view)} />)}</section>
     {!loading && apps.length === 0 ? <section className="app-management-empty"><strong>还没有App</strong><span>新增App后，再选择它支持iOS、Android或双端。</span><button className="primary" type="button" onClick={openNew}>新增App</button></section> : null}
     {!loading && apps.length > 0 && visibleApps.length === 0 ? <p className="app-management-muted">没有匹配的 App。</p> : null}
     {formOpen ? <AppFormDialog form={form} editing={Boolean(editing)} busy={busyId === "form"} error={error} onChange={setForm} onClose={() => setFormOpen(false)} onSubmit={save} /> : null}
+    {webDialog}
   </main>;
 }
 
-function AppCard({ view, busy, onOpen, onEdit, onUpload, onBuild, onDownload, onInstall }: { view: MobileAppView; busy: boolean; onOpen: () => void; onEdit: () => void; onUpload: () => void; onBuild: () => void; onDownload: () => void; onInstall: () => void }): ReactElement {
+function AppCard({ view, busy, onOpen, onEdit, onUpload, onBuild, onDownload, onInstall, onWebBuild }: { view: MobileAppView; busy: boolean; onOpen: () => void; onEdit: () => void; onUpload: () => void; onBuild: () => void; onDownload: () => void; onInstall: () => void; onWebBuild: () => void }): ReactElement {
   const latest = view.android?.latest;
   return <article className={`app-management-card${view.app.enabled ? "" : " is-disabled"}`}>
     <button className="app-management-card-main" type="button" onClick={onOpen}><span className="app-management-card-title"><strong>{view.app.name}</strong><span className="app-management-status-chip">{view.app.enabled ? "启用" : "停用"}</span></span><span className="app-management-platforms">{view.ios ? <span className="platform-chip ios">iOS</span> : null}{view.android ? <span className="platform-chip android">Android</span> : null}</span><small>{view.ios?.config.bundle_id ?? view.android?.config.package_name ?? "未配置平台标识"}</small></button>
-    <div className="app-management-card-actions"><div className="app-management-summary">{view.ios ? <span>{`iOS：${testflightState(view)}`}</span> : null}{view.android ? <span>{view.android.build.state === "running" ? "Android：构建中" : view.android.build.state === "failed" ? "Android：构建失败" : latest ? `Android：${latest.versionName} (${latest.versionCode})` : view.android.error ? "Android：APK不可用" : "Android：未生成APK"}</span> : null}</div><button type="button" onClick={onEdit}>编辑</button>{view.ios ? <button className="app-management-delivery-action" type="button" disabled={busy || view.ios.testflight.state === "running"} onClick={onUpload}>{busy || view.ios.testflight.state === "running" ? "处理中…" : "上传TestFlight"}</button> : null}{view.android ? <button className="app-management-delivery-action" type="button" disabled={busy || !view.android.build.available} title={view.android.build.unavailableReason} onClick={onBuild}>{view.android.build.state === "running" ? "构建中…" : "构建APK"}</button> : null}{view.android && latest ? <a className="app-management-button app-management-delivery-action" href={latest.downloadUrl} onClick={(event) => { if (!isMobileApp()) return; event.preventDefault(); onDownload(); }}>下载APK</a> : null}{view.ios ? <button type="button" disabled={busy || view.ios.deviceInstall.state === "running"} onClick={onInstall}>USB安装</button> : null}</div>
+    <div className="app-management-card-actions"><div className="app-management-summary">{view.ios ? <span>{`iOS：${testflightState(view)}`}</span> : null}{view.android ? <span>{view.android.build.state === "running" ? "Android：构建中" : view.android.build.state === "failed" ? "Android：构建失败" : latest ? `Android：${latest.versionName} (${latest.versionCode})` : view.android.error ? "Android：APK不可用" : "Android：未生成APK"}</span> : null}{view.web ? <span>{view.web.state === "running" ? "Web：打包发布中" : view.web.state === "failed" ? "Web：发布失败" : view.web.latest ? `Web：${view.web.latest.build}` : "Web：尚未发布"}</span> : null}</div><button type="button" onClick={onEdit}>编辑</button>{view.web ? <button className="app-management-delivery-action" type="button" disabled={busy || !view.web.available} title={view.web.unavailableReason} onClick={onWebBuild}>{view.web.state === "running" ? "Web打包中…" : "打包Web资源"}</button> : null}{view.ios ? <button className="app-management-delivery-action" type="button" disabled={busy || view.ios.testflight.state === "running"} onClick={onUpload}>{busy || view.ios.testflight.state === "running" ? "处理中…" : "上传TestFlight"}</button> : null}{view.android ? <button className="app-management-delivery-action" type="button" disabled={busy || !view.android.build.available} title={view.android.build.unavailableReason} onClick={onBuild}>{view.android.build.state === "running" ? "构建中…" : "构建APK"}</button> : null}{view.android && latest ? <a className="app-management-button app-management-delivery-action" href={latest.downloadUrl} onClick={(event) => { if (!isMobileApp()) return; event.preventDefault(); onDownload(); }}>下载APK</a> : null}{view.ios ? <button type="button" disabled={busy || view.ios.deviceInstall.state === "running"} onClick={onInstall}>USB安装</button> : null}</div>
   </article>;
 }
 
-function AppDetail({ view, busy, error, onBack, onEdit, onRefresh, onUpload, onBuild, onDownload, onInstall }: { view: MobileAppView; busy: boolean; error: string; onBack: () => void; onEdit: () => void; onRefresh: () => void; onUpload: () => void; onBuild: () => void; onDownload: () => void; onInstall: () => void }): ReactElement {
+function AppDetail({ view, busy, error, onBack, onEdit, onRefresh, onUpload, onBuild, onDownload, onInstall, onWebBuild }: { view: MobileAppView; busy: boolean; error: string; onBack: () => void; onEdit: () => void; onRefresh: () => void; onUpload: () => void; onBuild: () => void; onDownload: () => void; onInstall: () => void; onWebBuild: () => void }): ReactElement {
   const latest = view.android?.latest;
   return <main className="page-main app-management-page"><header className="app-management-header app-detail-header"><div className="app-detail-title-row"><button className="app-management-icon-button app-management-back" type="button" onClick={onBack} aria-label="返回App列表" title="返回App列表"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 12H5m7 7-7-7 7-7" /></svg></button><h1 className="app-management-detail-title"><span>{view.app.name}</span><small>更新于 {formatUpdatedAt(view.app.updated_at)}</small></h1></div><div className="app-management-header-actions"><button className="app-management-icon-button" type="button" onClick={onRefresh} aria-label="刷新App状态" title="刷新App状态"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 11a8 8 0 0 0-14.93-4M4 4v4h4M4 13a8 8 0 0 0 14.93 4M20 20v-4h-4" /></svg></button><button className="app-management-icon-button" type="button" onClick={onEdit} aria-label="编辑App配置" title="编辑App配置"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m15.5 5.5 3 3M4 20l4.2-.8L19 8.4a2.1 2.1 0 0 0-3-3L5.2 16.2 4 20Z" /></svg></button></div></header>
     {error ? <p className="app-management-error" role="alert">{error}</p> : null}<div className="app-management-detail-grid">
       {view.ios ? <section className="app-management-delivery-card ios-card"><div className="delivery-card-heading"><div><span className="platform-chip ios">iOS</span><h2>TestFlight与本地安装</h2></div><span className={`delivery-state ${view.ios.testflight.state === "failed" ? "is-error" : ""}`}>{testflightState(view)}</span></div><p className="delivery-card-id">{view.ios.config.app_store_name} · {view.ios.config.bundle_id}</p><dl className="delivery-card-stats"><div><dt>当前构建</dt><dd>{view.ios.testflight.buildNumber ?? "—"}</dd></div><div><dt>下一构建</dt><dd>{view.ios.testflight.nextBuildNumber}</dd></div></dl><div className="delivery-actions"><button className="primary" type="button" disabled={busy || view.ios.testflight.state === "running"} onClick={onUpload}>{busy ? "处理中…" : "构建并上传TestFlight"}</button><button type="button" disabled={busy} onClick={onInstall}>构建并USB安装</button></div><p className="delivery-card-note">没有USB设备时仍可上传TestFlight；本地安装只会使用当前Mac直接连接、已配对且可用的iPhone/iPad。</p>{view.ios.testflight.message ? <p className={`delivery-message${view.ios.testflight.state === "failed" ? " is-error" : ""}`} role="status">{view.ios.testflight.message}</p> : null}{view.ios.deviceInstall.message ? <p className={`delivery-message${view.ios.deviceInstall.state === "failed" ? " is-error" : ""}`} role="status">{view.ios.deviceInstall.message}</p> : null}</section> : null}
       {view.android ? <section className="app-management-delivery-card android-card"><div className="delivery-card-heading"><div><span className="platform-chip android">Android</span><h2>APK构建与下载</h2></div><span className={`delivery-state ${view.android.build.state === "failed" || view.android.error ? "is-error" : ""}`}>{view.android.build.state === "running" ? "构建中" : view.android.build.state === "failed" ? "构建失败" : latest ? "可下载" : view.android.error ? "不可用" : "等待APK"}</span></div><p className="delivery-card-id">{view.android.config.package_name}</p>{latest ? <dl className="delivery-card-stats"><div><dt>版本</dt><dd>{latest.versionName}</dd></div><div><dt>Version code</dt><dd>{latest.versionCode}</dd></div><div><dt>大小</dt><dd>{formatBytes(latest.size)}</dd></div></dl> : <p className="delivery-card-note">{view.android.error ?? "暂未发现符合包名和 output-metadata.json 的 APK。"}</p>}<div className="delivery-actions"><button className="primary" type="button" disabled={busy || !view.android.build.available} onClick={onBuild}>{view.android.build.state === "running" ? "构建中…" : "构建APK"}</button>{latest ? <a className="app-management-button" href={latest.downloadUrl} onClick={(event) => { if (!isMobileApp()) return; event.preventDefault(); onDownload(); }}>下载最新APK</a> : null}</div>{view.android.build.unavailableReason ? <p className="delivery-card-note">{view.android.build.unavailableReason}</p> : null}<p className="delivery-card-note">运行该 Android 项目的构建脚本，完成后校验输出元数据并生成下载快照；不会自动安装。</p>{view.android.build.message ? <p className={`delivery-message${view.android.build.state === "failed" ? " is-error" : ""}`} role="status">{view.android.build.message}</p> : null}{view.android.build.log ? <details className="android-build-log"><summary>构建日志</summary><pre>{view.android.build.log}</pre></details> : null}</section> : null}
+      {view.web ? <section className="app-management-delivery-card web-card"><div className="delivery-card-heading"><div><span className="platform-chip web">iOS · Android</span><h2>Web 资源更新</h2></div><span className={`delivery-state ${view.web.state === "failed" ? "is-error" : ""}`}>{view.web.state === "running" ? "打包发布中" : view.web.state === "failed" ? "发布失败" : view.web.latest ? "已发布" : "尚未发布"}</span></div>
+        {view.web.latest ? <><dl className="delivery-card-stats"><div><dt>页面版本</dt><dd>{view.web.latest.build}</dd></div><div><dt>资源大小</dt><dd>{formatBytes(view.web.latest.size)}</dd></div></dl><p className="delivery-card-note">更新说明：{view.web.latest.notes}</p></> : <p className="delivery-card-note">尚未发布页面资源包。</p>}
+        <div className="delivery-actions app-management-web-actions"><button className="primary" type="button" disabled={busy || !view.web.available} title={view.web.unavailableReason} onClick={onWebBuild}>{view.web.state === "running" ? "打包发布中…" : "打包并发布 Web 资源"}</button></div>
+        {view.web.unavailableReason ? <p className="delivery-card-note">{view.web.unavailableReason}</p> : null}<p className="delivery-card-note">构建完成后发布至当前 Bridge；手机在连接管理中检查、下载并启用。原生功能或签名公钥变更仍需更新安装包。</p>
+        {view.web.message ? <p className={`delivery-message${view.web.state === "failed" ? " is-error" : ""}`} role="status">{view.web.message}</p> : null}{view.web.log ? <details className="android-build-log"><summary>页面资源构建日志</summary><pre>{view.web.log}</pre></details> : null}
+      </section> : null}
     </div><section className="app-management-preservation"><strong>现有更新入口保持不变</strong><span>Android Bridge自更新仍在手机环境切换窗口中；iOS OTA仍在系统设置和iPhone页面中。这里新增的是按App管理的发布/下载入口，不会替代或关闭原有能力。</span></section>
   </main>;
 }

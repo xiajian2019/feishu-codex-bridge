@@ -131,7 +131,13 @@ it("resolves existing shared attachments for the exact Session without uploading
   expect(body.assets).toEqual([{ messageId, path: original, name: "same.png", contentType: "image/png", sizeBytes: data.length }]);
   expect(await readFile(body.assets[0]!.path)).toEqual(data);
   expect(await readdir(join(f.root, "space"))).toEqual([`${upload}.blob`]);
+  const retainedResponse = await f.request(b, "/api/shared-space/composer/resolve", { method: "POST", body: JSON.stringify({ sessionId: "$41", sessionCreatedAt: 41, ids: [messageId], retainForSchedule: true }) });
+  expect(retainedResponse.status).toBe(200);
+  const retained = await retainedResponse.json() as { assets: Array<{ path: string }> };
+  expect(retained.assets[0]!.path).not.toBe(original);
+  expect(await readFile(retained.assets[0]!.path)).toEqual(data);
   await writeFile(original, Buffer.alloc(data.length));
+  expect(await readFile(retained.assets[0]!.path)).toEqual(data);
   expect((await resolve(b)).status).toBe(409);
   const forbidden = await fetch(f.base + "/api/shared-space/composer/resolve", { method: "POST", headers: { "Content-Type": "application/json", Cookie: b.cookie, Origin: f.base }, body: "{}" });
   expect(forbidden.status).toBe(403);

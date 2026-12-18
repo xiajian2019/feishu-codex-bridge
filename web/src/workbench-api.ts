@@ -279,3 +279,56 @@ export function updateWorkbenchMachine(id: string, patch: { name?: string; url?:
 export function deleteWorkbenchMachine(id: string): Promise<void> {
   return request(`/api/workbench/machines/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
+
+export interface RequirementTarget {
+  sessionId: string;
+  sessionCreatedAt: number;
+  sessionName: string;
+  paneId: string;
+  cwd: string;
+}
+
+export interface RequirementAttachment { name: string; path: string; isImage: boolean }
+
+export interface Requirement {
+  id: string;
+  title: string;
+  text: string;
+  attachments: RequirementAttachment[];
+  state: "draft" | "scheduled" | "sending" | "sent" | "failed" | "unconfirmed";
+  scheduledAt: number | null;
+  target: RequirementTarget | null;
+  reason: string | null;
+  gate: "none" | "awaiting_start" | "running" | "done";
+  createdAt: number;
+  updatedAt: number;
+  sentAt: number | null;
+}
+
+export function fetchRequirements(sessionId?: string, sessionCreatedAt?: number): Promise<{ requirements: Requirement[] }> {
+  const query = sessionId ? `?${new URLSearchParams({ sessionId, sessionCreatedAt: String(sessionCreatedAt) })}` : "";
+  return request(`/api/workbench/requirements${query}`);
+}
+export function createScheduledRequirement(input: { id: string; text: string; attachments: RequirementAttachment[]; sessionId: string; sessionCreatedAt: number; scheduledAt: number }): Promise<{ requirement: Requirement }> {
+  return request("/api/workbench/requirements", { method: "POST", body: JSON.stringify(input) });
+}
+export function createRequirement(title: string, text: string): Promise<{ requirement: Requirement }> {
+  return request("/api/workbench/requirements", { method: "POST", body: JSON.stringify({ title, text }) });
+}
+export function editRequirement(id: string, title: string, text: string, attachmentPaths?: string[]): Promise<{ requirement: Requirement }> {
+  return request(`/api/workbench/requirements/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ title, text, attachmentPaths }) });
+}
+export function scheduleRequirement(id: string, sessionId: string, sessionCreatedAt: number, scheduledAt: number): Promise<{ requirement: Requirement }> {
+  return request(`/api/workbench/requirements/${encodeURIComponent(id)}/schedule`, {
+    method: "POST", body: JSON.stringify({ sessionId, sessionCreatedAt, scheduledAt }),
+  });
+}
+export function cancelRequirementSchedule(id: string): Promise<{ requirement: Requirement }> {
+  return request(`/api/workbench/requirements/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" });
+}
+export function resolveRequirementGate(id: string): Promise<{ requirement: Requirement }> {
+  return request(`/api/workbench/requirements/${encodeURIComponent(id)}/resolve`, { method: "POST", body: "{}" });
+}
+export function deleteRequirement(id: string): Promise<{ ok: boolean }> {
+  return request(`/api/workbench/requirements/${encodeURIComponent(id)}`, { method: "DELETE" });
+}

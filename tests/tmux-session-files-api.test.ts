@@ -37,6 +37,7 @@ describe("Session file API identity", () => {
       expect((await request("GET", "files", 43)).status).toBe(409);
       expect((await request("GET", "skills?all=1", 43)).status).toBe(409);
       expect((await request("GET", "files/download?path=existing.txt", 43)).status).toBe(409);
+      expect((await request("GET", "files/download?path=existing.txt&expectedRoot=%2Fwrong", 42)).status).toBe(409);
       expect((await request("POST", "files/upload", 43, "new")).status).toBe(409);
       expect((await request("POST", "files/upload?expectedRoot=%2Fwrong", 42, "new")).status).toBe(409);
       expect(existsSync(join(root, "new.txt"))).toBe(false);

@@ -81,7 +81,7 @@ feishu-codex-bridge install
 2. 在 Mac 上运行 `feishu-codex-bridge web:pair`，按命令提示完成浏览器配对。
 3. 在 iPhone Safari 打开配对时显示的 Bridge 地址，并进入 `/tmux-dashboard`。
 
-配对后也可以进入 `/demos`，从“本机 Demo”目录启动或打开本机实验页面。当前源码登记了食物拍照识别、OpenAI CLIP 食物检索、SQLite-vec 索引管理、食物实体与语义搜索四个入口；Bridge 通过固定代理目标访问，启动按钮只允许启动登记的本机脚本，不接受浏览器传入的任意命令。登记入口不代表对应 Demo 已安装或可访问。
+配对后也可以进入 `/demos`，从“本机 Demo”目录启动或打开本机实验页面。页面通过 `/api/local-demos` 获取入口配置；当前登记了食物拍照识别、OpenAI CLIP 食物检索、SQLite-vec 索引管理、食物实体与语义搜索、AI Infra 学习台五个入口。Bridge 通过固定代理目标访问，启动按钮只允许启动登记的本机脚本，不接受浏览器传入的任意命令。登记入口不代表对应 Demo 已安装或可访问；AI Infra 入口默认查找同级 `ai-infra-learning-app` checkout，也可通过 `FEISHU_CODEX_AI_INFRA_ROOT` 指定路径。
 配对后进入“系统管理 → 上传下载”（`/system-management/uploads`），可上传本地文件或切换到“链接下载”预览与下载链接；旧 `/link-tools` 地址会跳转到链接下载标签。链接只处理 `http://` 和 `https://`，预览限制为图片、PDF 和文本类内容；HTML 以安全文本显示，不执行远程脚本。下载由 Mac 保存到 `~/Downloads`，优先使用 `codex.env.HTTP_PROXY/HTTPS_PROXY`，未配置时沿用 Bridge 进程的网络环境。
 
 文件上传使用可恢复的分块流：浏览器和 Composer 默认使用最多 3 个并发的 8 MiB 分片，服务端分别写入临时分片并在完成时按序合并；旧客户端仍可使用单 offset 分块协议。客户端会重试已提交但响应丢失的分片，并在完成接口超时后查询结果。Composer 会显示读取、上传、分块确认和保存阶段，上传失败会保留草稿并给出错误；这条链路不使用单请求 35 MiB 缓冲。

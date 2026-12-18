@@ -34,6 +34,9 @@ import { createMobileWorkspaceOverlay } from "./mobile-workspace-overlay.js";
 import { MobileHandoffShell, MobileNavigationBridge } from "./MobileHandoff.js";
 import { createRemoteDesktopStreamUrl } from "./remote-desktop-api.js";
 
+import { MobileWebUpdatePanel, useMobileWebUpdate } from "./MobileWebUpdate.js";
+import { markWebReady } from "./mobile-web-update.js";
+
 type ConnectionState = "loading" | "setup" | "ready" | "unavailable";
 type BridgeProtocol = "http:" | "https:";
 
@@ -103,6 +106,7 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
   const mobileDownloads = useSyncExternalStore(subscribeMobileDownloads, getMobileDownloads, getMobileDownloads);
   const [editing, setEditing] = useState(false);
   const [revision, setRevision] = useState(0);
+  const webUpdate = useMobileWebUpdate(state === "ready", revision);
   const stateRef = useRef(state);
   stateRef.current = state;
   const editingRef = useRef(editing);
@@ -207,6 +211,7 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
     setState("loading");
     void initializeMobileRuntime().then(async () => {
       if (!active) return;
+      void markWebReady().catch(() => {});
       setAddress(getMobileConnection()?.server ?? "");
       if (!getMobileConnection()?.token) { setState("setup"); return; }
       const authenticated = await checkMobileConnection();
@@ -563,6 +568,7 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
 
   const environmentDialog = environmentDialogOpen ? (
     <MobileEnvironmentDialog
+      webUpdatePanel={webUpdate.status?.enabled ? <MobileWebUpdatePanel update={webUpdate} /> : undefined}
       options={environmentOptions}
       busy={environmentBusy}
       message={environmentMessage}
@@ -692,6 +698,17 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
         </form>}
         {getMobileConnection()?.token ? <details className="mobile-connect-maintenance">
           <summary>连接维护与 App 更新</summary>
+          <MobileAppUpdatePanel
+            webUpdatePanel={webUpdate.status?.enabled ? <MobileWebUpdatePanel update={webUpdate} canApply={editing && !busy && !pairingInput && !apkUpdateBusy && !apkDownloadBusy && !environmentDialogOpen} /> : undefined}
+            appVersion={appVersion}
+            appChecking={apkCheckBusy}
+            appDownloading={apkDownloadBusy}
+            appActionsBusy={busy || apkCheckBusy || apkDownloadBusy || apkUpdateBusy}
+            appMessage={apkCheckMessage ?? apkDownloadMessage}
+            appError={apkCheckError ?? apkUpdateError}
+            onCheckUpdate={() => { void checkForApkUpdateManually(); }}
+            onDownloadApp={() => { void downloadLatestApk(); }}
+          />
           {editing && <div className="mobile-connect-existing-actions">
             <button type="button" className="mobile-connect-danger" disabled={busy}
               onClick={() => {
@@ -700,22 +717,6 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
                 void disconnectMobileConnection().catch(() => {}).finally(() => { setBusy(false); setEditing(false); });
               }}>断开并清除本机配对</button>
           </div>}
-          {isIphoneOtaSurface() ? <IOSOtaPanel compact /> : <>
-          <div className="mobile-connect-update">
-            <div className="mobile-connect-update-heading">
-              <span className="mobile-connect-update-icon" aria-hidden="true">↓</span>
-              <div>
-                <strong>手动更新 App</strong>
-                <p>从当前已配对的 Bridge 下载最新 APK，保存后再手动安装。</p>
-              </div>
-            </div>
-            <button type="button" className="mobile-connect-update-button" onClick={() => void downloadLatestApk()} disabled={busy || apkCheckBusy || apkDownloadBusy || apkUpdateBusy}>
-              {apkDownloadBusy ? "正在准备下载…" : "手动下载 APK"}
-            </button>
-            {apkDownloadMessage ? <p className="mobile-connect-update-message" role="status">{apkDownloadMessage}</p> : null}
-            {apkUpdateError ? <p className="mobile-connect-error" role="alert">{apkUpdateError}</p> : null}
-          </div>
-          </>}
           <MobileAutoVpnSettings disabled={busy} onApplied={() => setAddress(getMobileConnection()?.server ?? "")} />
         </details> : null}
       </>}
@@ -999,8 +1000,8 @@ function buildEnvironmentOptions(server: string): EnvironmentOption[] {
   try {
     const base = new URL(server ? normalizeConfiguredBridgeServer(server) : bridgeOriginForPort(7310));
     const targets: Array<Omit<EnvironmentOption, "server">> = [
-      { id: "development", label: "开发环境", description: "连接开发 API，页面仍为内置版本", port: 5173 },
-      { id: "stable", label: "稳定环境", description: "连接稳定 API，页面仍为内置版本", port: 7310 },
+      { id: "development", label: "开发环境", description: "连接开发 API", port: 5173 },
+      { id: "stable", label: "稳定环境", description: "连接稳定 API", port: 7310 },
     ];
     return targets.map((option) => {
       const target = new URL(base.origin);
@@ -1012,11 +1013,50 @@ function buildEnvironmentOptions(server: string): EnvironmentOption[] {
   }
 }
 
+type MobileAppUpdatePanelProps = {
+  webUpdatePanel?: ReactNode;
+  appVersion: string;
+  appChecking: boolean;
+  appDownloading: boolean;
+  appActionsBusy: boolean;
+  appMessage: string | null;
+  appError: string | null;
+  onCheckUpdate: () => void;
+  onDownloadApp: () => void;
+  children?: ReactNode;
+};
+
+export function MobileAppUpdatePanel({
+  webUpdatePanel, appVersion, appChecking, appDownloading, appActionsBusy,
+  appMessage, appError, onCheckUpdate, onDownloadApp, children,
+}: MobileAppUpdatePanelProps): ReactElement {
+  return <div className="mobile-environment-app mobile-app-updates" aria-label="应用更新">
+    <div className="mobile-app-updates-heading"><strong>应用更新</strong>{webUpdatePanel ? <span>页面和安装包分别更新</span> : null}</div>
+    {webUpdatePanel}
+    {isIphoneOtaSurface() ? <IOSOtaPanel compact /> : <section className="mobile-native-update" aria-label="App 安装包更新">
+      <div className="mobile-environment-app-version"><strong>App 安装包</strong><span>{appVersion}</span></div>
+      <p className="mobile-app-updates-description">更新原生功能，下载后手动安装。</p>
+      <div className="mobile-environment-app-actions">
+        <button type="button" className="mobile-connect-secondary" disabled={appActionsBusy} onClick={onCheckUpdate}>
+          {appChecking ? "检查中…" : "检查 App 更新"}
+        </button>
+        <button type="button" className="mobile-connect-secondary" disabled={appActionsBusy} onClick={onDownloadApp}>
+          {appDownloading ? "正在下载…" : "手动下载 APK"}
+        </button>
+      </div>
+      {appMessage ? <p className="mobile-environment-app-message" role="status">{appMessage}</p> : null}
+      {appError ? <p className="mobile-connect-error" role="alert">{appError}</p> : null}
+    </section>}
+    {children}
+  </div>;
+}
+
 export function MobileEnvironmentDialog({
-  options, busy, message, currentServer, vpnChecking, vpnMessage, onCheckVpn, appVersion, appChecking, appDownloading, appActionsBusy,
+  options, busy, message, currentServer, vpnChecking, vpnMessage, onCheckVpn, appVersion, appChecking, appDownloading, appActionsBusy, webUpdatePanel,
   appMessage, appError, onCheckUpdate, onDownloadApp, onSelect, onOpenConnectionSettings, onClose, vpnAvailable,
 }: {
   options: EnvironmentOption[];
+  webUpdatePanel?: ReactNode;
   busy: string | null;
   message: string | null;
   currentServer: string;
@@ -1048,28 +1088,16 @@ export function MobileEnvironmentDialog({
         <button type="button" className="mobile-environment-close" aria-label="关闭" onClick={onClose}>×</button>
       </header>
       <p className="mobile-environment-description">切换只更换后端 API，不会加载该环境的网页。当前配对和各环境草稿会保留；未配对的环境需先配对。</p>
-      <div className="mobile-environment-app" aria-label="App 版本与更新">
-        <div className="mobile-environment-app-version"><span>App 版本</span><strong>{appVersion}</strong></div>
-        {isIphoneOtaSurface() ? <IOSOtaPanel compact /> : <>
-        <div className="mobile-environment-app-actions">
-          <button type="button" className="mobile-connect-secondary" disabled={appActionsBusy} onClick={onCheckUpdate}>
-            {appChecking ? "检查中…" : "检查更新"}
-          </button>
-          <button type="button" className="mobile-connect-secondary" disabled={appActionsBusy} onClick={onDownloadApp}>
-            {appDownloading ? "正在下载…" : "手动下载 App"}
-          </button>
-        </div>
-        {appMessage ? <p className="mobile-environment-app-message" role="status">{appMessage}</p> : null}
-        {appError ? <p className="mobile-connect-error" role="alert">{appError}</p> : null}
-        </>}
+      <MobileAppUpdatePanel webUpdatePanel={webUpdatePanel} appVersion={appVersion} appChecking={appChecking} appDownloading={appDownloading}
+        appActionsBusy={appActionsBusy} appMessage={appMessage} appError={appError} onCheckUpdate={onCheckUpdate} onDownloadApp={onDownloadApp}>
         <details className="mobile-environment-version-details">
           <summary>版本详情</summary>
           <dl className="mobile-environment-versions">
-            <dt>内置页面</dt><dd>{import.meta.env.VITE_BRIDGE_FRONTEND_VERSION ?? "开发预览"} · {import.meta.env.VITE_BRIDGE_FRONTEND_BUILD ?? "未打包"}</dd>
+            <dt>当前页面</dt><dd>{import.meta.env.VITE_BRIDGE_FRONTEND_VERSION ?? "开发预览"} · {import.meta.env.VITE_BRIDGE_FRONTEND_BUILD ?? "未打包"}</dd>
             <dt>后端版本</dt><dd>{getBridgeCapabilities()?.version ?? "旧版后端，未提供版本信息"}</dd>
           </dl>
         </details>
-      </div>
+      </MobileAppUpdatePanel>
       <dl className="mobile-environment-versions mobile-environment-current">
         <dt>当前地址</dt>
         <dd>
@@ -1117,7 +1145,7 @@ function CompatibilityNotice(): ReactElement | null {
   return <aside className="mobile-compatibility-notice" role="status">
     {!getBridgeCapabilities() ? "当前后端未提供兼容能力信息，部分功能可能不可用。" : null}
     {!getLocalDraftScope() ? "该后端未提供设备隔离标识，草稿无法跨重启保存，请先升级后端。" : null}
-    切换环境仅更换 API，内置页面不会更新。
+    页面版本可在连接维护中查看。
   </aside>;
 }
 

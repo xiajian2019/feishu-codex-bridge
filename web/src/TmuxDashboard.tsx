@@ -1,5 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import "./requirement-pool.css";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent, type ReactElement } from "react";
 import { useLocation, useNavigate } from "react-router";
 
@@ -45,7 +46,9 @@ import { useTheme } from "./theme.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import { TmuxMobileTerminalMode, TmuxSshShortcut } from "./TmuxSshShortcut.js";
 import { TmuxShellTerminalSheet } from "./TmuxShellTerminal.js";
+import { createScheduledRequirement, type RequirementAttachment } from "./workbench-api.js";
 
+const RequirementPool = lazy(() => import("./RequirementPool.js").then((module) => ({ default: module.RequirementPool })));
 const TmuxMessageComposer = lazy(() => import("./TmuxMessageComposer.js").then((module) => ({ default: module.TmuxMessageComposer })));
 const TmuxHistoryInspector = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
 const TmuxGitChangesInspector = lazy(() => import("./TmuxGitChanges.js").then((module) => ({ default: module.TmuxGitChanges })));
@@ -448,6 +451,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const [terminalSelection, setTerminalSelection] = useState<TerminalSelectionDisplay | null>(null);
   const [terminalHistoryActive, setTerminalHistoryActive] = useState(false);
   const [sessionInspector, setSessionInspector] = useState<SessionInspector | null>(null);
+  const [requirementSession, setRequirementSession] = useState<TmuxSession | null>(null);
   useMobileBack(createOpen, () => { if (!createBusy) setCreateOpen(false); }, 100);
   useMobileBack(Boolean(sessionEditTargetId), () => { if (!sessionEditBusy) setSessionEditTargetId(null); }, 100);
   useMobileBack(trackedTaskOpen, () => { if (!trackedTaskBusy) setTrackedTaskOpen(false); }, 100);
@@ -2318,27 +2322,28 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                     : session.suspendedAt
                       ? <span className="dashboard-session-archived-label">已挂起</span>
                       : <button type="button" onClick={() => selectSession(session.id)}>详情</button>}
-                  <button type="button" onClick={() => openSessionInspector("history", session.id)}>历史</button>
-                  {!session.endedAt ? (
-                    <details className="dashboard-session-action-menu">
-                      <summary aria-label={`${session.name} 更多操作`} title="更多操作">•••</summary>
-                      <button className="dashboard-session-action-backdrop" type="button" aria-label="关闭操作菜单" onClick={closeSessionActionMenu} />
-                      <div className="dashboard-session-action-panel">
-                        <div className="dashboard-session-action-buttons">
+                  <button type="button" aria-label={`${session.name} 的任务`} onClick={() => setRequirementSession(session)}>任务</button>
+                  <details className="dashboard-session-action-menu">
+                    <summary aria-label={`${session.name} 更多操作`} title="更多操作">•••</summary>
+                    <button className="dashboard-session-action-backdrop" type="button" aria-label="关闭操作菜单" onClick={closeSessionActionMenu} />
+                    <div className="dashboard-session-action-panel">
+                      <button className="dashboard-session-action-cancel" type="button" aria-label="关闭操作菜单" title="关闭菜单" onClick={closeSessionActionMenu}>×</button>
+                      <div className="dashboard-session-action-row">
+                        <button className="dashboard-session-action-history" type="button" onClick={(event) => { closeSessionActionMenu(event); openSessionInspector("history", session.id); }}>历史</button>
+                        {!session.endedAt ? <div className="dashboard-session-action-buttons">
                           {session.suspendedAt ? (
                             <button type="button" disabled={!resurrectStatus?.installed || resurrectBusy !== null || session.uncertain} aria-busy={resurrectBusy === `resume:${session.id}`} onClick={() => void resumeSession(session)}>恢复</button>
                           ) : (
                             <>
                               <button type="button" disabled={!resurrectStatus?.installed || resurrectBusy !== null} aria-busy={resurrectBusy === `save:${session.id}`} onClick={() => void runSessionResurrectAction(session, "save")}>{session.snapshot ? "更新快照" : "保存快照"}</button>
                               <button type="button" disabled={resurrectBusy !== null} aria-busy={resurrectBusy === `suspend:${session.id}`} onClick={() => void suspendSession(session)}>挂起</button>
+                              <button className="dashboard-session-end" type="button" disabled={session.uncertain} onClick={() => void endSession(session)}>终结</button>
                             </>
                           )}
-                          <button className="dashboard-session-end" type="button" disabled={session.uncertain} onClick={() => void endSession(session)}>终结</button>
-                        </div>
-                        <button className="dashboard-session-action-cancel" type="button" aria-label="取消操作菜单" title="取消" onClick={closeSessionActionMenu}>× 取消</button>
+                        </div> : null}
                       </div>
-                    </details>
-                  ) : null}
+                    </div>
+                  </details>
                 </div>
               </div>
             ))}
@@ -2402,6 +2407,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                     <button type="button" onClick={() => openSessionInspector("history", selectedSession.id)}>
                       查看历史（当前 Session）
                     </button>
+                    <button type="button" onClick={() => { setOpenToolbarMenu(null); setRequirementSession(selectedSession); }}>任务（当前 Session）</button>
                     <button type="button" onClick={() => openSessionInspector("git", selectedSession.id)}>
                       查看 Git 变更
                     </button>
@@ -2491,6 +2497,18 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             sending={sendingMessage}
             placeholder={selectedSession ? (terminalInputEnabled ? "输入终端命令…" : "Message the Codex session…") : "Select a session to start messaging"}
             onSubmit={sendMessage}
+            onSchedule={async (id: string, text: string, attachments: RequirementAttachment[], scheduledAt: number) => {
+              if (!selectedSession) return { ok: false, message: "请先选择 Session。" };
+              try {
+                await createScheduledRequirement({ id, text: stripGitReviewMarkers(text).trim(), attachments, scheduledAt, sessionId: selectedSession.id, sessionCreatedAt: selectedSession.createdAt });
+                setToast({ message: "已加入当前 Session 的任务。", isError: false });
+                return { ok: true };
+              } catch (failure) {
+                const detail = failure instanceof Error ? failure.message : "保存任务失败。";
+                setToast({ message: `${detail} 若保存结果不明，请先查看任务再重试。`, isError: true });
+                return { ok: false, message: detail };
+              }
+            }}
             onAttachmentError={showAttachmentError}
             onOpenFiles={() => {
               if (selectedSession) navigate(`/tmux-dashboard/files/${encodeURIComponent(selectedSession.id)}`);
@@ -2525,6 +2543,11 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
           </form>
         </div>
       ) : null}
+      {requirementSession ? <Suspense fallback={null}><RequirementPool
+        key={`${requirementSession.id}:${requirementSession.createdAt}`}
+        session={{ id: requirementSession.id, name: requirementSession.name, createdAt: requirementSession.createdAt, available: !requirementSession.endedAt && !requirementSession.suspendedAt }}
+        onClose={() => setRequirementSession(null)}
+      /></Suspense> : null}
       {createOpen ? (
         <div className="dashboard-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setCreateOpen(false); }}>
           <form className="dashboard-modal" onSubmit={(event) => void createSession(event)}>

@@ -108,11 +108,11 @@ export async function readSharedAttachment(scope: string, id: string, signal?: A
   return blob;
 }
 
-export async function resolveSharedComposerAttachments(scope: string, sessionId: string, sessionCreatedAt: number, ids: string[]): Promise<Array<{ messageId: string; path: string; name: string; contentType: string; sizeBytes: number }>> {
+export async function resolveSharedComposerAttachments(scope: string, sessionId: string, sessionCreatedAt: number, ids: string[], retainForSchedule = false): Promise<Array<{ messageId: string; path: string; name: string; contentType: string; sizeBytes: number }>> {
   const assets: Array<{ messageId: string; path: string; name: string; contentType: string; sizeBytes: number }> = [];
   for (let offset = 0; offset < ids.length; offset += 100) {
     const batch = ids.slice(offset, offset + 100);
-    const result = await json<{ assets: typeof assets }>(scope, "/api/shared-space/composer/resolve", jsonPost({ sessionId, sessionCreatedAt, ids: batch }));
+    const result = await json<{ assets: typeof assets }>(scope, "/api/shared-space/composer/resolve", jsonPost({ sessionId, sessionCreatedAt, ids: batch, ...(retainForSchedule ? { retainForSchedule: true } : {}) }));
     if (!Array.isArray(result.assets) || result.assets.length !== batch.length
       || result.assets.some((item, index) => !item || item.messageId !== batch[index] || typeof item.path !== "string" || !item.path
         || typeof item.name !== "string" || typeof item.contentType !== "string" || !Number.isSafeInteger(item.sizeBytes))) {

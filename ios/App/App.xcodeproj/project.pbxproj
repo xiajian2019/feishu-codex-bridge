@@ -105,7 +105,11 @@
 		E8A000000000000000000005 /* BridgeAppOnlyVpnPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A000000000000000000013 /* BridgeAppOnlyVpnPlugin.swift */; };
 		E8A000000000000000000006 /* TunnelKitLZO in Frameworks */ = {isa = PBXBuildFile; productRef = B7C000000000000000000023 /* TunnelKitLZO */; };
 		F9C000000000000000000001 /* BridgeCrashDiagnosticsPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9C000000000000000000011 /* BridgeCrashDiagnosticsPlugin.swift */; };
+		B89D12120000000000000000 /* BridgeWebBundleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89D12120000000000000090 /* BridgeWebBundleStore.swift */; };
+		B89D12120000000000000001 /* BridgeWebUpdatePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89D12120000000000000091 /* BridgeWebUpdatePlugin.swift */; };
 		F9C000000000000000000002 /* BridgeCrashDiagnosticsPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9C000000000000000000011 /* BridgeCrashDiagnosticsPlugin.swift */; };
+		B89D12120000000000000010 /* BridgeWebBundleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89D12120000000000000090 /* BridgeWebBundleStore.swift */; };
+		B89D12120000000000000011 /* BridgeWebUpdatePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89D12120000000000000091 /* BridgeWebUpdatePlugin.swift */; };
 		F9C000000000000000000003 /* BridgeCrashDiagnostics in Frameworks */ = {isa = PBXBuildFile; productRef = F9C000000000000000000021 /* BridgeCrashDiagnostics */; };
 		F9C000000000000000000004 /* BridgeCrashDiagnostics in Frameworks */ = {isa = PBXBuildFile; productRef = F9C000000000000000000021 /* BridgeCrashDiagnostics */; };
 /* End PBXBuildFile section */
@@ -205,6 +209,8 @@
 		E8A000000000000000000012 /* BridgeAppOnlyVpnCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeAppOnlyVpnCore.swift; sourceTree = "<group>"; };
 		E8A000000000000000000013 /* BridgeAppOnlyVpnPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeAppOnlyVpnPlugin.swift; sourceTree = "<group>"; };
 		F9C000000000000000000011 /* BridgeCrashDiagnosticsPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeCrashDiagnosticsPlugin.swift; sourceTree = "<group>"; };
+		B89D12120000000000000090 /* BridgeWebBundleStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeWebBundleStore.swift; sourceTree = "<group>"; };
+		B89D12120000000000000091 /* BridgeWebUpdatePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeWebUpdatePlugin.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -316,6 +322,8 @@
 				E8A000000000000000000012 /* BridgeAppOnlyVpnCore.swift */,
 				E8A000000000000000000013 /* BridgeAppOnlyVpnPlugin.swift */,
 				F9C000000000000000000011 /* BridgeCrashDiagnosticsPlugin.swift */,
+				B89D12120000000000000090 /* BridgeWebBundleStore.swift */,
+				B89D12120000000000000091 /* BridgeWebUpdatePlugin.swift */,
 				B7C000000000000000000017 /* Network.framework */,
 				A73101000000000000000011 /* BridgeShareInboxPlugin.swift */,
 				A73101000000000000000016 /* App.entitlements */,
@@ -618,6 +626,8 @@
 				E1D000000000000000000001 /* BridgeRemoteDesktop.swift in Sources */,
 				E2B000000000000000000001 /* BridgeNearbyTransfer.swift in Sources */,
 				F9C000000000000000000001 /* BridgeCrashDiagnosticsPlugin.swift in Sources */,
+				B89D12120000000000000000 /* BridgeWebBundleStore.swift in Sources */,
+				B89D12120000000000000001 /* BridgeWebUpdatePlugin.swift in Sources */,
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				B5E100000000000000000001 /* BridgeSSHAppIntents.swift in Sources */,
 				C20000000000000000000004 /* BridgeAppIntentHandoff.swift in Sources */,
@@ -661,6 +671,8 @@
 				E1D000000000000000000002 /* BridgeRemoteDesktop.swift in Sources */,
 				E2B000000000000000000002 /* BridgeNearbyTransfer.swift in Sources */,
 				F9C000000000000000000002 /* BridgeCrashDiagnosticsPlugin.swift in Sources */,
+				B89D12120000000000000010 /* BridgeWebBundleStore.swift in Sources */,
+				B89D12120000000000000011 /* BridgeWebUpdatePlugin.swift in Sources */,
 				E8A000000000000000000003 /* BridgeAppOnlyVpnProfileStore.swift in Sources */,
 				E8A000000000000000000004 /* BridgeAppOnlyVpnCore.swift in Sources */,
 				E8A000000000000000000005 /* BridgeAppOnlyVpnPlugin.swift in Sources */,

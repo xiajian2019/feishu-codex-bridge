@@ -29,15 +29,20 @@ export function preserveCodexUsageAccount(
   latest: CodexUsageAccount,
 ): CodexUsageAccount {
   if (!previous || previous.homeId !== latest.homeId) return latest;
-  const preserveQuota = !latest.quota && Boolean(latest.errors?.quota && previous.quota);
+  const preserveQuota = Boolean(latest.errors?.quota && previous.quota && (!latest.quota || latest.stale?.quota));
   const preserveTokenUsage = !latest.tokenUsage && Boolean(latest.errors?.tokenUsage && previous.tokenUsage);
   if (!preserveQuota && !preserveTokenUsage) return latest;
   return {
     ...latest,
-    ...(preserveQuota ? { quota: previous.quota } : {}),
+    ...(preserveQuota ? { quota: {
+      ...previous.quota!,
+      ...(latest.quota?.resetCreditsAvailableCount === undefined ? {} : { resetCreditsAvailableCount: latest.quota.resetCreditsAvailableCount }),
+      ...(latest.quota?.resetCredits === undefined ? {} : { resetCredits: latest.quota.resetCredits }),
+    } } : {}),
     ...(preserveTokenUsage ? { tokenUsage: previous.tokenUsage } : {}),
     ...(preserveTokenUsage ? { tokenUsageUpdatedAt: previous.tokenUsageUpdatedAt } : {}),
     stale: {
+      ...latest.stale,
       ...(preserveQuota ? { quota: true } : {}),
       ...(preserveTokenUsage ? { tokenUsage: true } : {}),
     },

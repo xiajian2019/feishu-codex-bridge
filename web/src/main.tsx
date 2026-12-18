@@ -228,6 +228,7 @@ async function mountApp(): Promise<void> {
                   <Routes>
                   <Route path="/" element={<DefaultRoute />} />
                   <Route path="/tasks" element={<App />} />
+                  <Route path="/requirements" element={<Navigate to="/tmux-dashboard" replace />} />
                   <Route path="/mobile-inbox" element={<MobileInboxPage />} />
                   <Route path="/nearby-transfer" element={<NearbyTransferPage />} />
                   <Route path="/shared-space" element={<BackendFeatureGate feature="shared-space"><SharedSpace /></BackendFeatureGate>} />

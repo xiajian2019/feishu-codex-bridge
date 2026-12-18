@@ -301,6 +301,15 @@ export async function getCurrentPanePath(id: string, knownSession?: TmuxSession)
   return cwd;
 }
 
+/** Resolve the active pane without inspecting its foreground process. */
+export async function getActivePaneId(id: string, knownSession?: TmuxSession): Promise<string> {
+  if (!isSessionId(id)) throw new ValidationError("Invalid tmux session id.");
+  if (!knownSession && !(await findSession(id))) throw new SessionNotFoundError("Session no longer exists.");
+  const paneId = await runTmux(["display-message", "-p", "-t", id, "#{pane_id}"]);
+  validatePaneId(paneId);
+  return paneId;
+}
+
 export async function inspectReviewPane(id: string, knownSession?: TmuxSession): Promise<TmuxReviewPaneSnapshot> {
   if (!isSessionId(id)) throw new ValidationError("Invalid tmux session id.");
   if (!knownSession && !(await findSession(id))) throw new SessionNotFoundError("Session no longer exists.");
@@ -428,6 +437,27 @@ export async function inspectCodexHome(
   } catch {
     return { status: "unavailable" };
   }
+}
+
+export interface TmuxPaneView {
+  screen: string;
+  cursorX: number;
+  cursorY: number;
+  height: number;
+  width: number;
+}
+
+/** Read only the current viewport of one explicit pane, including style information. */
+export async function capturePaneView(paneId: string): Promise<TmuxPaneView> {
+  validatePaneId(paneId);
+  const details = await runTmux(["display-message", "-p", "-t", paneId,
+    "#{cursor_x}\t#{cursor_y}\t#{pane_height}\t#{pane_width}"], { timeoutMs: 4_000 });
+  const [cursorX, cursorY, height, width] = details.split("\t").map(Number);
+  if (![cursorX, cursorY, height, width].every(Number.isSafeInteger) || height! < 1 || width! < 1) {
+    throw new ValidationError("The tmux pane viewport is unavailable.");
+  }
+  const screen = await runTmux(["capture-pane", "-p", "-e", "-t", paneId, "-S", "0"], { preserveOutput: true, timeoutMs: 4_000 });
+  return { screen, cursorX: cursorX!, cursorY: cursorY!, height: height!, width: width! };
 }
 
 export async function capturePane(

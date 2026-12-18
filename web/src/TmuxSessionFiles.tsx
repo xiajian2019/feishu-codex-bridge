@@ -8,7 +8,7 @@ import { CodeTextViewer } from "./CodeTextViewer.js";
 import { BridgeImage } from "./BridgeMedia.js";
 import { isBridgeApiPath } from "./mobile-connection.js";
 import { useSystemNavigation } from "./WebNavigation.js";
-import { copyMobileImage, copyMobileText, downloadBridgeFile, getBridgeOrigin, isMobileApp, openBridgeExternal } from "./mobile-runtime.js";
+import { copyMobileImage, copyMobileText, downloadBridgeFile, getBridgeOrigin, isMobileApp, openBridgeExternal, shareBridgeFileToApps } from "./mobile-runtime.js";
 import { normalizeSessionPathInput, sessionPathName, sessionPathParent } from "./tmux-session-path.js";
 import { useMobileBack } from "./use-mobile-back.js";
 
@@ -39,6 +39,17 @@ type FilePreview =
 
 type SessionFileAction = "view" | "download" | "copy" | "forward";
 type SessionFileToolbarAction = "back" | "refresh" | "upload";
+type ForwardTarget = { relativePath: string; name: string; root: string };
+
+function shareFileType(name: string, receivedType: string): string {
+  if (receivedType && receivedType !== "application/octet-stream") return receivedType;
+  const types: Record<string, string> = {
+    jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic",
+    pdf: "application/pdf", txt: "text/plain", md: "text/markdown", json: "application/json", csv: "text/csv",
+    zip: "application/zip", mp4: "video/mp4", mov: "video/quicktime", mp3: "audio/mpeg",
+  };
+  return types[fileExtension(name)] ?? "application/octet-stream";
+}
 
 interface SessionFileMarkdownLinkContextValue {
   sessionId: string;
@@ -272,6 +283,12 @@ export function TmuxSessionFiles(): ReactElement {
   const [previewNavigationBusy, setPreviewNavigationBusy] = useState(false);
   const [pathNavigationBusy, setPathNavigationBusy] = useState(false);
   const [filenameQuery, setFilenameQuery] = useState("");
+  const [forwardTarget, setForwardTarget] = useState<ForwardTarget | null>(null);
+  const [forwardPhase, setForwardPhase] = useState<"choose" | "preparing" | "ready">("choose");
+  const [forwardError, setForwardError] = useState("");
+  const [preparedFile, setPreparedFile] = useState<File | null>(null);
+  const forwardAbortRef = useRef<AbortController | null>(null);
+  const forwardDialogRef = useRef<HTMLElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewGeneration = useRef(0);
@@ -280,6 +297,15 @@ export function TmuxSessionFiles(): ReactElement {
     previewAbortRef.current?.abort();
     setPreview(null); setPreviewHistory([]); setPreviewNavigationBusy(false);
   }, []);
+  const closeForwardDialog = useCallback((): void => {
+    forwardAbortRef.current?.abort();
+    forwardAbortRef.current = null;
+    setForwardTarget(null);
+    setPreparedFile(null);
+    setForwardPhase("choose");
+    setForwardError("");
+  }, []);
+  useMobileBack(Boolean(forwardTarget), closeForwardDialog, 100);
   useMobileBack(Boolean(preview) || previewNavigationBusy, closePreview, 80);
   useMobileBack(true, () => {
     if (currentPath) setCurrentPath(sessionPathParent(currentPath));
@@ -287,8 +313,25 @@ export function TmuxSessionFiles(): ReactElement {
   }, 0, { escape: false, restoreFocus: false });
 
   useEffect(() => {
-    return () => { previewGeneration.current += 1; previewAbortRef.current?.abort(); };
+    return () => { previewGeneration.current += 1; previewAbortRef.current?.abort(); forwardAbortRef.current?.abort(); };
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!forwardTarget) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    forwardDialogRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    const closeOnEscape = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeForwardDialog();
+    };
+    window.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      window.removeEventListener("keydown", closeOnEscape, true);
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    };
+  }, [forwardTarget, closeForwardDialog]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -353,6 +396,64 @@ export function TmuxSessionFiles(): ReactElement {
         },
       },
     });
+  };
+
+  const openForwardDialog = (relativePath: string, name: string): void => {
+    setError("");
+    setNotice("");
+    if (!listing?.root) {
+      setError("Session 目录不可用，请刷新后重试。");
+      return;
+    }
+    setForwardTarget({ relativePath, name, root: listing.root });
+    setForwardError("");
+    setPreparedFile(null);
+    setForwardPhase("choose");
+  };
+
+  const prepareForwardToApps = async (): Promise<void> => {
+    if (!forwardTarget || forwardPhase === "preparing") return;
+    setForwardError("");
+    const controller = new AbortController();
+    forwardAbortRef.current = controller;
+    setForwardPhase("preparing");
+    try {
+      const targetUrl = new URL(sessionFilesUrl(sessionId, "download", forwardTarget.relativePath), getBridgeOrigin());
+      targetUrl.searchParams.set("expectedRoot", forwardTarget.root);
+      const path = targetUrl.pathname + targetUrl.search;
+      if (isMobileApp()) {
+        await shareBridgeFileToApps(path, forwardTarget.name, controller.signal);
+        if (!controller.signal.aborted) closeForwardDialog();
+        return;
+      }
+      if (typeof navigator.share !== "function") throw new Error("当前浏览器不支持文件分享，请使用下载功能。");
+      const response = await fetch(path, { signal: controller.signal });
+      if (!response.ok) throw new Error(await responseError(response));
+      const blob = await response.blob();
+      if (controller.signal.aborted) return;
+      const file = new File([blob], forwardTarget.name, { type: shareFileType(forwardTarget.name, blob.type) });
+      if (typeof navigator.canShare === "function" && !navigator.canShare({ files: [file] })) {
+        throw new Error("当前浏览器无法分享此文件，请使用下载功能。");
+      }
+      setPreparedFile(file);
+      setForwardPhase("ready");
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      setForwardError(failure instanceof Error ? failure.message : "文件分享失败，请重试。");
+      setForwardPhase("choose");
+    }
+  };
+
+  const openBrowserShare = async (): Promise<void> => {
+    if (!preparedFile) return;
+    setForwardError("");
+    try {
+      await navigator.share({ files: [preparedFile], title: preparedFile.name });
+      closeForwardDialog();
+    } catch (failure) {
+      if (failure instanceof Error && failure.name === "AbortError") return;
+      setForwardError(failure instanceof Error ? failure.message : "无法打开系统分享，请重试或下载文件。");
+    }
   };
 
   const copyFileName = async (relativePath: string): Promise<void> => {
@@ -735,9 +836,9 @@ export function TmuxSessionFiles(): ReactElement {
                 {entry.type === "file" ? (
                   <button
                     type="button"
-                    aria-label={`转发 ${entry.name} 到 Session 聊天框`}
-                    title="转发到 Session 聊天框"
-                    onClick={() => forwardFileToSession(fileRelativePath(currentPath, entry.name))}
+                    aria-label={`转发 ${entry.name}`}
+                    title="转发文件"
+                    onClick={() => openForwardDialog(fileRelativePath(currentPath, entry.name), entry.name)}
                   >
                     <SessionFileActionIcon action="forward" />
                   </button>
@@ -746,7 +847,7 @@ export function TmuxSessionFiles(): ReactElement {
             </div>
           ))}
         </div>
-        <p className="tmux-files-footnote">上传会写入当前目录；{isMobileApp() ? "Android 下载会保存到系统 Downloads，iOS 下载会打开保存/分享面板。" : "下载位置由浏览器的下载设置决定。"}列表复制文件名，预览复制内容；转发会把相对文件名追加到对应 Session 的聊天框。文件访问限制在 session 工作目录内。</p>
+        <p className="tmux-files-footnote">上传会写入当前目录；{isMobileApp() ? "Android 下载会保存到系统 Downloads，iOS 下载会打开保存/分享面板。" : "下载位置由浏览器的下载设置决定。"}列表复制文件名，预览复制内容；转发可选择 Session 聊天框或其他 App。文件访问限制在 session 工作目录内。</p>
       </section>
 
       {preview ? (
@@ -784,9 +885,9 @@ export function TmuxSessionFiles(): ReactElement {
                 </button>
                 <button
                   type="button"
-                  aria-label={`转发 ${preview.name} 到 Session 聊天框`}
-                  title="转发到 Session 聊天框"
-                  onClick={() => forwardFileToSession(preview.relativePath)}
+                  aria-label={`转发 ${preview.name}`}
+                  title="转发文件"
+                  onClick={() => openForwardDialog(preview.relativePath, preview.name)}
                 >
                   <SessionFileActionIcon action="forward" />
                 </button>
@@ -804,6 +905,29 @@ export function TmuxSessionFiles(): ReactElement {
                 </SESSION_FILE_MARKDOWN_LINK_CONTEXT.Provider>
               </div>
             ) : <CodeTextViewer fileName={preview.name} text={preview.text} />}
+          </section>
+        </div>
+      ) : null}
+
+      {forwardTarget ? (
+        <div className="tmux-files-forward-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeForwardDialog(); }}>
+          <section ref={forwardDialogRef} className="tmux-files-forward-dialog" role="dialog" aria-modal="true" aria-label="转发文件">
+            <header><strong>转发文件</strong><button type="button" onClick={closeForwardDialog} aria-label="关闭转发">×</button></header>
+            <p className="tmux-files-forward-name" title={forwardTarget.relativePath}>{forwardTarget.relativePath}</p>
+            {forwardError ? <p className="tmux-files-message is-error" role="alert">{forwardError}</p> : null}
+            {forwardPhase === "preparing" ? <p className="tmux-files-forward-status" role="status">正在准备文件…</p> : null}
+            <div className="tmux-files-forward-options">
+              <button type="button" disabled={forwardPhase === "preparing"} onClick={() => forwardFileToSession(forwardTarget.relativePath)}>
+                <strong>Session 聊天框</strong><span>追加文件的相对路径</span>
+              </button>
+              {forwardPhase === "ready" ? (
+                <button type="button" onClick={() => void openBrowserShare()}><strong>打开系统分享</strong><span>选择接收文件的 App</span></button>
+              ) : (
+                <button type="button" disabled={forwardPhase === "preparing"} onClick={() => void prepareForwardToApps()}>
+                  <strong>其他 App</strong><span>分享文件本身</span>
+                </button>
+              )}
+            </div>
           </section>
         </div>
       ) : null}

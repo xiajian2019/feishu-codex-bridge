@@ -6,6 +6,7 @@ import { mkdirSync } from "node:fs";
 import { DatabaseSync as DatabaseSyncConstructor, type SqliteDatabase } from "./sqlite.js";
 import { WorkbenchStore } from "./workbench-store.js";
 import { SharedSpaceStore } from "./shared-space-store.js";
+import { ResetCreditStore } from "./codex-reset-credits.js";
 import { writeCodexUsageSnapshotRows } from "./codex-usage-snapshot.js";
 import { CodexUsageSnapshotWriter, type CodexUsageSnapshotWriterOptions } from "./codex-usage-snapshot-writer.js";
 import type { CodexSkillScope, CodexSkillSource, DiscoveredCodexSkill } from "./codex-skills.js";
@@ -987,6 +988,7 @@ export interface TaskPanelQuery {
 export class StateDatabase implements CodexHistoryDetailCacheStore {
   private readonly db: SqliteDatabase;
   public readonly workbench: WorkbenchStore;
+  public readonly resetCredits: ResetCreditStore;
   private sharedSpaceStore: SharedSpaceStore | null = null;
   private readonly now: () => Date;
   private readonly changeListeners = new Set<(change: DatabaseChange) => void>();
@@ -1012,6 +1014,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     this.migrateLegacyMobileApps();
     this.seedShortcutDefaults();
     this.workbench = new WorkbenchStore(this.db, () => this.now().getTime());
+    this.resetCredits = new ResetCreditStore(this.db, () => this.now().getTime());
     this.usageSnapshotWriter = filePath === ":memory:" ? null
       : new CodexUsageSnapshotWriter(realpathSync(filePath), usageSnapshotWriterOptions);
   }

@@ -41,14 +41,15 @@ describe("mobile connection center", () => {
     }));
     expect(html).toContain('role="dialog"');
     expect(html).toContain("0.5.0 (100)");
-    expect(html).toContain("检查更新");
-    expect(html).toContain("手动下载 App");
+    expect(html).toContain("检查 App 更新");
+    expect(html).toContain("手动下载 APK");
+    expect(html).not.toContain("页面和安装包分别更新");
     expect(html).toContain('aria-label="检查并连接 VPN"');
     expect(html).toContain(">VPN</button>");
     expect(html).not.toContain("<svg");
     expect(html.indexOf("https://bridge.fixture")).toBeLessThan(html.indexOf('aria-label="检查并连接 VPN"'));
     expect(html).toContain("<summary>版本详情</summary>");
-    expect(html).toContain("内置页面");
+    expect(html).toContain("当前页面");
     expect(html).not.toContain("发现新的 Bridge App");
 
     const loadingHtml = renderToStaticMarkup(createElement(MobileEnvironmentDialog, {

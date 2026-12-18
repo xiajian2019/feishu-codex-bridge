@@ -7,6 +7,7 @@ const config: CapacitorConfig = {
   appId: "dev.feishu.codex.bridge",
   appName: "Bridge",
   webDir: "dist/mobile",
+  cordova: { preferences: { DisableDeploy: "true" } },
   plugins: {
     LocalNotifications: { smallIcon: "ic_stat_bridge", presentationOptions: ["banner", "sound", "list"] },
   },

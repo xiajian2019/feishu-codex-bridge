@@ -1,4 +1,5 @@
 import type { StateDatabase } from "./db.js";
+import { RequirementsService, type RequirementAttachment, type RequirementTmux } from "./requirements-pool.js";
 import type { CodexHistoryActionResponse, CodexHistoryService } from "./codex-history.js";
 import type { DashboardActions } from "./web.js";
 import type { DatabaseChange, Logger, StoredTask } from "./types.js";
@@ -20,6 +21,7 @@ interface WorkbenchOptions {
   db: StateDatabase;
   history?: CodexHistoryService;
   tmuxAvailable?: boolean;
+  requirementsTmux?: RequirementTmux;
   actions?: DashboardActions;
   logger?: Logger;
   now?: () => number;
@@ -35,14 +37,18 @@ export class WorkbenchService {
   private readonly dispatching = new Set<string>();
   private readonly now: () => number;
   private readonly inFlight = new Set<Promise<unknown>>();
+  private readonly requirements: RequirementsService;
 
-  constructor(private readonly options: WorkbenchOptions) { this.now = options.now ?? Date.now; }
+  constructor(private readonly options: WorkbenchOptions) {
+    this.now = options.now ?? Date.now;
+    this.requirements = new RequirementsService(options.db.workbench.requirements, options.requirementsTmux);
+  }
   private get store() { return this.options.db.workbench; }
 
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
-    this.timer = setInterval(() => { this.track(this.tick()); }, 1_000);
+    this.timer = setInterval(() => { this.track(this.tick()); this.track(this.requirements.tick()); }, 1_000);
     this.timer.unref?.();
   }
 
@@ -98,7 +104,7 @@ export class WorkbenchService {
     this.store.updatePreferences(target, { unread: true });
   }
 
-  async request(method: string, url: URL, body: Record<string, unknown> = {}): Promise<WorkbenchResult> {
+  async request(method: string, url: URL, body: Record<string, unknown> = {}, isAuthorized: () => boolean = () => true): Promise<WorkbenchResult> {
     const path = url.pathname.slice("/api/workbench".length);
     const ok = (value: unknown, status = 200): WorkbenchResult => ({ status, body: value });
     if (path === "/inbox" && method === "GET") {
@@ -111,6 +117,58 @@ export class WorkbenchService {
       if (method === "PATCH") {
         const target = await this.validateTarget(body.target);
         return ok({ preference: this.store.updatePreferences(target, record(body.patch) as WorkbenchPreferencePatch) });
+      }
+    }
+    if (path === "/requirements") {
+      if (method === "GET") {
+        const sessionId = url.searchParams.get("sessionId");
+        const createdAt = Number(url.searchParams.get("sessionCreatedAt"));
+        if (sessionId !== null && (!/^\$\d{1,16}$/.test(sessionId) || !Number.isSafeInteger(createdAt) || createdAt <= 0)) {
+          throw new WorkbenchError(400, "Session 信息无效。");
+        }
+        return ok({ requirements: this.store.requirements.list(sessionId ?? undefined, sessionId ? createdAt : undefined) });
+      }
+      if (method === "POST") {
+        if (body.sessionId === undefined) return ok({ requirement: this.store.requirements.create(body.title, body.text) }, 201);
+        if (typeof body.id !== "string" || !/^scheduled-[a-zA-Z0-9-]{8,100}$/.test(body.id)
+          || typeof body.sessionId !== "string" || !/^\$\d{1,16}$/.test(body.sessionId)
+          || !Number.isSafeInteger(body.sessionCreatedAt) || !Number.isSafeInteger(body.scheduledAt)
+          || !Array.isArray(body.attachments) || body.attachments.some((value) => {
+            if (!value || typeof value !== "object" || Array.isArray(value)) return true;
+            const item = value as Record<string, unknown>;
+            return typeof item.path !== "string" || typeof item.name !== "string" || !item.name.trim()
+              || item.name.length > 1024 || /[\u0000-\u001f\u007f]/.test(item.name) || typeof item.isImage !== "boolean";
+          })) throw new WorkbenchError(400, "Session、执行时间或附件无效。");
+        const attachments = (body.attachments as RequirementAttachment[]).map(({ path, name, isImage }) => ({ path, name, isImage }));
+        const existing = this.store.requirements.get(body.id);
+        if (existing?.target) {
+          return ok({ requirement: this.store.requirements.createScheduled(body.id, body.text, attachments, body.scheduledAt as number, {
+            ...existing.target, sessionId: body.sessionId, sessionCreatedAt: body.sessionCreatedAt as number,
+          }) });
+        }
+        await this.requirements.validateAttachments(attachments);
+        const target = await this.requirements.bind(body.sessionId, body.sessionCreatedAt as number);
+        if (!isAuthorized()) throw new WorkbenchError(401, "设备授权已失效，请重新连接。");
+        return ok({ requirement: this.store.requirements.createScheduled(body.id, body.text, attachments, body.scheduledAt as number, target) }, 201);
+      }
+    }
+    const requirement = /^\/requirements\/([^/]+)(?:\/(schedule|cancel|resolve))?$/.exec(path);
+    if (requirement) {
+      const id = decode(requirement[1]!);
+      if (method === "PATCH" && !requirement[2]) return ok({ requirement: this.store.requirements.edit(id, body.title, body.text, body.attachmentPaths) });
+      if (method === "DELETE" && !requirement[2]) return ok({ ok: this.store.requirements.remove(id) });
+      if (method === "POST" && requirement[2] === "cancel") return ok({ requirement: this.store.requirements.cancel(id) });
+      if (method === "POST" && requirement[2] === "resolve") return ok({ requirement: this.store.requirements.resolveGate(id) });
+      if (method === "POST" && requirement[2] === "schedule") {
+        if (typeof body.sessionId !== "string" || !/^\$\d{1,16}$/.test(body.sessionId)
+          || !Number.isSafeInteger(body.sessionCreatedAt) || !Number.isSafeInteger(body.scheduledAt)) {
+          throw new WorkbenchError(400, "请选择有效的 Session 和执行时间。");
+        }
+        const existing = this.store.requirements.get(id);
+        if (!existing) throw new WorkbenchError(404, "需求不存在。");
+        const target = await this.requirements.bind(body.sessionId, body.sessionCreatedAt as number);
+        if (!isAuthorized()) throw new WorkbenchError(401, "设备授权已失效，请重新连接。");
+        return ok({ requirement: this.store.requirements.schedule(id, body.scheduledAt as number, target, existing.revision) });
       }
     }
     if (path === "/templates") {
