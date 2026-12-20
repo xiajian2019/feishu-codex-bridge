@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 import { readBridgeJson } from "./bridge-json.js";
@@ -265,6 +265,23 @@ export function SharedSpace(): ReactElement {
     try { if (key) window.localStorage.setItem(key, value); } catch { /* The explicit send still reports storage errors. */ }
   };
 
+  const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    const clipboard = event.clipboardData;
+    let images = Array.from(clipboard.files).filter((file) => file.type.startsWith("image/"));
+    if (!images.length) {
+      images = Array.from(clipboard.items)
+        .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+        .map((item) => item.getAsFile())
+        .filter((file): file is File => file !== null);
+    }
+    if (!images.length) return;
+    setFiles((current) => [...current, ...images.map((file) => {
+      if (file.name.trim()) return file;
+      const extension = file.type.slice("image/".length).replace(/[^a-z0-9]/gi, "") || "png";
+      return new File([file], `clipboard-image.${extension}`, { type: file.type, lastModified: file.lastModified });
+    })]);
+  };
+
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
     if (!scope || queueingRef.current || (!text.trim() && files.length === 0)) return;
@@ -416,7 +433,7 @@ export function SharedSpace(): ReactElement {
         <form className="shared-space-compose" onSubmit={(event) => void submit(event)}>
           <div className="shared-space-compose-top"><label>发送给 <select value={recipient} disabled={queueing} onChange={(event) => setRecipient(event.target.value)} aria-label="发送目标"><option value="">所有设备</option>{devices.filter((device) => device.id !== me?.id).map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>
             <label className="shared-space-file-picker shared-space-icon-button" title="添加附件"><SpaceIcon name="attachment" /><input ref={fileInput} aria-label="添加附件" type="file" multiple disabled={queueing} onChange={(event) => { const selected = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; setFiles((current) => [...current, ...selected]); }} /></label></div>
-          <textarea aria-label="共享内容" placeholder="输入文字或粘贴链接…" disabled={queueing} value={text} onChange={(event) => updateText(event.target.value)} />
+          <textarea aria-label="共享内容" placeholder="输入文字、粘贴链接或图片…" disabled={queueing} value={text} onChange={(event) => updateText(event.target.value)} onPaste={pasteImages} />
           {files.length ? <ul className="shared-space-selected">{files.map((file, index) => <SelectedAttachment key={`${file.name}:${file.lastModified}:${index}`} file={file} disabled={queueing} onRemove={() => setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))} />)}</ul> : null}
           <div className="shared-space-compose-bottom"><small>接收方离线时保留，重新上线后同步。</small><button type="submit" className="primary" disabled={!scope || queueing || (!text.trim() && files.length === 0)}>{queueing ? "正在保存…" : "发送"}</button></div>
         </form>
