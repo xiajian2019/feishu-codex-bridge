@@ -2,7 +2,7 @@ import { constants, createReadStream, createWriteStream, existsSync } from "node
 import { chmod, copyFile, link, lstat, mkdir, realpath, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Transform, type Duplex } from "node:stream";
@@ -33,6 +33,7 @@ import {
   type TmuxReviewTarget,
 } from "./tmux-review.js";
 import * as tmux from "./tmux-dashboard.js";
+import { describePreview, FilePreviewError, isPathInside, openPreviewFile } from "./tmux-file-preview.js";
 import { createRequirementTmux } from "./tmux-requirements.js";
 
 const API_PREFIX = "/tmux-dashboard/api";
@@ -328,6 +329,12 @@ export class TmuxDashboardApi {
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly clients = new Set<WebSocket>();
   private readonly clientAuthorizationChecks = new Map<WebSocket, () => boolean>();
+  // Native file transfer and browser downloads need a GET URL. Keep the
+  // absolute path server-side and bind it to one device, session and version.
+  private readonly filePreviews = new Map<string, {
+    deviceId: string | null; sessionId: string; createdAt: number; root: string;
+    path: string; version: string; pdf: boolean; expiresAt: number;
+  }>();
   private readonly skillRefreshes = new Map<string, Promise<void>>();
   private readonly skillRefreshAttempts = new Map<string, number>();
   private codexHomeOptionsCache: { at: number; homes: CodexHistoryHome[] } | null = null;
@@ -747,6 +754,18 @@ export class TmuxDashboardApi {
         });
       } catch (error) {
         sendDashboardError(response, error);
+      }
+      return;
+    }
+    const previewMatch = /^\/sessions\/([^/]+)\/file-preview(?:\/([a-f0-9-]{36}))?$/.exec(apiPath);
+    if (previewMatch && (previewMatch[2] ? request.method === "GET" : request.method === "POST")) {
+      try {
+        const sessionId = decodeURIComponent(previewMatch[1]!);
+        await this.previewSessionFile(request, response, sessionId, deviceId, isConnectionAuthorized, previewMatch[2]);
+      } catch (error) {
+        if (response.headersSent) response.destroy();
+        else if (error instanceof URIError) sendJson(response, 400, { error: "Session 标识无效。" });
+        else sendSessionFileError(response, error);
       }
       return;
     }
@@ -2097,6 +2116,7 @@ export class TmuxDashboardApi {
   public async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.filePreviews.clear();
     this.sessionListController?.abort(new Error("Tmux Dashboard stopped"));
     for (const client of this.clients) client.close(1001, "Server shutting down");
     this.clients.clear();
@@ -2425,6 +2445,70 @@ export class TmuxDashboardApi {
     return { ...item, content, imageAttachments };
   }
 
+  private async previewSessionFile(
+    request: IncomingMessage, response: ServerResponse, sessionId: string,
+    deviceId: string | null, authorized: () => boolean, ticket?: string,
+  ): Promise<void> {
+    if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+    const now = Date.now();
+    for (const [key, entry] of this.filePreviews) {
+      if (entry.expiresAt <= now) this.filePreviews.delete(key);
+      else break;
+    }
+    const saved = ticket ? this.filePreviews.get(ticket) : undefined;
+    if (ticket && (!saved || saved.sessionId !== sessionId || saved.deviceId !== deviceId)) {
+      throw new DashboardBodyError("文件链接已失效，请刷新预览。", 404);
+    }
+    const createdAt = saved?.createdAt ?? expectedSessionCreatedAt(request);
+    if (createdAt === undefined) throw new DashboardBodyError("缺少 Session 标识，请刷新后重试。", 409);
+    const body: Record<string, unknown> = saved ? {} : await readJsonBody(request).catch(() => {
+      throw new DashboardBodyError("文件预览请求无效。", 400);
+    });
+    const input = saved?.path ?? body.path;
+    const root = saved?.root ?? body.expectedRoot;
+    if (typeof input !== "string" || (root !== undefined && typeof root !== "string")) {
+      throw new DashboardBodyError("文件路径无效。", 400);
+    }
+    const context = await this.getSessionFileContext(sessionId, "", createdAt, root);
+    const file = await openPreviewFile(context.rootPath, input);
+    try {
+      if (saved) {
+        if (file.version !== saved.version) throw new DashboardBodyError("文件已变化，请刷新预览。", 409);
+        if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+        const encoded = encodeURIComponent(file.name).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+        response.setHeader("Cache-Control", "private, no-store");
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        response.setHeader("Referrer-Policy", "no-referrer");
+        const inline = saved.pdf && new URL(request.url!, "http://localhost").searchParams.get("inline") === "pdf";
+        if (inline) {
+          response.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+          response.setHeader("X-Frame-Options", "SAMEORIGIN");
+        }
+        response.setHeader("Content-Type", inline ? "application/pdf" : "application/octet-stream");
+        response.setHeader("Content-Disposition", (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded);
+        response.setHeader("Content-Length", String(file.size));
+        if (file.size === 0) response.end();
+        else await pipeline(file.handle.createReadStream({ end: file.size - 1, autoClose: false }), response);
+        return;
+      }
+      const description = await describePreview(file, body.imageOnly === true);
+      if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+      const id = randomUUID();
+      if (this.filePreviews.size >= 512) this.filePreviews.delete(this.filePreviews.keys().next().value!);
+      this.filePreviews.set(id, {
+        sessionId, deviceId, createdAt, root: context.rootPath, path: file.path,
+        version: file.version, pdf: description.type === "pdf", expiresAt: Date.now() + 15 * 60_000,
+      });
+      sendJson(response, 200, {
+        ...description, root: context.rootPath, name: file.name, path: file.path, relativePath: file.relativePath,
+        size: file.size, modifiedAt: file.modifiedAt,
+        downloadUrl: API_PREFIX + "/sessions/" + encodeURIComponent(sessionId) + "/file-preview/" + id,
+      });
+    } finally {
+      await file.handle.close();
+    }
+  }
+
   private async getSessionFileContext(
     sessionId: string, requestedPath: string, expectedCreatedAt?: number, expectedRoot?: string,
   ): Promise<SessionFileContext> {
@@ -2459,7 +2543,7 @@ export class TmuxDashboardApi {
   }
 
   private async listSessionFiles(sessionId: string, requestedPath: string, expectedCreatedAt?: number, expectedRoot?: string): Promise<{
-    session: { id: string; name: string };
+    session: { id: string; name: string; createdAt: number };
     root: string;
     path: string;
     entries: Array<{ name: string; type: "directory" | "file"; size: number; modifiedAt: number }>;
@@ -2484,7 +2568,7 @@ export class TmuxDashboardApi {
     entries.sort((left, right) => Number(right.type === "directory") - Number(left.type === "directory")
       || left.name.localeCompare(right.name));
     return {
-      session: { id: context.session.id, name: context.session.name },
+      session: { id: context.session.id, name: context.session.name, createdAt: context.session.createdAt },
       root: context.rootPath,
       path: context.path,
       entries,
@@ -3473,12 +3557,6 @@ function normalizeSessionRelativePath(value: string): string {
   return parts.filter((part) => part && part !== ".").join(sep);
 }
 
-function isPathInside(rootPath: string, candidatePath: string): boolean {
-  const relativePath = relative(rootPath, candidatePath);
-  return relativePath === ""
-    || (relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
-}
-
 function sanitizeSessionFileName(value: string): string {
   const fileName = basename(value.replaceAll(String.fromCharCode(92), "/"));
   if (
@@ -3534,7 +3612,7 @@ function imageExtensionForContentType(contentType: string): string | null {
 }
 
 function sendSessionFileError(response: ServerResponse, error: unknown): void {
-  if (error instanceof DashboardBodyError) {
+  if (error instanceof DashboardBodyError || error instanceof FilePreviewError) {
     sendJson(response, error.statusCode, { error: error.message });
     return;
   }

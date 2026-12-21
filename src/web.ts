@@ -4743,14 +4743,14 @@ function isSafeBackupId(value: string): boolean {
     && !/[\\/\u0000-\u001f\u007f]/u.test(value);
 }
 
-function setSecurityHeaders(response: ServerResponse): void {
+function setSecurityHeaders(response: ServerResponse, styleNonce?: string): void {
   response.setHeader("Cache-Control", "no-store");
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Frame-Options", "DENY");
   response.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'",
+    `default-src 'self'; script-src 'self'; style-src 'self'${styleNonce ? " 'nonce-" + styleNonce + "'" : ""}; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'`,
   );
 }
 
@@ -4776,11 +4776,13 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
 }
 
 function sendHtml(response: ServerResponse, value: string): void {
-  setSecurityHeaders(response);
+  // CodeMirror injects its theme as a stylesheet when a read-only view mounts.
+  const nonce = randomUUID().replaceAll("-", "");
+  setSecurityHeaders(response, nonce);
   response.statusCode = 200;
   response.setHeader("Content-Type", "text/html; charset=utf-8");
   response.setHeader("Cache-Control", "no-store");
-  response.end(value);
+  response.end(value.replace("<head>", `<head><meta name="bridge-style-nonce" nonce="${nonce}">`));
 }
 
 function contentTypeFor(filePath: string): string {

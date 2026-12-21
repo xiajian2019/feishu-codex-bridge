@@ -9,6 +9,7 @@ import { requestTmuxSessions } from "./tmux-session-request.js";
 import { isDebugLogCaptureActive, logDebugDiagnostic } from "./debug-log-capture.js";
 
 import { bindMobileTerminalTouch, downloadTerminalScrollDiagnostics, type TerminalSelectionDisplay } from "./terminal-touch.js";
+import type { PreviewTarget } from "./tmux-preview-path.js";
 import { openTerminalUrl, registerTerminalLinkProvider } from "./terminal-links.js";
 import type { SessionFileForwardRequest, TerminalShortcut } from "./TmuxMessageComposer.js";
 import { stripGitReviewMarkers } from "./git-review-drafts.js";
@@ -49,6 +50,7 @@ import { TmuxShellTerminalSheet } from "./TmuxShellTerminal.js";
 import { createScheduledRequirement, type RequirementAttachment } from "./workbench-api.js";
 
 const RequirementPool = lazy(() => import("./RequirementPool.js").then((module) => ({ default: module.RequirementPool })));
+const TmuxFilePreview = lazy(() => import("./TmuxFilePreview.js").then(module => ({ default: module.TmuxFilePreview })));
 const TmuxMessageComposer = lazy(() => import("./TmuxMessageComposer.js").then((module) => ({ default: module.TmuxMessageComposer })));
 const TmuxHistoryInspector = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
 const TmuxGitChangesInspector = lazy(() => import("./TmuxGitChanges.js").then((module) => ({ default: module.TmuxGitChanges })));
@@ -449,6 +451,31 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const [projectActiveIndex, setProjectActiveIndex] = useState(0);
   const [sendingMessage, setSendingMessage] = useState(false);
   const [terminalSelection, setTerminalSelection] = useState<TerminalSelectionDisplay | null>(null);
+  const [filePreview, setFilePreview] = useState<{
+    sessionId: string; createdAt: number; target: PreviewTarget;
+  } | null>(null);
+  const action = terminalSelection?.menu?.action;
+  const selectionMenuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = selectionMenuRef.current;
+    const frame = menu?.parentElement;
+    if (!menu || !frame || !terminalSelection) return;
+    // Measure the actual actions so extra rows and different font sizes fit.
+    const { left, top } = terminalSelection;
+    const above = terminalSelection.menu?.above ?? 0;
+    const position = () => {
+      const maxLeft = frame.clientWidth - menu.offsetWidth - 6;
+      const maxTop = frame.clientHeight - menu.offsetHeight - 4;
+      const y = top > maxTop && above > frame.clientHeight - top ? above - menu.offsetHeight : top;
+      menu.style.left = Math.max(6, Math.min(maxLeft, left - menu.offsetWidth / 2)) + "px";
+      menu.style.top = Math.max(4, Math.min(maxTop, y)) + "px";
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(menu);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, [terminalSelection, filePreview, active]);
   const [terminalHistoryActive, setTerminalHistoryActive] = useState(false);
   const [sessionInspector, setSessionInspector] = useState<SessionInspector | null>(null);
   const [requirementSession, setRequirementSession] = useState<TmuxSession | null>(null);
@@ -724,7 +751,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     const selectedTerminal = activeTerminalInstanceRef.current;
     try {
       await copyTextToClipboard(terminalSelection.text);
-      if (selectedTerminal && activeTerminalInstanceRef.current === selectedTerminal) {
+      if (selectedTerminal && activeTerminalInstanceRef.current === selectedTerminal && selectedTerminal.getSelection() === terminalSelection.text) {
         selectedTerminal.clearSelection();
         setTerminalSelection(null);
       }
@@ -872,6 +899,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const selectedSession = sessions.find((session) => session.id === selectedId) ?? null;
   const sessionEditTarget = sessions.find((session) => session.id === sessionEditTargetId) ?? null;
   const terminalVisible = Boolean(selectedSession) && (!isMobile || mobileView === "terminal");
+  useEffect(() => {
+    setFilePreview(null);
+  }, [active, selectedSession?.id, selectedSession?.createdAt, terminalVisible]);
   const selectedSessionId = selectedSession?.id ?? null;
   const selectedSessionCreatedAt = selectedSession?.createdAt ?? null;
   const shellTerminalMounted = Boolean(
@@ -1347,6 +1377,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         transport.send({ type: "input", data: input });
       });
       const removeTouchScrolling = bindMobileTerminalTouch(host, terminal, setTerminalSelection, {
+        selectPaths: true,
         enableDesktopSelection: !terminalInputEnabled,
         scrollTerminal: (lines) => {
           if (historyProtocol === false) return terminal;
@@ -1360,6 +1391,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         onScrollApplied: onHistoryScroll,
       });
       const removeHistoryTouchScrolling = bindMobileTerminalTouch(historyHost, historyTerminal, setTerminalSelection, {
+        selectPaths: true,
         enableDesktopSelection: true,
         onScrollApplied: onHistoryScroll,
       });
@@ -1574,8 +1606,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         const text = selectedTerminal?.getSelection();
         if (!selectedTerminal || !text) return;
         event.preventDefault();
+        event.stopPropagation();
         void copyTextToClipboard(text).then(() => {
-          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal) return;
+          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal || selectedTerminal.getSelection() !== text) return;
           selectedTerminal.clearSelection();
           setTerminalSelection(null);
           setToast({ message: "Copied terminal selection.", isError: false });
@@ -1591,14 +1624,11 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         if (!isMacDesktopTerminalSelection() || selectedTerminal !== activeTerminalInstanceRef.current) return;
         const text = selectedTerminal.getSelection();
         if (!text) return;
-        void copyTextToClipboard(text).then(() => {
-          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal) return;
-          selectedTerminal.clearSelection();
-          setTerminalSelection(null);
-        }).catch((copyError: unknown) => {
-          if (disposed) return;
+        // Keep the selection and its actions available after automatic copying.
+        void copyTextToClipboard(text).catch((copyError: unknown) => {
+          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal || selectedTerminal.getSelection() !== text) return;
           setToast({
-            message: copyError instanceof Error ? copyError.message : "自动复制终端选区失败，请使用 Copy。",
+            message: copyError instanceof Error ? copyError.message : "自动复制终端选区失败，请点击复制。",
             isError: true,
           });
         });
@@ -1618,8 +1648,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         scheduleResize();
       });
       resizeObserver.observe(host);
-      host.addEventListener("keydown", copyTerminalSelectionOnKeyDown);
-      historyHost.addEventListener("keydown", copyTerminalSelectionOnKeyDown);
+      // xterm stops key propagation. Handle explicit copies before it receives the key.
+      host.addEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
+      historyHost.addEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
       host.ownerDocument.addEventListener("mouseup", copyLiveSelectionOnMouseUp, true);
       historyHost.ownerDocument.addEventListener("mouseup", copyHistorySelectionOnMouseUp, true);
       window.addEventListener("resize", onWindowResize);
@@ -1634,8 +1665,8 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         window.clearTimeout(keyboardCloseTimer);
         window.cancelAnimationFrame(resizeFrame);
         inputSubscription.dispose();
-        host.removeEventListener("keydown", copyTerminalSelectionOnKeyDown);
-        historyHost.removeEventListener("keydown", copyTerminalSelectionOnKeyDown);
+        host.removeEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
+        historyHost.removeEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
         host.ownerDocument.removeEventListener("mouseup", copyLiveSelectionOnMouseUp, true);
         historyHost.ownerDocument.removeEventListener("mouseup", copyHistorySelectionOnMouseUp, true);
         window.removeEventListener("resize", onWindowResize);
@@ -2464,14 +2495,18 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             </div>
           ) : null}
           <div className={`dashboard-terminal-frame${selectedSession ? "" : " is-empty"}${selectedSession && terminalInputEnabled ? " is-terminal-interactive" : ""}`}>
-            {selectedSession && terminalSelection?.text ? (
-              <button
-                className="dashboard-terminal-copy-selection"
-                type="button"
-                onClick={() => void copyTerminalSelection()}
-                style={{ left: terminalSelection.left, top: terminalSelection.top }}
-                aria-label="Copy selected terminal text"
-              >Copy</button>
+            {selectedSession && terminalSelection?.text && !filePreview ? (
+              <div ref={selectionMenuRef} className="dashboard-selection-menu" role="group" aria-label="选区操作"
+                onMouseDown={(event) => event.preventDefault()}>
+                <button type="button" onClick={() => void copyTerminalSelection()} title="复制选中文字">复制</button>
+                {action?.type === "file" ? (
+                  <button type="button" title={action.target.path} onClick={() => setFilePreview({
+                    sessionId: selectedSession.id, createdAt: selectedSession.createdAt, target: action.target,
+                  })}>预览文件</button>
+                ) : action?.type === "link" ? (
+                  <button type="button" onClick={() => openTerminalUrl(action.url)}>打开链接</button>
+                ) : null}
+              </div>
             ) : null}
             {selectedSession && terminalHistoryActive ? (
               <button className="dashboard-terminal-return-live" type="button" onClick={() => terminalHistoryActionsRef.current?.bottom()}>返回实时</button>
@@ -2483,6 +2518,12 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
               <div className="dashboard-empty-state"><div>&gt;_</div><h2>No session selected</h2><p>Choose a session from the list to attach its terminal.</p><button type="button" onClick={openCreateDialog} disabled={projects.length === 0}>+ New session</button></div>
             )}
           </div>
+          {active && terminalVisible && filePreview && filePreview.sessionId === selectedSession?.id && filePreview.createdAt === selectedSession.createdAt ? (
+            <Suspense fallback={null}>
+              <TmuxFilePreview sessionId={selectedSession.id} createdAt={selectedSession.createdAt}
+                initial={filePreview.target} onClose={() => setFilePreview(null)} />
+            </Suspense>
+          ) : null}
           {terminalVisible ? <Suspense fallback={null}><TmuxMessageComposer
             key={selectedSession?.id ?? "no-session"}
             sessionId={selectedSession?.id ?? null}
