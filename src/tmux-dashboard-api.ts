@@ -2,7 +2,7 @@ import { constants, createReadStream, createWriteStream, existsSync } from "node
 import { chmod, copyFile, link, lstat, mkdir, realpath, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Transform, type Duplex } from "node:stream";
@@ -33,6 +33,8 @@ import {
   type TmuxReviewTarget,
 } from "./tmux-review.js";
 import * as tmux from "./tmux-dashboard.js";
+import { describePreview, FilePreviewError, isPathInside, openPreviewFile } from "./tmux-file-preview.js";
+import { createRequirementTmux } from "./tmux-requirements.js";
 
 const API_PREFIX = "/tmux-dashboard/api";
 const MAX_SESSION_FILE_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -247,7 +249,7 @@ export interface TmuxDashboardApiOptions {
     expectedBaseSha: string;
   }) => Promise<StoredTask>;
   operations?: Pick<typeof tmux, "createSession" | "findSession" | "killSession" | "listSessions">
-    & Partial<Pick<typeof tmux, "getCurrentPanePath" | "inspectCodexHome" | "setCodexHomeForSession" | "capturePane" | "inspectReviewPane" | "pasteTextToPane" | "sendEnterToPane" | "updateSession">>;
+    & Partial<Pick<typeof tmux, "getActivePaneId" | "getCurrentPanePath" | "inspectCodexHome" | "setCodexHomeForSession" | "capturePane" | "capturePaneView" | "inspectReviewPane" | "pasteTextToPane" | "sendEnterToPane" | "updateSession">>;
   terminalRuntime?: Pick<ReturnType<typeof getBunRuntime>, "spawn">;
   /** Internal interval override for bounded connection-liveness tests. */
   heartbeatIntervalMs?: number;
@@ -327,6 +329,12 @@ export class TmuxDashboardApi {
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly clients = new Set<WebSocket>();
   private readonly clientAuthorizationChecks = new Map<WebSocket, () => boolean>();
+  // Native file transfer and browser downloads need a GET URL. Keep the
+  // absolute path server-side and bind it to one device, session and version.
+  private readonly filePreviews = new Map<string, {
+    deviceId: string | null; sessionId: string; createdAt: number; root: string;
+    path: string; version: string; pdf: boolean; expiresAt: number;
+  }>();
   private readonly skillRefreshes = new Map<string, Promise<void>>();
   private readonly skillRefreshAttempts = new Map<string, number>();
   private codexHomeOptionsCache: { at: number; homes: CodexHistoryHome[] } | null = null;
@@ -413,6 +421,28 @@ export class TmuxDashboardApi {
       // Once paste-buffer succeeds, leave the file for the shell wrapper. If
       // paste itself failed, no shell command can consume it.
       if (!commandBuffered) await unlink(taskFile).catch(() => undefined);
+    }
+  }
+
+  /** Internal adapter for scheduled text; normal HTTP and WebSocket authorization remain unchanged. */
+  public requirementTmux() {
+    return createRequirementTmux({ db: this.db, operations: this.operations, attachmentDirectories: this.attachmentDirectories });
+  }
+
+  /** Keep a shared-space attachment available independently of the source message. */
+  public async retainScheduledSharedAttachment(source: string, name: string, contentType: string, authorized: () => boolean): Promise<string> {
+    await this.ensureAttachmentStorage();
+    if (!authorized()) throw new Error("设备授权已失效。");
+    const destination = join(this.attachmentDirectory, attachmentStorageName(name, contentType));
+    try {
+      await copyFile(source, destination, constants.COPYFILE_EXCL);
+      await chmod(destination, 0o600);
+      if (!authorized()) throw new Error("设备授权已失效。");
+      return destination;
+    } catch (error) {
+      // COPYFILE_EXCL never owns a destination that was already present.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") await unlink(destination).catch(() => undefined);
+      throw error;
     }
   }
 
@@ -727,6 +757,18 @@ export class TmuxDashboardApi {
       }
       return;
     }
+    const previewMatch = /^\/sessions\/([^/]+)\/file-preview(?:\/([a-f0-9-]{36}))?$/.exec(apiPath);
+    if (previewMatch && (previewMatch[2] ? request.method === "GET" : request.method === "POST")) {
+      try {
+        const sessionId = decodeURIComponent(previewMatch[1]!);
+        await this.previewSessionFile(request, response, sessionId, deviceId, isConnectionAuthorized, previewMatch[2]);
+      } catch (error) {
+        if (response.headersSent) response.destroy();
+        else if (error instanceof URIError) sendJson(response, 400, { error: "Session 标识无效。" });
+        else sendSessionFileError(response, error);
+      }
+      return;
+    }
     const fileListMatch = /^\/sessions\/([^/]+)\/files$/.exec(apiPath);
     if (request.method === "GET" && fileListMatch) {
       let sessionId: string;
@@ -1003,6 +1045,25 @@ export class TmuxDashboardApi {
       } catch (error) {
         sendDashboardError(response, error);
       }
+      return;
+    }
+    if (request.method === "GET" && apiPath === "/recent-sessions") {
+      try {
+        const live = await this.listLiveSessions();
+        if (!isConnectionAuthorized()) {
+          sendJson(response, 401, { error: "设备授权已失效。" });
+          return;
+        }
+        const latest = new Map(this.db.latestTmuxSubmissions().map(row => [row.id + ":" + row.createdAt, row]));
+        const sessions = live.map(({ id, name, createdAt }) => {
+          const last = latest.get(id + ":" + createdAt);
+          return { id, name, createdAt, submission: last ? {
+            text: submissionPreview(last.content), at: last.submittedAt, status: last.status,
+          } : null };
+        }).sort((a, b) => (b.submission?.at ?? "").localeCompare(a.submission?.at ?? "")
+          || b.createdAt - a.createdAt || a.name.localeCompare(b.name));
+        sendJson(response, 200, { total: sessions.length, sessions: sessions.slice(0, 4) });
+      } catch (error) { sendDashboardError(response, error); }
       return;
     }
     if (request.method === "GET" && apiPath === "/sessions/suspended") {
@@ -2074,6 +2135,7 @@ export class TmuxDashboardApi {
   public async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.filePreviews.clear();
     this.sessionListController?.abort(new Error("Tmux Dashboard stopped"));
     for (const client of this.clients) client.close(1001, "Server shutting down");
     this.clients.clear();
@@ -2402,6 +2464,70 @@ export class TmuxDashboardApi {
     return { ...item, content, imageAttachments };
   }
 
+  private async previewSessionFile(
+    request: IncomingMessage, response: ServerResponse, sessionId: string,
+    deviceId: string | null, authorized: () => boolean, ticket?: string,
+  ): Promise<void> {
+    if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+    const now = Date.now();
+    for (const [key, entry] of this.filePreviews) {
+      if (entry.expiresAt <= now) this.filePreviews.delete(key);
+      else break;
+    }
+    const saved = ticket ? this.filePreviews.get(ticket) : undefined;
+    if (ticket && (!saved || saved.sessionId !== sessionId || saved.deviceId !== deviceId)) {
+      throw new DashboardBodyError("文件链接已失效，请刷新预览。", 404);
+    }
+    const createdAt = saved?.createdAt ?? expectedSessionCreatedAt(request);
+    if (createdAt === undefined) throw new DashboardBodyError("缺少 Session 标识，请刷新后重试。", 409);
+    const body: Record<string, unknown> = saved ? {} : await readJsonBody(request).catch(() => {
+      throw new DashboardBodyError("文件预览请求无效。", 400);
+    });
+    const input = saved?.path ?? body.path;
+    const root = saved?.root ?? body.expectedRoot;
+    if (typeof input !== "string" || (root !== undefined && typeof root !== "string")) {
+      throw new DashboardBodyError("文件路径无效。", 400);
+    }
+    const context = await this.getSessionFileContext(sessionId, "", createdAt, root);
+    const file = await openPreviewFile(context.rootPath, input);
+    try {
+      if (saved) {
+        if (file.version !== saved.version) throw new DashboardBodyError("文件已变化，请刷新预览。", 409);
+        if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+        const encoded = encodeURIComponent(file.name).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+        response.setHeader("Cache-Control", "private, no-store");
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        response.setHeader("Referrer-Policy", "no-referrer");
+        const inline = saved.pdf && new URL(request.url!, "http://localhost").searchParams.get("inline") === "pdf";
+        if (inline) {
+          response.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+          response.setHeader("X-Frame-Options", "SAMEORIGIN");
+        }
+        response.setHeader("Content-Type", inline ? "application/pdf" : "application/octet-stream");
+        response.setHeader("Content-Disposition", (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded);
+        response.setHeader("Content-Length", String(file.size));
+        if (file.size === 0) response.end();
+        else await pipeline(file.handle.createReadStream({ end: file.size - 1, autoClose: false }), response);
+        return;
+      }
+      const description = await describePreview(file, body.imageOnly === true);
+      if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+      const id = randomUUID();
+      if (this.filePreviews.size >= 512) this.filePreviews.delete(this.filePreviews.keys().next().value!);
+      this.filePreviews.set(id, {
+        sessionId, deviceId, createdAt, root: context.rootPath, path: file.path,
+        version: file.version, pdf: description.type === "pdf", expiresAt: Date.now() + 15 * 60_000,
+      });
+      sendJson(response, 200, {
+        ...description, root: context.rootPath, name: file.name, path: file.path, relativePath: file.relativePath,
+        size: file.size, modifiedAt: file.modifiedAt,
+        downloadUrl: API_PREFIX + "/sessions/" + encodeURIComponent(sessionId) + "/file-preview/" + id,
+      });
+    } finally {
+      await file.handle.close();
+    }
+  }
+
   private async getSessionFileContext(
     sessionId: string, requestedPath: string, expectedCreatedAt?: number, expectedRoot?: string,
   ): Promise<SessionFileContext> {
@@ -2436,7 +2562,7 @@ export class TmuxDashboardApi {
   }
 
   private async listSessionFiles(sessionId: string, requestedPath: string, expectedCreatedAt?: number, expectedRoot?: string): Promise<{
-    session: { id: string; name: string };
+    session: { id: string; name: string; createdAt: number };
     root: string;
     path: string;
     entries: Array<{ name: string; type: "directory" | "file"; size: number; modifiedAt: number }>;
@@ -2461,7 +2587,7 @@ export class TmuxDashboardApi {
     entries.sort((left, right) => Number(right.type === "directory") - Number(left.type === "directory")
       || left.name.localeCompare(right.name));
     return {
-      session: { id: context.session.id, name: context.session.name },
+      session: { id: context.session.id, name: context.session.name, createdAt: context.session.createdAt },
       root: context.rootPath,
       path: context.path,
       entries,
@@ -3363,6 +3489,15 @@ function normalizeComposerContentType(value: unknown): string {
     ? raw : "application/octet-stream";
 }
 
+/** Composer appends attachment instructions and local paths. Keep both out of the overview. */
+function submissionPreview(content: string): string {
+  const text = content.split(/(?:请打开并查看我附上的图片|请读取我附上的文件)，再结合上面的文字处理：|<(?:image|file) name=/, 1)[0]!
+    .replace(/\s+/g, " ").trim();
+  if (!text) return content.trim() ? "提交了附件" : "暂无文字";
+  const chars = Array.from(text);
+  return chars.length > 140 ? chars.slice(0, 140).join("") + "…" : text;
+}
+
 function buildComposerPrompt(
   text: string,
   attachments: Array<{ name: string; contentType: string; path: string; isImage: boolean }>,
@@ -3450,12 +3585,6 @@ function normalizeSessionRelativePath(value: string): string {
   return parts.filter((part) => part && part !== ".").join(sep);
 }
 
-function isPathInside(rootPath: string, candidatePath: string): boolean {
-  const relativePath = relative(rootPath, candidatePath);
-  return relativePath === ""
-    || (relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
-}
-
 function sanitizeSessionFileName(value: string): string {
   const fileName = basename(value.replaceAll(String.fromCharCode(92), "/"));
   if (
@@ -3511,7 +3640,7 @@ function imageExtensionForContentType(contentType: string): string | null {
 }
 
 function sendSessionFileError(response: ServerResponse, error: unknown): void {
-  if (error instanceof DashboardBodyError) {
+  if (error instanceof DashboardBodyError || error instanceof FilePreviewError) {
     sendJson(response, error.statusCode, { error: error.message });
     return;
   }

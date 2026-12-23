@@ -75,15 +75,15 @@ export function TmuxShellTerminalSheet({
   const [selection, setSelection] = useState<TerminalSelectionDisplay | null>(null);
   const [copyMessage, setCopyMessage] = useState<{ text: string; isError: boolean } | null>(null);
 
-  const copyTerminalSelection = async (selectedTerminal: Terminal, text: string, showSuccess = true): Promise<void> => {
+  const copyTerminalSelection = async (selectedTerminal: Terminal, text: string, mode: "manual" | "auto" = "manual"): Promise<void> => {
     try {
       await copyTerminalText(text);
-      if (terminalRef.current !== selectedTerminal) return;
+      if (mode === "auto" || terminalRef.current !== selectedTerminal || selectedTerminal.getSelection() !== text) return;
       selectedTerminal.clearSelection();
       setSelection(null);
-      if (showSuccess) setCopyMessage({ text: "已复制到剪贴板。", isError: false });
+      setCopyMessage({ text: "已复制到剪贴板。", isError: false });
     } catch (failure) {
-      if (terminalRef.current !== selectedTerminal) return;
+      if (terminalRef.current !== selectedTerminal || selectedTerminal.getSelection() !== text) return;
       setCopyMessage({ text: failure instanceof Error ? failure.message : "复制终端选区失败，请重试。", isError: true });
     }
   };
@@ -189,7 +189,7 @@ export function TmuxShellTerminalSheet({
         if (!isMacDesktopTerminalSelection() || !(event.target instanceof Node) || !host.contains(event.target)) return;
         const text = terminal?.getSelection();
         if (!terminal || !text || terminalRef.current !== terminal) return;
-        void copyTerminalSelection(terminal, text, false);
+        void copyTerminalSelection(terminal, text, "auto");
       };
       host.ownerDocument.addEventListener("mouseup", autoCopySelectionOnMouseUp, true);
 

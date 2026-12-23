@@ -140,6 +140,16 @@ const configSchema = z.object({
   }).strict(),
   codex: z.object({
     cliPath: z.string().min(1),
+    openViking: z.object({
+      taskDesk: z.boolean().default(false),
+      direct: z.boolean().default(false),
+      mcpUrl: z.string().trim().refine(isLocalOpenVikingMcpUrl, {
+        message: "must be a loopback HTTP URL without URL credentials or query, ending in /mcp",
+      }).default("http://127.0.0.1:1933/mcp"),
+      bearerTokenEnvVar: z.string().trim()
+        .regex(/^(?!LARK_|FEISHU_)[A-Za-z_][A-Za-z0-9_]*$/)
+        .optional(),
+    }).strict().optional(),
     env: z.object({
       HTTP_PROXY: z.string().trim().min(1).optional(),
       HTTPS_PROXY: z.string().trim().min(1).optional(),
@@ -152,6 +162,18 @@ const configSchema = z.object({
   projects: z.record(projectSchema).default({}),
   modes: z.record(modeSchema).default({}),
 }).strict();
+
+function isLocalOpenVikingMcpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:"
+      && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+      && url.pathname === "/mcp"
+      && !url.username && !url.password && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
 
 export interface ConfigLoadOptions {
   /** Skip local repository checks when parsing a fixture or planning a config. */

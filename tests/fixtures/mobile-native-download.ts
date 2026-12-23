@@ -253,6 +253,66 @@ if (scenario === "android-cancel") {
   assert.deepEqual(openedDownloads, []);
   process.exit(0);
 }
+if (scenario === "android-forward-queued") {
+  const first = native.shareBridgeFileToApps(url, "first.pdf", token);
+  await until(() => transfers.length === 1);
+  let valid = true;
+  const second = native.shareBridgeFileToApps(url, "second.pdf", token, () => {
+    if (!valid) throw new DOMException("已取消分享。", "AbortError");
+  });
+  const secondOutcome = second.then(() => null, (error: Error) => error);
+  await until(() => getMobileDownloads()[1]?.state === "queued");
+  valid = false;
+  transfers[0]!.pending.resolve();
+  await until(() => shares.length === 1);
+  shares[0]!.pending.resolve({ activityType: "fixture-app" });
+  await first;
+  assert.equal((await secondOutcome)?.name, "AbortError");
+  assert.equal(transfers.length, 1);
+  assert.equal(shares.length, 1);
+  assert.equal(getMobileDownloads()[1]?.state, "cancelled");
+  assert.equal(removedDirectories.length, 1);
+  process.exit(0);
+}
+if (scenario?.includes("-forward-")) {
+  let valid = true;
+  const assertCurrent = (): void => { if (!valid) throw new DOMException("已取消分享。", "AbortError"); };
+  const fileName = scenario === "android-forward-long" ? "a".repeat(180) + ".pdf" : "报告.pdf";
+  const pending = native.shareBridgeFileToApps(url, fileName, token, assertCurrent);
+  const outcome = pending.then(() => null, (error: Error) => error);
+  await until(() => transfers.length === 1);
+  assert.equal(enqueues.length, 0, "Android forwarding must open the share chooser rather than saving to Downloads");
+  assert.equal(getMobileDownloads()[0]?.destination, "share");
+  assert.deepEqual(transfers[0]!.options.headers, { Authorization: "Bearer " + token, "User-Agent": userAgent });
+  assert.equal(transfers[0]!.options.disableRedirects, true);
+  assert.ok(String(transfers[0]!.options.path).endsWith("/" + fileName));
+  if (scenario === "android-forward-failure") {
+    transfers[0]!.pending.reject(new Error("fixture download failed"));
+    assert.match((await outcome)?.message ?? "", /download failed/);
+    assert.equal(getMobileDownloads()[0]?.state, "error");
+    assert.equal(shares.length, 0);
+    assert.equal(removedDirectories.length, 1);
+  } else if (scenario === "android-forward-abort" || scenario === "ios-forward-scope") {
+    valid = false;
+    transfers[0]!.pending.resolve();
+    assert.equal((await outcome)?.name, "AbortError");
+    assert.equal(shares.length, 0);
+    assert.equal(getMobileDownloads()[0]?.state, "cancelled");
+    assert.equal(removedDirectories.length, 1);
+  } else {
+    transfers[0]!.pending.resolve();
+    await until(() => shares.length === 1);
+    assert.ok(shares[0]!.options.files[0]!.startsWith("file:///fixture-cache/bridge-downloads/"));
+    assert.ok(shares[0]!.options.files[0]!.endsWith("/" + fileName));
+    assert.equal(getMobileDownloads()[0]?.state, "sharing");
+    if (scenario === "ios-forward-cancel") shares[0]!.pending.reject(new Error("Share canceled"));
+    else shares[0]!.pending.resolve({ activityType: "fixture-app" });
+    assert.equal(await outcome, null);
+    assert.equal(getMobileDownloads()[0]?.state, scenario === "ios-forward-cancel" ? "cancelled" : "done");
+    assert.equal(removedDirectories.length, 0, "keep shared files available for the receiving app");
+  }
+  process.exit(0);
+}
 if (scenario === "android-export-large" || scenario === "ios-export-large" || scenario === "android-export-failure") {
   const bytes = new Uint8Array(9 * 1024 * 1024 + 7).map((_, index) => index % 251);
   const blob = new Blob([bytes], { type: "text/plain" });

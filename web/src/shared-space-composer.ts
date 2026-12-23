@@ -1,7 +1,7 @@
 import type { Attachment, CreateAttachment } from "@assistant-ui/react";
 import { readBridgeJson } from "./bridge-json.js";
 import { getLocalDraftScope } from "./local-draft-scope.js";
-import { readSharedAttachment, readSharedMessage } from "./shared-space-api.js";
+import { probeSharedComposerReferences, readSharedMessage } from "./shared-space-api.js";
 import { getBridgeCapabilities } from "./client-capabilities.js";
 
 const PREFIX = "bridge-shared-space:";
@@ -35,7 +35,7 @@ export function sharedSpaceComposerFromAttachment(attachment: Pick<Attachment, "
 }
 
 /** Read authorized message metadata, retaining Bridge-owned attachments as references. */
-export async function prepareSharedSpaceComposerImport(scope: string, messageIds: string[], sessionId: string, sessionCreatedAt: number): Promise<{ text: string; attachments: SharedSpaceComposerReference[]; legacyFiles: File[] }> {
+export async function prepareSharedSpaceComposerImport(scope: string, messageIds: string[], sessionId: string, sessionCreatedAt: number): Promise<{ text: string; attachments: SharedSpaceComposerReference[]; needsUpgrade: boolean }> {
   const checkScope = (): void => { if (!scope || scope !== getLocalDraftScope()) throw new Error("Bridge 或设备已变化，请重新选择目标。"); };
   const checkSession = async (): Promise<void> => {
     checkScope();
@@ -52,18 +52,14 @@ export async function prepareSharedSpaceComposerImport(scope: string, messageIds
     messages.push(await readSharedMessage(scope, id));
     checkScope();
   }
-  const canReuse = getBridgeCapabilities()?.features.includes("shared-space-composer-references") === true;
-  const legacyFiles: File[] = [];
-  if (!canReuse) {
-    // Older Bridge versions have no reference resolver; retain their existing import path.
-    for (const message of messages) if (message.attachment) {
-      const blob = await readSharedAttachment(scope, message.id);
-      checkScope();
-      legacyFiles.push(new File([blob], message.attachment.name, { type: message.attachment.mime, lastModified: message.createdAt }));
-    }
+  let canReuse = getBridgeCapabilities()?.features.includes("shared-space-composer-references") === true;
+  const firstAttachment = messages.find((message) => message.attachment);
+  if (!canReuse && firstAttachment) {
+    canReuse = await probeSharedComposerReferences(scope, sessionId, sessionCreatedAt, firstAttachment.id);
+    checkScope();
   }
   await checkSession();
   return { text: messages.map((message) => message.text).filter(Boolean).join("\n\n"), attachments: canReuse ? messages.flatMap((message) => message.attachment ? [{
     messageId: message.id, sessionCreatedAt, name: message.attachment.name, contentType: message.attachment.mime, sizeBytes: message.attachment.size,
-  }] : []) : [], legacyFiles };
+  }] : []) : [], needsUpgrade: Boolean(firstAttachment && !canReuse) };
 }

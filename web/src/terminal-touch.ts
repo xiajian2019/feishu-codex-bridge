@@ -1,5 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 
+import { terminalSelectionAction, terminalPathRange } from "./tmux-preview-path.js";
 import { openTerminalUrl, terminalLinkAtBufferCell, type TerminalLinkMatch } from "./terminal-links.js";
 import { isMobileApp, shareMobileBlob } from "./mobile-runtime.js";
 
@@ -14,9 +15,15 @@ function cellPosition(terminal: Terminal, element: HTMLElement, clientX: number,
 
 type BufferCell = { column: number; row: number };
 type BufferRange = { start: number; end: number };
-export type TerminalSelectionDisplay = { text: string; left: number; top: number };
+export type TerminalSelectionDisplay = {
+  text: string;
+  left: number;
+  top: number;
+  menu?: { above: number; action: ReturnType<typeof terminalSelectionAction> };
+};
 type TerminalTouchOptions = {
   enableDesktopSelection?: boolean;
+  selectPaths?: boolean;
   scrollTerminal?: (lines: number) => Terminal;
   onScrollApplied?: (terminal: Terminal, lines: number) => void;
 };
@@ -203,8 +210,9 @@ function selectBufferRange(terminal: Terminal, range: BufferRange): void {
 function selectionRangeFromTerminal(terminal: Terminal): BufferRange | null {
   const position = terminal.getSelectionPosition();
   if (!position) return null;
-  const start = Math.max(0, (position.start.y - 1) * terminal.cols + position.start.x - 1);
-  const end = Math.max(start + 1, (position.end.y - 1) * terminal.cols + position.end.x - 1);
+  // xterm returns zero-based selection coordinates, unlike its link ranges.
+  const start = position.start.y * terminal.cols + position.start.x;
+  const end = position.end.y * terminal.cols + position.end.x;
   return { start, end };
 }
 
@@ -214,6 +222,7 @@ function setHandlePosition(
   handle: HTMLButtonElement,
   offset: number,
   isEnd = false,
+  inset = 0,
 ): void {
   const screen = host.querySelector<HTMLElement>(".xterm-screen");
   if (!screen) {
@@ -231,12 +240,15 @@ function setHandlePosition(
     return;
   }
   const column = isEnd ? boundaryOffset % terminal.cols + 1 : boundaryOffset % terminal.cols;
-  handle.style.left = `${screenRect.left - hostRect.left + column * cellWidth}px`;
+  const x = screenRect.left - hostRect.left + column * cellWidth;
+  handle.style.left = `${Math.max(inset, Math.min(hostRect.width - inset, x))}px`;
   handle.style.top = `${screenRect.top - hostRect.top + (row + 1) * cellHeight}px`;
   handle.hidden = false;
 }
 
-function selectionDisplayPosition(terminal: Terminal, host: HTMLElement, range: BufferRange): { left: number; top: number } {
+function selectionDisplayPosition(
+  terminal: Terminal, host: HTMLElement, range: BufferRange, menuText?: string, handles = false,
+): Omit<TerminalSelectionDisplay, "text"> {
   const screen = host.querySelector<HTMLElement>(".xterm-screen");
   const frame = host.parentElement;
   if (!screen || !frame) return { left: 8, top: 8 };
@@ -250,13 +262,25 @@ function selectionDisplayPosition(terminal: Terminal, host: HTMLElement, range: 
     Math.floor(endOffset / terminal.cols) - terminal.buffer.active.viewportY,
   ));
   const column = endOffset % terminal.cols + 1;
+  const endX = screenRect.left - frameRect.left + column * cellWidth;
+  const bottom = screenRect.top - frameRect.top + (row + 1) * cellHeight;
+  const below = bottom + (handles ? 20 : 5);
+  if (menuText) {
+    const startRow = Math.floor(range.start / terminal.cols) - terminal.buffer.active.viewportY;
+    return {
+      left: endX, top: below,
+      menu: {
+        above: screenRect.top - frameRect.top + startRow * cellHeight - 6,
+        action: terminalSelectionAction(terminal, range.start, menuText),
+      },
+    };
+  }
   const buttonWidth = 116;
   const buttonHeight = 40;
-  const endX = screenRect.left - frameRect.left + column * cellWidth;
-  const below = screenRect.top - frameRect.top + (row + 1) * cellHeight + 5;
+  const above = bottom - cellHeight - buttonHeight - 6;
   return {
     left: Math.max(6, Math.min(frameRect.width - buttonWidth - 6, endX - buttonWidth / 2)),
-    top: below + buttonHeight <= frameRect.height - 4 ? below : Math.max(4, below - buttonHeight - 10),
+    top: below + buttonHeight <= frameRect.height - 4 ? below : Math.max(4, above),
   };
 }
 
@@ -506,13 +530,14 @@ export function bindMobileTerminalTouch(
       return;
     }
     if (showHandles) {
-      setHandlePosition(terminal, host, startHandle, range.start);
-      setHandlePosition(terminal, host, endHandle, range.end, true);
+      const inset = options.selectPaths && range.end - range.start > 4 ? 9 : 0;
+      setHandlePosition(terminal, host, startHandle, range.start, false, inset);
+      setHandlePosition(terminal, host, endHandle, range.end, true, inset);
     } else {
       startHandle.hidden = true;
       endHandle.hidden = true;
     }
-    const position = selectionDisplayPosition(terminal, host, range);
+    const position = selectionDisplayPosition(terminal, host, range, options.selectPaths ? text : undefined, options.selectPaths && showHandles);
     onSelectionChange({ text, ...position });
   };
   const selectionChange = terminal.onSelectionChange(() => {
@@ -542,7 +567,7 @@ export function bindMobileTerminalTouch(
     const text = terminal.getSelection();
     if (!range || !text) return;
     selectionMode = "native";
-    const position = selectionDisplayPosition(terminal, host, range);
+    const position = selectionDisplayPosition(terminal, host, range, options.selectPaths ? text : undefined);
     onSelectionChange({ text, ...position });
   };
   const nativeSelectionChange = terminal.onSelectionChange(emitNativeSelection);
@@ -583,7 +608,7 @@ export function bindMobileTerminalTouch(
       scrollTrace = null;
       dragHandle = null;
       event.preventDefault();
-      return;
+      if (!options.selectPaths) return;
     }
     dragHandle = null;
     if (selectedRange) {
@@ -625,11 +650,14 @@ export function bindMobileTerminalTouch(
     longPressTimer = window.setTimeout(() => {
       const elapsedMs = Number((performance.now() - longPressStartedAt).toFixed(1));
       longPressTimer = 0;
-      const range = longPressRange(terminal, host, startX, startY);
+      const hit = bufferCellPosition(terminal, host, startX, startY);
+      const range = (options.selectPaths && terminalPathRange(terminal, hit.column, hit.row))
+        || longPressRange(terminal, host, startX, startY);
       if (!range) {
         logScrollDiagnostic("long-press-no-text", { elapsedMs, target: touchTargetName(event.target) });
         return;
       }
+      touchLink = null;
       longPressTriggered = true;
       selectionMode = "touch";
       selectBufferRange(terminal, range);
@@ -703,6 +731,7 @@ export function bindMobileTerminalTouch(
     if (touchLink) {
       const linkMovement = Math.hypot(touch.clientX - touchLinkStartX, touch.clientY - touchLinkStartY);
       if (linkMovement < 8) return;
+      clearLongPressTimer();
       touchLink = null;
       touchLinkStartX = 0;
       touchLinkStartY = 0;
@@ -843,6 +872,7 @@ export function bindMobileTerminalTouch(
     }
     clearLongPressTimer();
     const now = performance.now();
+    if (options.selectPaths && longPressTriggered && event.cancelable) event.preventDefault();
     const linkToOpen = touchLink;
     touchLink = null;
     if (

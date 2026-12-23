@@ -21,7 +21,7 @@ export function safeMobileRoute(value: unknown): string | null {
     }
   } catch { return null; }
   const path = url.pathname;
-  const allowed = ["/", "/tasks", "/mobile-inbox", "/mobile-shares", "/nearby-transfer", "/codex-history", "/tmux-dashboard", "/tmux-dashboard/history"];
+  const allowed = ["/", "/personal", "/tasks", "/mobile-inbox", "/mobile-shares", "/nearby-transfer", "/codex-history", "/tmux-dashboard", "/tmux-dashboard/history"];
   if (!allowed.includes(path) && !/^\/tasks\/(desk|direct|aamp)\/[^/]+$/.test(path)
     && !/^\/codex-history\/[^/]+\/[^/]+$/.test(path)
     && !/^\/tmux-dashboard\/(files|git-changes)\/[^/]+$/.test(path)) return null;

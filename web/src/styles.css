@@ -665,7 +665,7 @@ pre {
   line-height: 1;
 }
 .web-navigation-toggle:hover { color: var(--ink); background: var(--paper); }
-.web-navigation-menu { display: flex; min-width: 0; flex: 1; align-items: center; gap: 4px; overflow-x: auto; }
+.web-navigation-menu { display: flex; min-width: 0; flex: 1; flex-wrap: nowrap; align-items: center; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; }
 .web-navigation-menu[hidden] { display: none; }
 .system-navigation-shell.is-collapsed .web-navigation { width: auto; margin: 0; padding: 3px; overflow: visible; pointer-events: none; }
 .system-navigation-shell.is-collapsed .web-navigation-toggle {
@@ -686,6 +686,7 @@ pre {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
   min-height: 32px;
   padding: 0 10px;
   border-radius: 8px;
@@ -838,15 +839,17 @@ pre {
 .dashboard-session-action-menu > summary::-webkit-details-marker { display: none; }
 .dashboard-session-action-menu > summary:hover { color: #eef2f6; background: #293542; }
 .dashboard-session-action-backdrop { position: absolute; z-index: 90; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; border: 0; border-radius: inherit; background: rgb(3 8 12 / 62%); cursor: default; }
-.dashboard-session-action-menu > .dashboard-session-action-panel { position: absolute; z-index: 100; top: 50%; right: auto; bottom: auto; left: 50%; display: grid; width: min(270px, calc(100% - 36px)); min-height: 0; gap: 6px; box-sizing: border-box; padding: 8px; border: 1px solid #536274; border-radius: 11px; background: #1a222c; box-shadow: 0 14px 32px #000b; transform: translate(-50%, -50%); }
-.dashboard-session-action-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
-.dashboard-session-action-buttons > button { display: flex; min-width: 0; height: 34px; min-height: 34px; box-sizing: border-box; align-items: center; justify-content: center; padding: 0 6px; border: 0; border-radius: 7px; color: #c8d4e2; background: #202832; font-size: 11px; font-weight: 700; white-space: nowrap; }
-.dashboard-session-action-buttons > button:hover { color: #ffffff; background: #293542; }
-.dashboard-session-action-buttons > button:disabled { cursor: wait; opacity: .55; }
+.dashboard-session-action-menu > .dashboard-session-action-panel { position: absolute; z-index: 100; top: 50%; right: auto; bottom: auto; left: 50%; display: grid; width: min(240px, calc(100vw - 36px)); min-height: 0; gap: 0; box-sizing: border-box; padding: 8px; border: 1px solid #536274; border-radius: 11px; background: #1a222c; box-shadow: 0 14px 32px #000b; transform: translate(-50%, -50%); }
+.dashboard-session-action-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+.dashboard-session-action-buttons { display: contents; }
+.dashboard-session-action-row button { display: flex; min-width: 0; height: 34px; min-height: 34px; box-sizing: border-box; align-items: center; justify-content: center; padding: 0 2px; border: 0; border-radius: 7px; color: #c8d4e2; background: #202832; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.dashboard-session-action-row button:hover { color: #ffffff; background: #293542; }
+.dashboard-session-action-row button:disabled { cursor: wait; opacity: .55; }
 .dashboard-session-action-buttons > .dashboard-session-end { color: #f0b9c0; }
 .dashboard-session-action-buttons > .dashboard-session-end:hover { color: #ffe5e8; background: #3a2026; }
-.dashboard-session-action-cancel { display: flex; width: 100%; height: 28px; min-height: 28px; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 6px; color: #aeb9c7; background: transparent; font-size: 11px; font-weight: 700; }
-.dashboard-session-action-cancel:hover { color: #ffffff; background: #293542; }
+.dashboard-session-action-panel > .dashboard-session-action-cancel { position: absolute; z-index: 110; top: -11px; right: -5px; display: grid; width: 18px; min-width: 18px; height: 18px; min-height: 18px; place-items: center; padding: 0; border: 1px solid #536274; border-radius: 50%; color: #c8d4e2; background: #202832; font-size: 13px; line-height: 1; }
+.dashboard-session-action-panel > .dashboard-session-action-cancel:hover { color: #ffffff; background: #293542; }
+@media (max-width: 600px) { .dashboard-session-action-menu > .dashboard-session-action-panel { width: min(480px, calc(100% - 24px)); } }
 .dashboard-terminal-actions .dashboard-session-end:hover { color: #ffe5e8; background: #3a2026; }
 .dashboard-session-tools .dashboard-history-top { width: 30px; min-width: 30px; padding: 0; }
 .dashboard-session-top, .dashboard-session-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -915,12 +918,19 @@ pre {
 .dashboard-connection-banner .dashboard-connection-dismiss { font-size: 20px; line-height: 1; }
 .dashboard-terminal-frame { position: relative; display: flex; flex: 1; min-height: 0; background: #10141a; }
 .dashboard-terminal-copy-selection { position: absolute; z-index: 9; min-height: 36px; padding: 0 11px; border: 1px solid #4e806b; border-radius: 8px; color: #e0f5e9; background: #24533f; box-shadow: 0 4px 14px #0005; font-size: 12px; touch-action: manipulation; }
+/* Keep the entire visible row clickable, including the space around its label. */
+.dashboard-selection-menu { position: absolute; z-index: 9; display: flex; flex-direction: column; width: max-content; max-width: calc(100% - 12px); max-height: calc(100% - 8px); overflow-y: auto; overscroll-behavior: contain; border-radius: 10px; background: #1d3932; box-shadow: 0 0 0 1px #53766b, 0 4px 15px #0005; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button { flex: none; min-width: 0; min-height: 40px; padding: 0 18px; border: 0; border-radius: 0; background: transparent; color: #f4fbf8; font-size: 13px; line-height: 1.25; text-align: left; touch-action: manipulation; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button:only-child { min-height: 44px; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button + button { border-top: 1px solid #55766b; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button:is(:hover,:focus-visible,:active) { background: #31584b; }
 .dashboard-terminal-host { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .dashboard-terminal-layer { position: absolute; inset: 0; min-width: 0; min-height: 0; overflow: hidden; }
 .dashboard-terminal-layer.is-history { opacity: 0; pointer-events: none; background: var(--tmux-terminal-render-background, #10141a); }
 .dashboard-terminal-layer.is-history[data-active="true"] { opacity: 1; pointer-events: auto; }
 .dashboard-terminal-return-live { position: absolute; z-index: 8; right: 8px; top: 6px; min-height: 32px; padding: 0 9px; border: 1px solid #4e806b; border-radius: 7px; color: #e0f5e9; background: #24533f; font-size: 12px; cursor: pointer; }
 .dashboard-terminal-selection-handle { position: absolute; z-index: 10; width: 28px; height: 28px; padding: 0; transform: translate(-50%, -50%); border: 0; border-radius: 50%; background: transparent; touch-action: none; -webkit-tap-highlight-color: transparent; }
+:root .dashboard-terminal-layer .dashboard-terminal-selection-handle { width: 32px; min-height: 32px; height: 32px; background: transparent; }
 .dashboard-terminal-selection-handle[hidden] { display: none; }
 .dashboard-terminal-selection-handle::before { position: absolute; top: 50%; left: 50%; width: 13px; height: 13px; transform: translate(-50%, -50%); border: 2px solid #10141a; border-radius: 50%; background: #79dca9; box-shadow: 0 1px 5px #0008; content: ""; }
 .dashboard-terminal-selection-handle::after { position: absolute; top: 50%; left: calc(50% - 1px); width: 2px; height: 10px; background: #79dca9; content: ""; }
@@ -1188,18 +1198,18 @@ pre {
 .tmux-files-row-actions button:focus-visible, .tmux-files-row-actions a:focus-visible, .tmux-files-preview-actions button:focus-visible, .tmux-files-preview-actions a:focus-visible { outline: 2px solid #4e806b; outline-offset: 2px; }
 .tmux-files-empty { margin: 0; padding: 28px 14px; color: #68726c; text-align: center; font-size: 12px; }
 .tmux-files-footnote { margin: 0; color: #68726c; font-size: 10px; }
-.tmux-files-preview-backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 16px; background: #0b1114bb; backdrop-filter: blur(4px); }
-.tmux-files-preview { display: flex; width: min(100%, 1000px); max-height: min(90dvh, 900px); flex-direction: column; overflow: hidden; border: 1px solid #dce3de; border-radius: 14px; background: #fff; box-shadow: 0 24px 80px #0007; }
-.tmux-files-preview header { display: flex; min-height: 48px; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 12px 7px 16px; border-bottom: 1px solid #dce3de; }
-.tmux-files-preview header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tmux-files-preview-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 5px; }
-.tmux-files-preview-actions a, .tmux-files-preview-actions button { display: grid; width: 28px; min-width: 28px; height: 28px; min-height: 28px; place-items: center; padding: 0; border: 1px solid #cad4cc; border-radius: 7px; color: #315b43; background: #fff; text-decoration: none; }
-.tmux-files-preview-actions button:last-child { font-size: 20px; }
-.tmux-files-preview-actions a:hover, .tmux-files-preview-actions button:hover { background: #eef5ef; }
-.tmux-files-preview-feedback { margin: 8px 12px 0; }
-.tmux-files-preview img { display: block; max-width: 100%; max-height: calc(90dvh - 64px); margin: auto; object-fit: contain; }
-.tmux-files-markdown { min-width: 0; min-height: 0; flex: 1; overflow: auto; padding: 14px; }
-.tmux-files-markdown .codex-markdown-table-scroll { max-width: 100%; }
+.tmux-files-forward-backdrop { position: fixed; inset: 0; z-index: 110; display: grid; place-items: center; padding: 16px; background: #0b1114bb; }
+.tmux-files-forward-dialog { display: grid; width: min(100%, 380px); max-height: calc(100dvh - 32px); gap: 12px; overflow-y: auto; padding: 16px; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); background: var(--card); box-shadow: 0 24px 80px #0007; }
+.tmux-files-forward-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tmux-files-forward-dialog header button { display: grid; width: 32px; min-width: 32px; height: 32px; min-height: 32px; place-items: center; padding: 0; border: 0; color: var(--muted); background: transparent; font-size: 22px; line-height: 1; }
+.tmux-files-forward-name { overflow: hidden; margin: 0; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.tmux-files-forward-status { margin: 0; color: var(--muted); font-size: 12px; }
+.tmux-files-forward-options { display: grid; gap: 8px; }
+.tmux-files-forward-options button { display: grid; min-height: 58px; gap: 2px; padding: 8px 12px; border-color: var(--line); color: var(--ink); background: var(--paper); text-align: left; }
+.tmux-files-forward-options button:hover:not(:disabled) { border-color: var(--accent); }
+.tmux-files-forward-options button span { color: var(--muted); font-size: 12px; font-weight: 400; }
+.tmux-files-forward-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tmux-files-forward-dialog .tmux-files-message { margin: 0; }
 .tmux-code-editor { width: 100%; height: min(76dvh, 760px); min-height: 220px; overflow: hidden; }
 .tmux-code-editor .cm-editor { height: 100%; }
 .tmux-code-editor .cm-content { user-select: text !important; -webkit-user-select: text !important; }
@@ -1232,9 +1242,6 @@ pre {
   .tmux-files-row-actions { grid-column: 2; grid-row: 1; gap: 3px; }
   .tmux-files-row.has-actions .tmux-files-row-open { right: 154px; }
   .tmux-files-row-actions button, .tmux-files-row-actions a { width: 32px; min-width: 32px; height: 32px; min-height: 32px; }
-  .tmux-files-preview header { gap: 7px; padding-right: 8px; padding-left: 11px; }
-  .tmux-files-preview-actions { gap: 3px; }
-  .tmux-files-preview-actions a, .tmux-files-preview-actions button { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
   .tmux-files-footnote { line-height: 1.6; }
   .dashboard-page { height: auto; min-height: calc(100svh - 49px); overflow: visible; -webkit-text-size-adjust: 100%; }
   .dashboard-page.is-navigation-collapsed { height: auto; min-height: 100svh; }
@@ -1315,7 +1322,7 @@ pre {
   .dashboard-session-entry.is-suspended .dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .dashboard-session-actions > * { height: 36px; min-height: 36px; }
   .dashboard-session-actions .dashboard-codex-home-select { padding: 3px 4px; font-size: 10px; }
-  .dashboard-session-actions button { padding: 3px 4px; font-size: 10px; }
+  .dashboard-session-actions > button { padding: 3px 4px; font-size: 10px; }
   .dashboard-connection-banner { padding: 4px 4px 4px 11px; font-size: 10px; }
   .dashboard-main.is-mobile-terminal .dashboard-terminal-frame,
   .dashboard-main.is-mobile-terminal .dashboard-terminal-host,
@@ -1404,7 +1411,7 @@ pre {
   .dashboard-session-meta { font-size: 10px; }
   .dashboard-session-actions { min-height: 32px; padding: 1px 5px 3px; }
   .dashboard-session-actions > * { height: 30px; min-height: 30px; }
-  .dashboard-session-actions button,
+  .dashboard-session-actions > button,
   .dashboard-session-actions .dashboard-codex-home-select { padding: 2px 4px; font-size: 9px; }
   .dashboard-workspace-toolbar { flex-basis: 48px; padding: 4px 8px; }
   .dashboard-main.is-mobile-terminal .dashboard-mobile-back { display: none; }
@@ -1606,12 +1613,12 @@ pre {
 :root[data-theme="light"] .dashboard-session-action-menu > summary { color: #344039; }
 :root[data-theme="light"] .dashboard-session-action-menu > summary:hover { color: #17211b; background: #f0f5f1; }
 :root[data-theme="light"] .dashboard-session-action-menu > .dashboard-session-action-panel { border-color: #cad4cc; background: #fff; box-shadow: 0 14px 32px #0004; }
-:root[data-theme="light"] .dashboard-session-action-buttons > button { color: #17211b; background: #f0f5f1; }
-:root[data-theme="light"] .dashboard-session-action-buttons > button:hover { background: #e2eee5; }
+:root[data-theme="light"] .dashboard-session-action-row button { color: #17211b; background: #f0f5f1; }
+:root[data-theme="light"] .dashboard-session-action-row button:hover { background: #e2eee5; }
 :root[data-theme="light"] .dashboard-session-action-buttons > .dashboard-session-end { color: #9f1239; }
 :root[data-theme="light"] .dashboard-session-action-buttons > .dashboard-session-end:hover { color: #881337; background: #ffe4e6; }
-:root[data-theme="light"] .dashboard-session-action-cancel { color: #68726c; background: transparent; }
-:root[data-theme="light"] .dashboard-session-action-cancel:hover { color: #17211b; background: #f0f5f1; }
+:root[data-theme="light"] .dashboard-session-action-panel > .dashboard-session-action-cancel { border-color: #cad4cc; color: #17211b; background: #f0f5f1; }
+:root[data-theme="light"] .dashboard-session-action-panel > .dashboard-session-action-cancel:hover { color: #17211b; background: #e2eee5; }
 :root[data-theme="light"] .dashboard-session-actions .dashboard-session-end,
 :root[data-theme="light"] .dashboard-terminal-actions .dashboard-session-end { color: #9f1239; }
 :root[data-theme="light"] .dashboard-session-entry.is-suspended { border-color: #c8aa62; background: #fff9e8; }
@@ -1778,13 +1785,6 @@ pre {
 :root[data-theme="dark"] .tmux-files-name > span:first-child { color: #8bb79a; }
 :root[data-theme="dark"] .tmux-files-name.is-directory:hover { color: #c5f3d8; }
 :root[data-theme="dark"] .tmux-files-empty { color: #8995a3; }
-:root[data-theme="dark"] .tmux-files-preview { border-color: #303b48; background: #171e27; }
-:root[data-theme="dark"] .tmux-files-preview header { border-color: #303b48; }
-:root[data-theme="dark"] .tmux-files-preview-actions a,
-:root[data-theme="dark"] .tmux-files-preview-actions button { border-color: #35404d; color: #d8dee9; background: #202832; }
-:root[data-theme="dark"] .tmux-files-preview-actions a:hover,
-:root[data-theme="dark"] .tmux-files-preview-actions button:hover { background: #293542; }
-
 .pairing-eyebrow {
   margin: 0 0 7px;
   color: var(--accent);
@@ -2476,6 +2476,7 @@ button.secondary,
 .codex-usage-renewal.is-urgent .codex-usage-renewal-countdown { color: #8a4b0a; font-weight: 700; }
 .codex-usage-renewal.is-overdue .codex-usage-renewal-countdown { color: #9f1239; }
 .codex-renewal-edit { display: inline-grid; width: 32px; height: 32px; flex: 0 0 auto; place-items: center; padding: 0; border: 0; border-radius: 6px; color: var(--accent); background: transparent; }
+:root[data-theme="dark"] button.codex-renewal-edit, :root[data-theme="dark"] button.codex-renewal-edit:hover { background: transparent; }
 .codex-renewal-edit svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .codex-renewal-edit:hover { background: transparent; }
 .codex-renewal-backdrop { z-index: 220; }
@@ -2589,6 +2590,21 @@ button.secondary,
   .codex-usage-overview-navigation { gap: 4px; }
   .codex-usage-history-arrow { width: 32px; min-width: 32px; height: 32px; min-height: 32px; }
 }
+/* Reset cards are shared by the usage page and the compact Session dialog. */
+.codex-reset-list-content { display: grid; gap: 9px; }
+.codex-reset-list-content.is-compact .codex-usage-credit-row { padding: 8px 10px; }
+.codex-reset-credit-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.codex-reset-schedules { display: grid; gap: 6px; color: var(--muted); font-size: 11px; }
+.codex-reset-schedules > strong { color: var(--ink); font-size: 12px; }
+.codex-reset-schedule-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+.codex-reset-schedule-row > div { display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.codex-reset-schedule-row small { color: var(--muted); font-size: 11px; }
+.codex-reset-schedule-row button { min-height: 32px; padding: 4px 9px; }
+.codex-reset-time-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.codex-reset-time-options button { min-height: 34px; padding: 5px 9px; }
+.codex-reset-time-label { display: grid; gap: 6px; font-size: 12px; font-weight: 700; }
+.codex-reset-time-label input { width: 100%; min-height: 40px; font-size: 16px; }
+@media (max-width: 600px) { .codex-reset-credit-actions { justify-content: stretch; } .codex-reset-credit-actions button { flex: 1; width: auto; } }
 .codex-usage-credit-trigger { display: inline-flex; min-height: 28px; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--accent); background: var(--card); font-size: 11px; font-weight: 800; }
 .codex-usage-credit-trigger:hover { border-color: var(--accent); background: var(--accent-soft); }
 .codex-usage-credit-trigger span { font-size: 16px; line-height: 1; }
@@ -2944,6 +2960,18 @@ button.secondary,
 .tmux-history-lightbox-close { position: absolute; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); display: grid; width: 42px; min-width: 42px; height: 42px; min-height: 42px; place-items: center; padding: 0; border: 1px solid #ffffff55; border-radius: 50%; color: #fff; background: #111827; font-size: 28px; line-height: 1; }
 .dashboard-keybar-button.is-skill-picker { flex: 0 0 34px; border: 1px solid #3c5748; color: #8ed0a8; background: #1e2a24; font-size: 17px; font-weight: 700; }
 .dashboard-keybar-button.is-skill-picker:hover:not(:disabled) { color: #c3f0d2; background: #263b2e; }
+.dashboard-composer-spacer { box-sizing: border-box; flex: 0 0 auto; }
+.dashboard-composer.is-editor-expanded,
+.dashboard-main.is-mobile-terminal .dashboard-composer.is-editor-expanded { position: absolute; z-index: 50; inset: 8px; box-sizing: border-box; min-width: 0; min-height: 0; margin: 0; }
+.dashboard-composer.is-editor-expanded .dashboard-composer-input-slot,
+.dashboard-composer.is-size-locked .dashboard-composer-input-slot { flex: 1 1 0; min-height: 0; }
+.dashboard-composer.is-editor-expanded .dashboard-composer-input,
+.dashboard-composer.is-size-locked .dashboard-composer-input { box-sizing: border-box; flex: 1 1 0; min-height: 0; max-height: none; }
+.dashboard-composer.is-editor-expanded .dashboard-composer-images,
+.dashboard-composer.is-size-locked .dashboard-composer-images { flex: 0 1 auto; min-height: 0; max-height: 35%; overflow-y: auto; }
+.dashboard-composer.is-editor-expanded .dashboard-skill-suggestions { top: 0; bottom: auto; }
+.dashboard-composer-expand.dashboard-keybar-button { flex: 0 0 32px; }
+.dashboard-composer-expand svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .dashboard-composer-input-slot { position: relative; display: flex; min-width: 0; flex: 0 1 auto; flex-direction: column; }
 .dashboard-skill-suggestions { position: absolute; z-index: 45; right: 0; bottom: calc(100% + 8px); left: 0; display: grid; max-height: min(42dvh, 360px); grid-template-rows: auto minmax(0, 1fr); gap: 5px; overflow: hidden; padding: 6px; border: 1px solid #454a53; border-radius: 14px; color: #e1e8f0; background: #202124; box-shadow: 0 12px 32px #0008; }
 .dashboard-skill-picker-search { box-sizing: border-box; width: 100%; min-height: 34px; padding: 5px 9px; border: 1px solid #454a53; border-radius: 8px; color: #e1e8f0; background: #15181d; font: inherit; font-size: 16px; }
@@ -3042,6 +3070,10 @@ button.secondary,
 .demo-catalog-count { display: inline-flex; min-height: 36px; align-items: center; gap: 4px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line)); border-radius: 9px; color: var(--accent); background: var(--accent-soft); font-size: 12px; white-space: nowrap; }
 .demo-catalog-count strong { font-size: 16px; }
 .demo-catalog-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.demo-catalog-load-error,
+.demo-catalog-loading { grid-column: 1 / -1; margin: 0; padding: 12px 14px; border-radius: 9px; font-size: 13px; line-height: 1.5; }
+.demo-catalog-load-error { color: var(--danger); background: #fff1f2; }
+.demo-catalog-loading { color: var(--muted); background: var(--paper); }
 .demo-card { display: flex; min-width: 0; overflow: hidden; flex-direction: column; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); background: var(--card); box-shadow: 0 8px 24px #0000000b; }
 .demo-card-content { display: grid; gap: 14px; padding: 18px; }
 .demo-card-topline { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; }
@@ -3092,6 +3124,7 @@ button.secondary,
 .demo-card-placeholder-content p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 :root[data-theme="dark"] .demo-card-status.is-checking { color: #f0d79b; background: #382d19; }
 :root[data-theme="dark"] .demo-card-status.is-unavailable { color: #f0c9c9; background: #2a1d20; }
+:root[data-theme="dark"] .demo-catalog-load-error { color: #f0c9c9; background: #2a1d20; }
 :root[data-theme="dark"] .demo-card-actions .primary { border-color: #89d2a8; color: #10141a; background: #89d2a8; }
 :root[data-theme="dark"] .demo-card-actions .primary:hover { border-color: #91e9b7; background: #91e9b7; }
 @media (max-width: 980px) {

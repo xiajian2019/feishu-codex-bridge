@@ -10,6 +10,7 @@ import type {
   CodexHistoryUpdatesResponse,
   CodexHistoryWriterStatus,
   CodexResetCreditConsumeResponse,
+  CodexResetCreditSchedule,
   CodexUsageResponse,
   CreateTaskInput,
   CreateTaskResponse,
@@ -216,6 +217,24 @@ export async function consumeCodexResetCredit(input: {
       "X-Bridge-Action-Token": token,
     },
     body: JSON.stringify(input),
+  });
+}
+
+export async function scheduleCodexResetCredit(input: {
+  homeId: string; creditId: string; scheduledAt: number;
+}): Promise<{ schedule: CodexResetCreditSchedule }> {
+  const token = await getActionToken();
+  return getJson("/api/codex/usage/reset-credit/schedule", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function cancelCodexResetCreditSchedule(homeId: string, id: string): Promise<void> {
+  const token = await getActionToken();
+  await getJson(`/api/codex/usage/reset-credit/schedules/${encodeURIComponent(id)}/cancel`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token },
+    body: JSON.stringify({ homeId }),
   });
 }
 
@@ -561,8 +580,21 @@ export interface MobileApkArtifact {
   downloadUrl: string;
 }
 
+export interface MobileWebBuildStatus {
+  available: boolean;
+  state: "idle" | "running" | "succeeded" | "failed";
+  sourcePath: string | null;
+  unavailableReason?: string;
+  message?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  log?: string;
+  latest: { build: number; revision: string; size: number; notes: string } | null;
+}
+
 export interface MobileAppView {
   app: MobileAppRecord;
+  web?: MobileWebBuildStatus | null;
   ios: { config: MobileIosConfig; testflight: IosTestflightStatus; deviceInstall: MobileIosDeviceInstallStatus } | null;
   android: { config: MobileAndroidConfig; build: MobileAndroidBuildStatus; latest: MobileApkArtifact | null; error: string | null } | null;
 }
@@ -603,6 +635,13 @@ export async function updateMobileApp(id: string, input: MobileAppInput): Promis
   const token = await getActionToken();
   return getJson<MobileAppView>(`/api/mobile/apps/${encodeURIComponent(id)}`, {
     method: "PATCH", headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token }, body: JSON.stringify(input),
+  });
+}
+
+export async function buildMobileAppWeb(id: string, notes: string): Promise<MobileAppView> {
+  const token = await getActionToken();
+  return getJson<MobileAppView>(`/api/mobile/apps/${encodeURIComponent(id)}/web/build`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token }, body: JSON.stringify({ notes }),
   });
 }
 

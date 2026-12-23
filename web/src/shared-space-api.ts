@@ -6,6 +6,7 @@ export type SharedSpaceMessage = {
   seq: number; id: string; senderId: string; senderName: string; recipientId: string | null; text: string; createdAt: number;
   attachment: { id: string; name: string; mime: string; size: number; sha256: string } | null;
   delivery: { total: number; delivered: number }; deliveredAt: number | null;
+  revision?: number; editedAt?: number | null; hidden?: boolean; visibilityRevision?: number;
 };
 export type SharedSpaceDevice = { id: string; name: string; type: string; online: boolean };
 export type SharedSpaceState = { me: { id: string; name: string }; devices: SharedSpaceDevice[]; messages: SharedSpaceMessage[]; iceServers: RTCIceServer[]; turnConfigured: boolean };
@@ -83,6 +84,18 @@ export async function verifySharedDirectMessage(scope: string, direct: SharedSpa
 export async function readSharedMessage(scope: string, id: string): Promise<SharedSpaceMessage> {
   return (await json<{ message: SharedSpaceMessage }>(scope, `/api/shared-space/messages/${encodeURIComponent(id)}`)).message;
 }
+export async function editSharedMessage(scope: string, id: string, text: string, revision: number): Promise<SharedSpaceMessage> {
+  const result = await json<{ message: SharedSpaceMessage }>(scope, `/api/shared-space/messages/${encodeURIComponent(id)}`, {
+    ...jsonPost({ text, revision }), method: "PATCH",
+  });
+  return result.message;
+}
+export async function setSharedMessageHidden(scope: string, id: string, hidden: boolean): Promise<SharedSpaceMessage> {
+  const result = await json<{ message: SharedSpaceMessage }>(scope, `/api/shared-space/messages/${encodeURIComponent(id)}/visibility`, {
+    ...jsonPost({ hidden }), method: "PUT",
+  });
+  return result.message;
+}
 export function readOlderSharedMessages(scope: string, before: number): Promise<{ messages: SharedSpaceMessage[] }> {
   return json(scope, `/api/shared-space/messages?before=${before}`);
 }
@@ -95,11 +108,11 @@ export async function readSharedAttachment(scope: string, id: string, signal?: A
   return blob;
 }
 
-export async function resolveSharedComposerAttachments(scope: string, sessionId: string, sessionCreatedAt: number, ids: string[]): Promise<Array<{ messageId: string; path: string; name: string; contentType: string; sizeBytes: number }>> {
+export async function resolveSharedComposerAttachments(scope: string, sessionId: string, sessionCreatedAt: number, ids: string[], retainForSchedule = false): Promise<Array<{ messageId: string; path: string; name: string; contentType: string; sizeBytes: number }>> {
   const assets: Array<{ messageId: string; path: string; name: string; contentType: string; sizeBytes: number }> = [];
   for (let offset = 0; offset < ids.length; offset += 100) {
     const batch = ids.slice(offset, offset + 100);
-    const result = await json<{ assets: typeof assets }>(scope, "/api/shared-space/composer/resolve", jsonPost({ sessionId, sessionCreatedAt, ids: batch }));
+    const result = await json<{ assets: typeof assets }>(scope, "/api/shared-space/composer/resolve", jsonPost({ sessionId, sessionCreatedAt, ids: batch, ...(retainForSchedule ? { retainForSchedule: true } : {}) }));
     if (!Array.isArray(result.assets) || result.assets.length !== batch.length
       || result.assets.some((item, index) => !item || item.messageId !== batch[index] || typeof item.path !== "string" || !item.path
         || typeof item.name !== "string" || typeof item.contentType !== "string" || !Number.isSafeInteger(item.sizeBytes))) {
@@ -108,6 +121,20 @@ export async function resolveSharedComposerAttachments(scope: string, sessionId:
     assets.push(...result.assets);
   }
   return assets;
+}
+
+/** Probe the actual endpoint when capability metadata is absent or stale. */
+export async function probeSharedComposerReferences(scope: string, sessionId: string, sessionCreatedAt: number, messageId: string): Promise<boolean> {
+  try {
+    await resolveSharedComposerAttachments(scope, sessionId, sessionCreatedAt, [messageId]);
+    return true;
+  } catch (error) {
+    // Other 404s may mean the attachment is no longer accessible. Never treat
+    // authorization, integrity, network, or Session failures as an old server.
+    if (error instanceof SpaceRequestError && error.status === 404
+      && ["共享空间接口不存在。", "共享空间请求失败（404）。", "Not Found"].includes(error.message)) return false;
+    throw error;
+  }
 }
 
 export async function sendSharedOutboxItem(item: SharedSpaceOutboxItem, onProgress?: (sent: number, total: number) => void): Promise<SharedSpaceMessage> {

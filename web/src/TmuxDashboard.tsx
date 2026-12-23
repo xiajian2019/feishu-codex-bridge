@@ -1,5 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import "./requirement-pool.css";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent, type ReactElement } from "react";
 import { useLocation, useNavigate } from "react-router";
 
@@ -8,6 +9,8 @@ import { requestTmuxSessions } from "./tmux-session-request.js";
 import { isDebugLogCaptureActive, logDebugDiagnostic } from "./debug-log-capture.js";
 
 import { bindMobileTerminalTouch, downloadTerminalScrollDiagnostics, type TerminalSelectionDisplay } from "./terminal-touch.js";
+import { TmuxFilePreview } from "./TmuxFilePreview.js";
+import type { PreviewTarget } from "./tmux-preview-path.js";
 import { openTerminalUrl, registerTerminalLinkProvider } from "./terminal-links.js";
 import type { SessionFileForwardRequest, TerminalShortcut } from "./TmuxMessageComposer.js";
 import { stripGitReviewMarkers } from "./git-review-drafts.js";
@@ -45,7 +48,9 @@ import { useTheme } from "./theme.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import { TmuxMobileTerminalMode, TmuxSshShortcut } from "./TmuxSshShortcut.js";
 import { TmuxShellTerminalSheet } from "./TmuxShellTerminal.js";
+import { createScheduledRequirement, type RequirementAttachment } from "./workbench-api.js";
 
+const RequirementPool = lazy(() => import("./RequirementPool.js").then((module) => ({ default: module.RequirementPool })));
 const TmuxMessageComposer = lazy(() => import("./TmuxMessageComposer.js").then((module) => ({ default: module.TmuxMessageComposer })));
 const TmuxHistoryInspector = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
 const TmuxGitChangesInspector = lazy(() => import("./TmuxGitChanges.js").then((module) => ({ default: module.TmuxGitChanges })));
@@ -392,7 +397,10 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   resolvedThemeRef.current = resolvedTheme;
   const { collapsed: navigationCollapsed, setCollapsed: setNavigationCollapsed } = useSystemNavigation();
   const initialRouteParams = new URLSearchParams(window.location.search);
-  const initialSelectedId = initialRouteParams.get("session");
+  const target = (location.state as { personalSession?: { id: string; createdAt: number } } | null)?.personalSession;
+  const personalSession = active && target && target.id === initialRouteParams.get("session") && Number.isSafeInteger(target.createdAt)
+    ? target : null;
+  const initialSelectedId = personalSession ? null : initialRouteParams.get("session");
   const shouldRestoreSessionDetail = Boolean(initialSelectedId) && initialRouteParams.get("view") !== "sessions";
   const [isMobile, setIsMobile] = useState(compactMobileViewport);
   const [projects, setProjects] = useState<ProjectOption[]>([]);
@@ -446,8 +454,34 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const [projectActiveIndex, setProjectActiveIndex] = useState(0);
   const [sendingMessage, setSendingMessage] = useState(false);
   const [terminalSelection, setTerminalSelection] = useState<TerminalSelectionDisplay | null>(null);
+  const [filePreview, setFilePreview] = useState<{
+    sessionId: string; createdAt: number; target: PreviewTarget;
+  } | null>(null);
+  const action = terminalSelection?.menu?.action;
+  const selectionMenuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = selectionMenuRef.current;
+    const frame = menu?.parentElement;
+    if (!menu || !frame || !terminalSelection) return;
+    // Measure the actual actions so extra rows and different font sizes fit.
+    const { left, top } = terminalSelection;
+    const above = terminalSelection.menu?.above ?? 0;
+    const position = () => {
+      const maxLeft = frame.clientWidth - menu.offsetWidth - 6;
+      const maxTop = frame.clientHeight - menu.offsetHeight - 4;
+      const y = top > maxTop && above > frame.clientHeight - top ? above - menu.offsetHeight : top;
+      menu.style.left = Math.max(6, Math.min(maxLeft, left - menu.offsetWidth / 2)) + "px";
+      menu.style.top = Math.max(4, Math.min(maxTop, y)) + "px";
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(menu);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, [terminalSelection, filePreview, active]);
   const [terminalHistoryActive, setTerminalHistoryActive] = useState(false);
   const [sessionInspector, setSessionInspector] = useState<SessionInspector | null>(null);
+  const [requirementSession, setRequirementSession] = useState<TmuxSession | null>(null);
   useMobileBack(createOpen, () => { if (!createBusy) setCreateOpen(false); }, 100);
   useMobileBack(Boolean(sessionEditTargetId), () => { if (!sessionEditBusy) setSessionEditTargetId(null); }, 100);
   useMobileBack(trackedTaskOpen, () => { if (!trackedTaskBusy) setTrackedTaskOpen(false); }, 100);
@@ -471,12 +505,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const sessionListRef = useRef<HTMLDivElement | null>(null);
   const createdSessionToRevealRef = useRef<string | null>(null);
   const sessionsLoadSequenceRef = useRef(0);
-  const sessionsRequestRef = useRef<{ controller: AbortController; promise: Promise<boolean> } | null>(null);
+  const sessionsRequestRef = useRef<{ controller: AbortController; promise: Promise<TmuxSession[] | null> } | null>(null);
   const sessionsLastLoadedAtRef = useRef(0);
   const sessionsVisibilityRef = useRef(document.visibilityState);
   const sessionApiResponseRef = useRef("");
   const sessionApiStatusRef = useRef<number | null>(null);
   const restoreSessionDetailRef = useRef(shouldRestoreSessionDetail);
+  const handledPersonalLocation = useRef<string | null>(null);
   const codexUsageRequestSequenceRef = useRef(0);
   const codexUsageAbortRef = useRef<AbortController | null>(null);
   const codexUsageCacheRef = useRef(new Map<string, { at: number; account: CodexUsageAccount }>());
@@ -515,7 +550,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   useEffect(() => { setOpenToolbarMenu(null); }, [selectedId]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || personalSession) return;
     const params = new URLSearchParams(location.search);
     if (selectedId) {
       params.set("session", selectedId);
@@ -529,7 +564,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     const search = query ? `?${query}` : "";
     if (search === location.search) return;
     navigate({ pathname: location.pathname, search, hash: location.hash }, { replace: true, state: location.state });
-  }, [active, isMobile, location.hash, location.pathname, location.search, location.state, mobileView, navigate, selectedId]);
+  }, [active, isMobile, location.hash, location.pathname, location.search, location.state, mobileView, navigate, personalSession, selectedId]);
 
   useEffect(() => {
     const state = location.state as { sessionFileForward?: unknown } | null;
@@ -562,12 +597,12 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     sessionsRequestRef.current = null;
   }, []);
 
-  const loadSessions = useCallback((force = false): Promise<boolean> => {
+  const loadSessions = useCallback((force = false): Promise<TmuxSession[] | null> => {
     if (force) cancelSessionsRequest();
     if (sessionsRequestRef.current) return sessionsRequestRef.current.promise;
     const controller = new AbortController();
     const requestSequence = ++sessionsLoadSequenceRef.current;
-    const promise = (async (): Promise<boolean> => {
+    const promise = (async (): Promise<TmuxSession[] | null> => {
       try {
         // Account discovery is loaded separately and cannot hold up the session list.
         const { status, rawResponse } = await requestTmuxSessions(API_ROOT + "/sessions?includeHomes=0", {
@@ -576,7 +611,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             ...details, visibility: document.visibilityState, online: navigator.onLine,
           }),
         });
-        if (controller.signal.aborted || requestSequence !== sessionsLoadSequenceRef.current) return false;
+        if (controller.signal.aborted || requestSequence !== sessionsLoadSequenceRef.current) return null;
         sessionApiResponseRef.current = rawResponse;
         sessionApiStatusRef.current = status;
         let result: { sessions?: unknown[]; error?: string };
@@ -593,12 +628,12 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         setBackendStatus("online");
         setError(null);
         setSelectedId((current) => current && sessionList.some((session) => session.id === current && !session.endedAt && !session.suspendedAt) ? current : null);
-        return true;
+        return sessionList;
       } catch (loadError) {
-        if (requestSequence !== sessionsLoadSequenceRef.current || controller.signal.aborted) return false;
+        if (requestSequence !== sessionsLoadSequenceRef.current || controller.signal.aborted) return null;
         setBackendStatus("offline");
         setError(loadError instanceof Error ? loadError.message : "Could not load tmux sessions.");
-        return false;
+        return null;
       } finally {
         if (sessionsRequestRef.current?.controller === controller) sessionsRequestRef.current = null;
       }
@@ -720,7 +755,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     const selectedTerminal = activeTerminalInstanceRef.current;
     try {
       await copyTextToClipboard(terminalSelection.text);
-      if (selectedTerminal && activeTerminalInstanceRef.current === selectedTerminal) {
+      if (selectedTerminal && activeTerminalInstanceRef.current === selectedTerminal && selectedTerminal.getSelection() === terminalSelection.text) {
         selectedTerminal.clearSelection();
         setTerminalSelection(null);
       }
@@ -868,6 +903,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const selectedSession = sessions.find((session) => session.id === selectedId) ?? null;
   const sessionEditTarget = sessions.find((session) => session.id === sessionEditTargetId) ?? null;
   const terminalVisible = Boolean(selectedSession) && (!isMobile || mobileView === "terminal");
+  useEffect(() => {
+    setFilePreview(null);
+  }, [active, selectedSession?.id, selectedSession?.createdAt, terminalVisible]);
   const selectedSessionId = selectedSession?.id ?? null;
   const selectedSessionCreatedAt = selectedSession?.createdAt ?? null;
   const shellTerminalMounted = Boolean(
@@ -967,9 +1005,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     };
   }, [loadCurrentCodexUsage, selectedCodexHomeId, selectedSession?.id, terminalEverAttached, terminalStatus, terminalVisible]);
 
-  const selectSession = (sessionId: string): void => {
-    const session = sessions.find((candidate) => candidate.id === sessionId);
-    if (!session || session.endedAt || session.suspendedAt) return;
+  const openSession = useCallback((session: TmuxSession): void => {
+    const sessionId = session.id;
+    if (session.endedAt || session.suspendedAt) return;
     cancelSessionsRequest();
     restoreSessionDetailRef.current = false;
     if (sessionId !== selectedId) {
@@ -984,7 +1022,37 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
       setMobileView("terminal");
     }
     void recordSessionOpen(session);
+  }, [cancelSessionsRequest, isMobile, recordSessionOpen, selectedId, setNavigationCollapsed]);
+
+  const selectSession = (sessionId: string): void => {
+    const session = sessions.find(candidate => candidate.id === sessionId);
+    if (session) openSession(session);
   };
+
+  // The dashboard remains mounted behind other pages. Only consume an explicit
+  // workbench selection after a live list confirms the original Session identity.
+  useEffect(() => {
+    if (!personalSession || handledPersonalLocation.current === location.key) return;
+    let current = true;
+    setSessionInspector(null);
+    setTerminalInputEnabled(false);
+    void loadSessions().then(list => {
+      if (!current || handledPersonalLocation.current === location.key) return;
+      handledPersonalLocation.current = location.key;
+      const match = list?.find(s => s.id === personalSession.id && s.createdAt === personalSession.createdAt
+        && !s.endedAt && !s.suspendedAt);
+      if (match) openSession(match);
+      else {
+        setSelectedId(null);
+        setMobileView("sessions");
+        setNavigationCollapsed(false);
+        if (list) setError("该 Session 已结束或重建，请重新选择。");
+      }
+      navigate(match ? "/tmux-dashboard?session=" + encodeURIComponent(match.id) : "/tmux-dashboard",
+        { replace: true, state: null });
+    });
+    return () => { current = false; };
+  }, [loadSessions, location.key, navigate, openSession, personalSession, setNavigationCollapsed]);
 
   const showSessionsOnMobile = (): void => {
     restoreSessionDetailRef.current = false;
@@ -1343,6 +1411,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         transport.send({ type: "input", data: input });
       });
       const removeTouchScrolling = bindMobileTerminalTouch(host, terminal, setTerminalSelection, {
+        selectPaths: true,
         enableDesktopSelection: !terminalInputEnabled,
         scrollTerminal: (lines) => {
           if (historyProtocol === false) return terminal;
@@ -1356,6 +1425,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         onScrollApplied: onHistoryScroll,
       });
       const removeHistoryTouchScrolling = bindMobileTerminalTouch(historyHost, historyTerminal, setTerminalSelection, {
+        selectPaths: true,
         enableDesktopSelection: true,
         onScrollApplied: onHistoryScroll,
       });
@@ -1570,8 +1640,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         const text = selectedTerminal?.getSelection();
         if (!selectedTerminal || !text) return;
         event.preventDefault();
+        event.stopPropagation();
         void copyTextToClipboard(text).then(() => {
-          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal) return;
+          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal || selectedTerminal.getSelection() !== text) return;
           selectedTerminal.clearSelection();
           setTerminalSelection(null);
           setToast({ message: "Copied terminal selection.", isError: false });
@@ -1587,14 +1658,11 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         if (!isMacDesktopTerminalSelection() || selectedTerminal !== activeTerminalInstanceRef.current) return;
         const text = selectedTerminal.getSelection();
         if (!text) return;
-        void copyTextToClipboard(text).then(() => {
-          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal) return;
-          selectedTerminal.clearSelection();
-          setTerminalSelection(null);
-        }).catch((copyError: unknown) => {
-          if (disposed) return;
+        // Keep the selection and its actions available after automatic copying.
+        void copyTextToClipboard(text).catch((copyError: unknown) => {
+          if (disposed || activeTerminalInstanceRef.current !== selectedTerminal || selectedTerminal.getSelection() !== text) return;
           setToast({
-            message: copyError instanceof Error ? copyError.message : "自动复制终端选区失败，请使用 Copy。",
+            message: copyError instanceof Error ? copyError.message : "自动复制终端选区失败，请点击复制。",
             isError: true,
           });
         });
@@ -1614,8 +1682,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         scheduleResize();
       });
       resizeObserver.observe(host);
-      host.addEventListener("keydown", copyTerminalSelectionOnKeyDown);
-      historyHost.addEventListener("keydown", copyTerminalSelectionOnKeyDown);
+      // xterm stops key propagation. Handle explicit copies before it receives the key.
+      host.addEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
+      historyHost.addEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
       host.ownerDocument.addEventListener("mouseup", copyLiveSelectionOnMouseUp, true);
       historyHost.ownerDocument.addEventListener("mouseup", copyHistorySelectionOnMouseUp, true);
       window.addEventListener("resize", onWindowResize);
@@ -1630,8 +1699,8 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         window.clearTimeout(keyboardCloseTimer);
         window.cancelAnimationFrame(resizeFrame);
         inputSubscription.dispose();
-        host.removeEventListener("keydown", copyTerminalSelectionOnKeyDown);
-        historyHost.removeEventListener("keydown", copyTerminalSelectionOnKeyDown);
+        host.removeEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
+        historyHost.removeEventListener("keydown", copyTerminalSelectionOnKeyDown, true);
         host.ownerDocument.removeEventListener("mouseup", copyLiveSelectionOnMouseUp, true);
         historyHost.ownerDocument.removeEventListener("mouseup", copyHistorySelectionOnMouseUp, true);
         window.removeEventListener("resize", onWindowResize);
@@ -2318,27 +2387,28 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                     : session.suspendedAt
                       ? <span className="dashboard-session-archived-label">已挂起</span>
                       : <button type="button" onClick={() => selectSession(session.id)}>详情</button>}
-                  <button type="button" onClick={() => openSessionInspector("history", session.id)}>历史</button>
-                  {!session.endedAt ? (
-                    <details className="dashboard-session-action-menu">
-                      <summary aria-label={`${session.name} 更多操作`} title="更多操作">•••</summary>
-                      <button className="dashboard-session-action-backdrop" type="button" aria-label="关闭操作菜单" onClick={closeSessionActionMenu} />
-                      <div className="dashboard-session-action-panel">
-                        <div className="dashboard-session-action-buttons">
+                  <button type="button" aria-label={`${session.name} 的任务`} onClick={() => setRequirementSession(session)}>任务</button>
+                  <details className="dashboard-session-action-menu">
+                    <summary aria-label={`${session.name} 更多操作`} title="更多操作">•••</summary>
+                    <button className="dashboard-session-action-backdrop" type="button" aria-label="关闭操作菜单" onClick={closeSessionActionMenu} />
+                    <div className="dashboard-session-action-panel">
+                      <button className="dashboard-session-action-cancel" type="button" aria-label="关闭操作菜单" title="关闭菜单" onClick={closeSessionActionMenu}>×</button>
+                      <div className="dashboard-session-action-row">
+                        <button className="dashboard-session-action-history" type="button" onClick={(event) => { closeSessionActionMenu(event); openSessionInspector("history", session.id); }}>历史</button>
+                        {!session.endedAt ? <div className="dashboard-session-action-buttons">
                           {session.suspendedAt ? (
                             <button type="button" disabled={!resurrectStatus?.installed || resurrectBusy !== null || session.uncertain} aria-busy={resurrectBusy === `resume:${session.id}`} onClick={() => void resumeSession(session)}>恢复</button>
                           ) : (
                             <>
                               <button type="button" disabled={!resurrectStatus?.installed || resurrectBusy !== null} aria-busy={resurrectBusy === `save:${session.id}`} onClick={() => void runSessionResurrectAction(session, "save")}>{session.snapshot ? "更新快照" : "保存快照"}</button>
                               <button type="button" disabled={resurrectBusy !== null} aria-busy={resurrectBusy === `suspend:${session.id}`} onClick={() => void suspendSession(session)}>挂起</button>
+                              <button className="dashboard-session-end" type="button" disabled={session.uncertain} onClick={() => void endSession(session)}>终结</button>
                             </>
                           )}
-                          <button className="dashboard-session-end" type="button" disabled={session.uncertain} onClick={() => void endSession(session)}>终结</button>
-                        </div>
-                        <button className="dashboard-session-action-cancel" type="button" aria-label="取消操作菜单" title="取消" onClick={closeSessionActionMenu}>× 取消</button>
+                        </div> : null}
                       </div>
-                    </details>
-                  ) : null}
+                    </div>
+                  </details>
                 </div>
               </div>
             ))}
@@ -2402,6 +2472,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                     <button type="button" onClick={() => openSessionInspector("history", selectedSession.id)}>
                       查看历史（当前 Session）
                     </button>
+                    <button type="button" onClick={() => { setOpenToolbarMenu(null); setRequirementSession(selectedSession); }}>任务（当前 Session）</button>
                     <button type="button" onClick={() => openSessionInspector("git", selectedSession.id)}>
                       查看 Git 变更
                     </button>
@@ -2458,14 +2529,21 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             </div>
           ) : null}
           <div className={`dashboard-terminal-frame${selectedSession ? "" : " is-empty"}${selectedSession && terminalInputEnabled ? " is-terminal-interactive" : ""}`}>
-            {selectedSession && terminalSelection?.text ? (
-              <button
-                className="dashboard-terminal-copy-selection"
-                type="button"
-                onClick={() => void copyTerminalSelection()}
-                style={{ left: terminalSelection.left, top: terminalSelection.top }}
-                aria-label="Copy selected terminal text"
-              >Copy</button>
+            {selectedSession && terminalSelection?.text && !filePreview ? (
+              <div ref={selectionMenuRef} className="dashboard-selection-menu" role="group" aria-label="选区操作"
+                onMouseDown={(event) => event.preventDefault()}>
+                <button type="button" onClick={() => void copyTerminalSelection()} title="复制选中文字">复制</button>
+                {action?.type === "file" ? (
+                  <button type="button" title={action.target.path} onClick={() => {
+                    console.info("[tmux-file-preview] click", {
+                      sessionId: selectedSession.id, history: terminalHistoryActive, hasLine: !!action.target.lineNumber,
+                    });
+                    setFilePreview({ sessionId: selectedSession.id, createdAt: selectedSession.createdAt, target: action.target });
+                  }}>预览文件</button>
+                ) : action?.type === "link" ? (
+                  <button type="button" onClick={() => openTerminalUrl(action.url)}>打开链接</button>
+                ) : null}
+              </div>
             ) : null}
             {selectedSession && terminalHistoryActive ? (
               <button className="dashboard-terminal-return-live" type="button" onClick={() => terminalHistoryActionsRef.current?.bottom()}>返回实时</button>
@@ -2477,6 +2555,10 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
               <div className="dashboard-empty-state"><div>&gt;_</div><h2>No session selected</h2><p>Choose a session from the list to attach its terminal.</p><button type="button" onClick={openCreateDialog} disabled={projects.length === 0}>+ New session</button></div>
             )}
           </div>
+          {active && terminalVisible && filePreview && filePreview.sessionId === selectedSession?.id && filePreview.createdAt === selectedSession.createdAt ? (
+            <TmuxFilePreview sessionId={selectedSession.id} createdAt={selectedSession.createdAt}
+              initial={filePreview.target} onClose={() => setFilePreview(null)} />
+          ) : null}
           {terminalVisible ? <Suspense fallback={null}><TmuxMessageComposer
             key={selectedSession?.id ?? "no-session"}
             sessionId={selectedSession?.id ?? null}
@@ -2491,6 +2573,18 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             sending={sendingMessage}
             placeholder={selectedSession ? (terminalInputEnabled ? "输入终端命令…" : "Message the Codex session…") : "Select a session to start messaging"}
             onSubmit={sendMessage}
+            onSchedule={async (id: string, text: string, attachments: RequirementAttachment[], scheduledAt: number) => {
+              if (!selectedSession) return { ok: false, message: "请先选择 Session。" };
+              try {
+                await createScheduledRequirement({ id, text: stripGitReviewMarkers(text).trim(), attachments, scheduledAt, sessionId: selectedSession.id, sessionCreatedAt: selectedSession.createdAt });
+                setToast({ message: "已加入当前 Session 的任务。", isError: false });
+                return { ok: true };
+              } catch (failure) {
+                const detail = failure instanceof Error ? failure.message : "保存任务失败。";
+                setToast({ message: `${detail} 若保存结果不明，请先查看任务再重试。`, isError: true });
+                return { ok: false, message: detail };
+              }
+            }}
             onAttachmentError={showAttachmentError}
             onOpenFiles={() => {
               if (selectedSession) navigate(`/tmux-dashboard/files/${encodeURIComponent(selectedSession.id)}`);
@@ -2525,6 +2619,11 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
           </form>
         </div>
       ) : null}
+      {requirementSession ? <Suspense fallback={null}><RequirementPool
+        key={`${requirementSession.id}:${requirementSession.createdAt}`}
+        session={{ id: requirementSession.id, name: requirementSession.name, createdAt: requirementSession.createdAt, available: !requirementSession.endedAt && !requirementSession.suspendedAt }}
+        onClose={() => setRequirementSession(null)}
+      /></Suspense> : null}
       {createOpen ? (
         <div className="dashboard-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setCreateOpen(false); }}>
           <form className="dashboard-modal" onSubmit={(event) => void createSession(event)}>

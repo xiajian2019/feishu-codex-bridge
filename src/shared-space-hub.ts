@@ -72,6 +72,12 @@ export class SharedSpaceHub {
     }
   }
 
+  announceVisibility(id: string, deviceId: string): void {
+    for (const client of this.clients.values()) {
+      if (client.deviceId === deviceId) this.send(client, { type: "message", id });
+    }
+  }
+
   announceReceipt(message: SharedSpaceMessage): void {
     for (const client of this.clients.values()) {
       if (client.deviceId === message.senderId) this.send(client, { type: "receipt", id: message.id });

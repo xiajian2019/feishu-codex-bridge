@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { verifyTaskWorkspace } from "./git-workspaces.js";
 import { loadConfig } from "./config.js";
 import { isSingleBinaryRuntime } from "./portable-runtime.js";
+import { buildOpenVikingCodexConfig } from "./openviking-codex.js";
 import { StateDatabase } from "./db.js";
 import { prependPath, resolveLarkConfigDir } from "./runtime-env.js";
 import type { BridgeConfig, WorkerProgress, WorkerResult } from "./types.js";
@@ -111,11 +112,16 @@ export async function runWorker(args: WorkerArguments): Promise<WorkerResult> {
       throw new Error("任务的本地附件文件不存在，请重新提交附件后重试。");
     }
 
+    const environment = buildCodexEnvironment(config);
+    const openVikingConfig = task.origin === "web"
+      ? buildOpenVikingCodexConfig(config, "taskDesk", environment, (message) => console.warn(message))
+      : undefined;
     const codex = new Codex({
       // Do not let the SDK discover and launch its bundled @openai/codex
       // binary. The configured path must point to the system Codex CLI.
       codexPathOverride: config.codex.cliPath,
-      env: buildCodexEnvironment(config),
+      env: environment,
+      ...(openVikingConfig ? { config: openVikingConfig } : {}),
     });
     const workspace = task.origin === "web" ? db.getTaskWorkspace(task.task_guid) : null;
     let workingDirectory = task.repo;

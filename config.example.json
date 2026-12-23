@@ -65,6 +65,11 @@
   },
   "codex": {
     "cliPath": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    "openViking": {
+      "taskDesk": false,
+      "direct": false,
+      "mcpUrl": "http://127.0.0.1:1933/mcp"
+    },
     "env": {
       "HTTP_PROXY": "http://127.0.0.1:7897",
       "HTTPS_PROXY": "http://127.0.0.1:7897"

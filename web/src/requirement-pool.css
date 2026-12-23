@@ -1,0 +1,46 @@
+.requirement-pool { width: min(640px, 100%); padding: 16px; }
+.requirement-pool-header, .requirement-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.requirement-pool-header { gap: 12px; }
+.requirement-pool-heading { flex: 1; min-width: 0; }
+.requirement-pool-header h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+.requirement-muted { margin: 5px 0; color: var(--muted); font-size: 12px; }
+.requirement-pool-header-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+.requirement-pool .requirement-pool-header-actions button { display: grid; width: 40px; min-width: 40px; height: 40px; min-height: 40px; box-sizing: border-box; place-items: center; padding: 0; border: 1px solid var(--line); border-radius: 10px; color: inherit; background: var(--card); font-size: 21px; line-height: 1; }
+.requirement-refresh svg, .requirement-empty svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.requirement-empty { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 68px; color: var(--muted); font-size: 13px; }
+.requirement-pool-toolbar, .requirement-actions, .dashboard-schedule-modal-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.requirement-pool button, .dashboard-schedule-modal button { min-height: 34px; padding: 5px 9px; font-size: 12px; }
+.dashboard-session-action-panel > .dashboard-session-action-history { display: flex; width: 100%; height: 34px; min-height: 34px; align-items: center; justify-content: center; padding: 0 8px; border: 0; border-radius: 7px; color: #c8d4e2; background: #202832; font-size: 11px; font-weight: 700; }
+.dashboard-session-action-panel > .dashboard-session-action-history:hover { color: #ffffff; background: #293542; }
+:root[data-theme="light"] .dashboard-session-action-panel > .dashboard-session-action-history { color: #17211b; background: #f0f5f1; }
+:root[data-theme="light"] .dashboard-session-action-panel > .dashboard-session-action-history:hover { background: #e2eee5; }
+.requirement-list { display: grid; gap: 9px; list-style: none; margin: 12px 0 0; padding: 0; }
+.requirement-card { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+.requirement-card-heading { color: var(--muted); font-size: 12px; }
+.requirement-state { flex: none; padding: 3px 8px; border-radius: 99px; color: var(--accent); background: var(--accent-soft); font-size: 12px; }
+.requirement-state.is-failed, .requirement-state.is-unconfirmed, .requirement-reason, .dashboard-schedule-error { color: var(--danger); }
+.requirement-text { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.requirement-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.requirement-reason { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
+.requirement-attachments { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; font-size: 12px; overflow-wrap: anywhere; }
+.requirement-attachments img { display: block; width: 70px; height: 70px; border: 1px solid var(--line); border-radius: 7px; object-fit: cover; }
+.requirement-field, .dashboard-schedule-modal label { display: grid; gap: 5px; margin-top: 9px; font-size: 13px; }
+.requirement-field textarea, .requirement-field input, .dashboard-schedule-modal input { width: 100%; min-width: 0; box-sizing: border-box; font-size: 16px; }
+.requirement-keep-attachment { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
+.requirement-schedule { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.dashboard-schedule-modal h2 { margin: 0; font-size: 18px; }
+.dashboard-schedule-modal p { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.dashboard-schedule-modal .dashboard-schedule-error { color: var(--danger); }
+.schedule-time-picker { display: grid; gap: 6px; margin-top: 12px; }
+.schedule-time-picker label { margin: 2px 0 0; color: inherit; font-size: 13px; }
+.schedule-time-picker input { width: 100%; min-width: 0; box-sizing: border-box; font-size: 16px; }
+.schedule-delay-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.schedule-delay-options button { flex: 1 0 auto; min-height: 36px; }
+.schedule-delay-options button.is-selected { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.schedule-planned-time { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.dashboard-schedule-modal-actions { justify-content: flex-end; }
+.dashboard-schedule-trigger svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.dashboard-session-entry.is-archived .dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.dashboard-session-entry.is-suspended .dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 600px) { .requirement-pool { padding: 13px; } }

@@ -6,6 +6,7 @@ import { mkdirSync } from "node:fs";
 import { DatabaseSync as DatabaseSyncConstructor, type SqliteDatabase } from "./sqlite.js";
 import { WorkbenchStore } from "./workbench-store.js";
 import { SharedSpaceStore } from "./shared-space-store.js";
+import { ResetCreditStore } from "./codex-reset-credits.js";
 import { writeCodexUsageSnapshotRows } from "./codex-usage-snapshot.js";
 import { CodexUsageSnapshotWriter, type CodexUsageSnapshotWriterOptions } from "./codex-usage-snapshot-writer.js";
 import type { CodexSkillScope, CodexSkillSource, DiscoveredCodexSkill } from "./codex-skills.js";
@@ -987,6 +988,7 @@ export interface TaskPanelQuery {
 export class StateDatabase implements CodexHistoryDetailCacheStore {
   private readonly db: SqliteDatabase;
   public readonly workbench: WorkbenchStore;
+  public readonly resetCredits: ResetCreditStore;
   private sharedSpaceStore: SharedSpaceStore | null = null;
   private readonly now: () => Date;
   private readonly changeListeners = new Set<(change: DatabaseChange) => void>();
@@ -1012,6 +1014,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     this.migrateLegacyMobileApps();
     this.seedShortcutDefaults();
     this.workbench = new WorkbenchStore(this.db, () => this.now().getTime());
+    this.resetCredits = new ResetCreditStore(this.db, () => this.now().getTime());
     this.usageSnapshotWriter = filePath === ":memory:" ? null
       : new CodexUsageSnapshotWriter(realpathSync(filePath), usageSnapshotWriterOptions);
   }
@@ -4564,10 +4567,11 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
 
   public renewWebAuthSessionExpiry(sessionId: string, tokenHash: string, now: string, expiresAt: string): void {
     try {
-      this.db.prepare(`UPDATE web_auth_sessions SET expires_at = ?
+      // Renewal is best effort: never stall an authenticated read behind a writer.
+      this.withoutBusyWait(() => this.db.prepare(`UPDATE web_auth_sessions SET expires_at = ?
         WHERE session_id = ? AND token_hash = ? AND revoked_at IS NULL
           AND expires_at > ? AND expires_at < ?`)
-        .run(expiresAt, sessionId, tokenHash, now, expiresAt);
+        .run(expiresAt, sessionId, tokenHash, now, expiresAt));
     } catch (error) {
       if (!isSqliteBusyError(error)) throw error;
       // Keep the current valid expiry and retry on the next browser request.
@@ -5041,6 +5045,23 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
       SET status = ?, error = ?, completed_at = ?
       WHERE action_id = ? AND status = 'sending'`).run(status, error, this.timestamp(), actionId);
     return result.changes > 0;
+  }
+
+  /** One indexed lookup per active record. Never mix generations of a reused tmux ID. */
+  public latestTmuxSubmissions() {
+    const unknownAfter = new Date(this.now().getTime() - 10_000).toISOString();
+    return this.db.prepare(`SELECT s.tmux_session_id AS id, s.tmux_created_at AS createdAt,
+        a.created_at AS submittedAt, substr(a.content, 1, 1024) AS content,
+        CASE WHEN a.status = 'sending' AND a.created_at <= ? THEN 'unconfirmed' ELSE a.status END AS status
+      FROM tmux_sessions s
+      JOIN tmux_session_actions a ON a.rowid = (
+        SELECT t.rowid FROM tmux_session_actions t
+        WHERE t.session_record_id = s.record_id AND t.action_type = 'task_submit'
+        ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1
+      )
+      WHERE s.ended_at IS NULL AND s.suspended_at IS NULL`).all(unknownAfter) as unknown as Array<{
+        id: string; createdAt: number; submittedAt: string; content: string; status: TmuxSessionActionStatus;
+      }>;
   }
 
   public listTmuxSessionActions(query: TmuxSessionActionQuery = {}): { items: StoredTmuxSessionAction[]; total: number } {

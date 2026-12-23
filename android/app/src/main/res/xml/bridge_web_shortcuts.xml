@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="rollbackWeb" android:shortcutShortLabel="@string/rollback_web" android:icon="@mipmap/ic_launcher">
+        <intent android:action="dev.feishu.codex.bridge.ROLLBACK_WEB" android:targetPackage="dev.feishu.codex.bridge"
+            android:targetClass="dev.feishu.codex.bridge.MainActivity" />
+    </shortcut>
+</shortcuts>

@@ -11,6 +11,7 @@
 | 功能 | 用途 |
 | --- | --- |
 | Tmux Dashboard | 从手机或浏览器查看 Bridge 主机上已有的 tmux session，向选中的 Codex session 发送消息，并浏览该 session 工作目录中的文件；可用 `tmux-resurrect` + `tmux-continuum` 按 Session 保存、挂起，并在重启后通过 CLI 手动恢复。 |
+| 工作台 | 在 `/personal` 查看活跃 Tmux 会话及最近提交，切换到共享空间、App 管理，处理邮件和个人跟进。可按来源启用 Codex CLI 分析。详见[连接邮箱与使用说明](doc/personal-agent-workbench-assessment-2026-12-20.md)。 |
 | 飞书 Direct | 从飞书提交文字、图片或文件任务，查看执行状态、续问或取消任务。 |
 | Web Task Desk | 从浏览器为已登记项目创建 Codex 任务，查看运行记录、附加文件、续问和处理支持的重试/审核操作。 |
 | 远程桌面 | 使用已配对的浏览器或手机 App 连接 Bridge 主机的屏幕共享；使用前需在 Mac 上启用并配置屏幕共享。详见[远程桌面指南](doc/remote-desktop.md)。 |
@@ -81,7 +82,7 @@ feishu-codex-bridge install
 2. 在 Mac 上运行 `feishu-codex-bridge web:pair`，按命令提示完成浏览器配对。
 3. 在 iPhone Safari 打开配对时显示的 Bridge 地址，并进入 `/tmux-dashboard`。
 
-配对后也可以进入 `/demos`，从“本机 Demo”目录启动或打开本机实验页面。当前源码登记了食物拍照识别、OpenAI CLIP 食物检索、SQLite-vec 索引管理、食物实体与语义搜索四个入口；Bridge 通过固定代理目标访问，启动按钮只允许启动登记的本机脚本，不接受浏览器传入的任意命令。登记入口不代表对应 Demo 已安装或可访问。
+配对后也可以进入 `/demos`，从“本机 Demo”目录启动或打开本机实验页面。页面通过 `/api/local-demos` 获取入口配置；当前登记了食物拍照识别、OpenAI CLIP 食物检索、SQLite-vec 索引管理、食物实体与语义搜索、AI Infra 学习台五个入口。Bridge 通过固定代理目标访问，启动按钮只允许启动登记的本机脚本，不接受浏览器传入的任意命令。登记入口不代表对应 Demo 已安装或可访问；AI Infra 入口默认查找同级 `ai-infra-learning-app` checkout，也可通过 `FEISHU_CODEX_AI_INFRA_ROOT` 指定路径。
 配对后进入“系统管理 → 上传下载”（`/system-management/uploads`），可上传本地文件或切换到“链接下载”预览与下载链接；旧 `/link-tools` 地址会跳转到链接下载标签。链接只处理 `http://` 和 `https://`，预览限制为图片、PDF 和文本类内容；HTML 以安全文本显示，不执行远程脚本。下载由 Mac 保存到 `~/Downloads`，优先使用 `codex.env.HTTP_PROXY/HTTPS_PROXY`，未配置时沿用 Bridge 进程的网络环境。
 
 文件上传使用可恢复的分块流：浏览器和 Composer 默认使用最多 3 个并发的 8 MiB 分片，服务端分别写入临时分片并在完成时按序合并；旧客户端仍可使用单 offset 分块协议。客户端会重试已提交但响应丢失的分片，并在完成接口超时后查询结果。Composer 会显示读取、上传、分块确认和保存阶段，上传失败会保留草稿并给出错误；这条链路不使用单请求 35 MiB 缓冲。

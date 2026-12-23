@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { SqliteDatabase } from "./sqlite.js";
+import { RequirementsStore } from "./requirements-pool.js";
 
 export type WorkbenchTarget =
   | { kind: "task"; id: string; source?: "desk" | "direct" | "aamp" }
@@ -489,6 +490,7 @@ export function workbenchTargetRoute(target: WorkbenchTarget): string {
 }
 
 export class WorkbenchStore {
+  public readonly requirements: RequirementsStore;
   private readonly db: SqliteDatabase;
   private readonly now: () => number;
   private readonly legacyAutomationRunStatus: boolean;
@@ -497,6 +499,7 @@ export class WorkbenchStore {
     this.db = db;
     this.now = now;
     this.db.exec(SCHEMA);
+    this.requirements = new RequirementsStore(this.db, this.now);
     const timestamp = this.timestamp();
     this.legacyAutomationRunStatus = migrateWorkbenchSchema(this.db, timestamp);
     this.db.exec(INDEX_SCHEMA);

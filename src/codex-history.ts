@@ -194,6 +194,7 @@ export interface CodexHistoryUsageAccount {
     tokenUsage?: string;
   };
   stale?: {
+    quota?: boolean;
     tokenUsage?: boolean;
   };
 }
@@ -867,6 +868,30 @@ export class CodexHistoryService {
       tokenUsageUpdatedAt: snapshot.capturedAt,
       ...(stale ? { stale: { tokenUsage: true } } : {}),
     };
+  }
+
+  /** Recheck the current account and card details before an authorized action. */
+  public async readResetCreditState(homeId: string): Promise<{
+    accountKey: string;
+    identityVerified: boolean;
+    quota: NonNullable<CodexHistoryUsageAccount["quota"]>;
+  }> {
+    const home = this.resolveHomes().find((candidate) => candidate.id === homeId);
+    if (!home || !home.available) throw new Error("Codex home 不可用。");
+    const client = this.createClient(home);
+    try {
+      if (!client.readAccountIdentity || !client.readAccountRateLimits) {
+        throw new Error("Codex app-server 不支持读取账户和重置卡。");
+      }
+      const [identity, limits] = await Promise.all([client.readAccountIdentity(), client.readAccountRateLimits()]);
+      const email = identity.email?.trim().toLocaleLowerCase("en-US");
+      if (identity.type !== "chatgpt") throw new Error("当前 Codex 账户不是 ChatGPT 账户。");
+      const identityVerified = Boolean(email);
+      const accountKey = createHash("sha256").update(`${identity.type}:${email || `home:${home.id}`}`).digest("hex");
+      return { accountKey, identityVerified, quota: publicQuotaResponse(limits) };
+    } finally {
+      await client.close().catch(() => undefined);
+    }
   }
 
   public async consumeResetCredit(
