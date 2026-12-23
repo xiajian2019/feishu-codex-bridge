@@ -14,6 +14,11 @@ try {
       await main(args);
       break;
     }
+    case "--personal-mail": {
+      const { mailWorker } = await import("../dist/personal-mail.js");
+      await mailWorker();
+      break;
+    }
     case "--bridge-worker": {
       const { runWorkerCli } = await import("../dist/codex-worker.js");
       await runWorkerCli(args);

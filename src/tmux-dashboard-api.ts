@@ -1047,6 +1047,25 @@ export class TmuxDashboardApi {
       }
       return;
     }
+    if (request.method === "GET" && apiPath === "/recent-sessions") {
+      try {
+        const live = await this.listLiveSessions();
+        if (!isConnectionAuthorized()) {
+          sendJson(response, 401, { error: "设备授权已失效。" });
+          return;
+        }
+        const latest = new Map(this.db.latestTmuxSubmissions().map(row => [row.id + ":" + row.createdAt, row]));
+        const sessions = live.map(({ id, name, createdAt }) => {
+          const last = latest.get(id + ":" + createdAt);
+          return { id, name, createdAt, submission: last ? {
+            text: submissionPreview(last.content), at: last.submittedAt, status: last.status,
+          } : null };
+        }).sort((a, b) => (b.submission?.at ?? "").localeCompare(a.submission?.at ?? "")
+          || b.createdAt - a.createdAt || a.name.localeCompare(b.name));
+        sendJson(response, 200, { total: sessions.length, sessions: sessions.slice(0, 4) });
+      } catch (error) { sendDashboardError(response, error); }
+      return;
+    }
     if (request.method === "GET" && apiPath === "/sessions/suspended") {
       const sessions = this.db.listTmuxSessionsForDashboard()
         .filter((session) => session.suspended_at !== null && session.ended_at === null)
@@ -3468,6 +3487,15 @@ function normalizeComposerContentType(value: unknown): string {
   const raw = typeof value === "string" ? value.split(";", 1)[0]!.trim().toLowerCase() : "";
   return /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(raw)
     ? raw : "application/octet-stream";
+}
+
+/** Composer appends attachment instructions and local paths. Keep both out of the overview. */
+function submissionPreview(content: string): string {
+  const text = content.split(/(?:请打开并查看我附上的图片|请读取我附上的文件)，再结合上面的文字处理：|<(?:image|file) name=/, 1)[0]!
+    .replace(/\s+/g, " ").trim();
+  if (!text) return content.trim() ? "提交了附件" : "暂无文字";
+  const chars = Array.from(text);
+  return chars.length > 140 ? chars.slice(0, 140).join("") + "…" : text;
 }
 
 function buildComposerPrompt(

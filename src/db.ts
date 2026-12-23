@@ -5047,6 +5047,23 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     return result.changes > 0;
   }
 
+  /** One indexed lookup per active record. Never mix generations of a reused tmux ID. */
+  public latestTmuxSubmissions() {
+    const unknownAfter = new Date(this.now().getTime() - 10_000).toISOString();
+    return this.db.prepare(`SELECT s.tmux_session_id AS id, s.tmux_created_at AS createdAt,
+        a.created_at AS submittedAt, substr(a.content, 1, 1024) AS content,
+        CASE WHEN a.status = 'sending' AND a.created_at <= ? THEN 'unconfirmed' ELSE a.status END AS status
+      FROM tmux_sessions s
+      JOIN tmux_session_actions a ON a.rowid = (
+        SELECT t.rowid FROM tmux_session_actions t
+        WHERE t.session_record_id = s.record_id AND t.action_type = 'task_submit'
+        ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1
+      )
+      WHERE s.ended_at IS NULL AND s.suspended_at IS NULL`).all(unknownAfter) as unknown as Array<{
+        id: string; createdAt: number; submittedAt: string; content: string; status: TmuxSessionActionStatus;
+      }>;
+  }
+
   public listTmuxSessionActions(query: TmuxSessionActionQuery = {}): { items: StoredTmuxSessionAction[]; total: number } {
     const clauses: string[] = [];
     const params: Array<string> = [];

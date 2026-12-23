@@ -1,19 +1,29 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactElement, type ReactNode, type SetStateAction } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { NavLink, useLocation, useNavigate } from "react-router";
+import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { getBridgeOrigin, isMobileApp, openMobileConnectionSettings, scanMobilePairingQr } from "./mobile-runtime.js";
 import { parseComposerTransferQrPayload } from "./composer-transfer-link.js";
 
 
 const PAGES = [
   { to: "/tmux-dashboard", label: "Tmux", end: false },
-  { to: "/shared-space", label: "共享空间", end: true },
-  { to: "/system-management/apps", label: "App 管理", end: true },
+  { to: "/personal", label: "工作台", end: true },
   { to: "/demos", label: "Demo", end: true },
   { to: "/codex-history", label: "Codex 历史", end: true },
 ] as const;
 
+const PERSONAL_TOOLS = [
+  { to: "/shared-space", label: "共享空间" },
+  { to: "/system-management/apps", label: "App 管理" },
+] as const;
+
 const SYSTEM_NAVIGATION_GROUPS = [
+  {
+    id: "personal",
+    label: "工作台",
+    column: "left",
+    pages: PERSONAL_TOOLS,
+  },
   {
     id: "operations",
     label: "运行与数据",
@@ -102,10 +112,9 @@ export function WebNavigation(): ReactElement {
   const mounted = useRef(false);
   const locationKey = useRef(location.key);
   locationKey.current = location.key;
-  const pages = PAGES;
+  const inPersonal = PERSONAL_TOOLS.some(({ to }) => location.pathname === to || location.pathname.startsWith(to + "/"));
   const standaloneToolRoute = location.pathname === "/system-management/app-tools" || location.pathname === "/composer-transfer";
-  const appManagementRoute = location.pathname === "/system-management/apps" || location.pathname.startsWith("/system-management/apps/");
-  const systemActive = !standaloneToolRoute && !appManagementRoute && (location.pathname.startsWith("/system-management") || location.pathname === "/pair-admin"
+  const systemActive = !standaloneToolRoute && !inPersonal && (location.pathname.startsWith("/system-management") || location.pathname === "/pair-admin"
     || location.pathname === "/remote-desktop" || location.pathname === "/tasks" || location.pathname.startsWith("/tasks/")
     || (isMobileApp() && ["/mobile-inbox", "/mobile-shares", "/nearby-transfer"].includes(location.pathname)));
   const [systemOpen, setSystemOpen] = useState(false);
@@ -293,7 +302,9 @@ export function WebNavigation(): ReactElement {
           title={collapsed ? "展开顶部菜单" : "收起顶部菜单"}
         ><span aria-hidden="true">☰</span></button>
         <div id="web-navigation-menu" className="web-navigation-menu" hidden={collapsed}>
-          {pages.map((page) => (
+          {PAGES.map((page) => page.to === "/personal" && inPersonal ? (
+            <Link key={page.to} to={page.to} aria-current="page" onClick={closePopovers}>{page.label}</Link>
+          ) : (
             <NavLink key={page.to} to={page.to} end={page.end} onClick={closePopovers}>
               {page.label}
             </NavLink>

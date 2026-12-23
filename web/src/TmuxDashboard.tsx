@@ -397,7 +397,10 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   resolvedThemeRef.current = resolvedTheme;
   const { collapsed: navigationCollapsed, setCollapsed: setNavigationCollapsed } = useSystemNavigation();
   const initialRouteParams = new URLSearchParams(window.location.search);
-  const initialSelectedId = initialRouteParams.get("session");
+  const target = (location.state as { personalSession?: { id: string; createdAt: number } } | null)?.personalSession;
+  const personalSession = active && target && target.id === initialRouteParams.get("session") && Number.isSafeInteger(target.createdAt)
+    ? target : null;
+  const initialSelectedId = personalSession ? null : initialRouteParams.get("session");
   const shouldRestoreSessionDetail = Boolean(initialSelectedId) && initialRouteParams.get("view") !== "sessions";
   const [isMobile, setIsMobile] = useState(compactMobileViewport);
   const [projects, setProjects] = useState<ProjectOption[]>([]);
@@ -502,12 +505,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const sessionListRef = useRef<HTMLDivElement | null>(null);
   const createdSessionToRevealRef = useRef<string | null>(null);
   const sessionsLoadSequenceRef = useRef(0);
-  const sessionsRequestRef = useRef<{ controller: AbortController; promise: Promise<boolean> } | null>(null);
+  const sessionsRequestRef = useRef<{ controller: AbortController; promise: Promise<TmuxSession[] | null> } | null>(null);
   const sessionsLastLoadedAtRef = useRef(0);
   const sessionsVisibilityRef = useRef(document.visibilityState);
   const sessionApiResponseRef = useRef("");
   const sessionApiStatusRef = useRef<number | null>(null);
   const restoreSessionDetailRef = useRef(shouldRestoreSessionDetail);
+  const handledPersonalLocation = useRef<string | null>(null);
   const codexUsageRequestSequenceRef = useRef(0);
   const codexUsageAbortRef = useRef<AbortController | null>(null);
   const codexUsageCacheRef = useRef(new Map<string, { at: number; account: CodexUsageAccount }>());
@@ -546,7 +550,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   useEffect(() => { setOpenToolbarMenu(null); }, [selectedId]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || personalSession) return;
     const params = new URLSearchParams(location.search);
     if (selectedId) {
       params.set("session", selectedId);
@@ -560,7 +564,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     const search = query ? `?${query}` : "";
     if (search === location.search) return;
     navigate({ pathname: location.pathname, search, hash: location.hash }, { replace: true, state: location.state });
-  }, [active, isMobile, location.hash, location.pathname, location.search, location.state, mobileView, navigate, selectedId]);
+  }, [active, isMobile, location.hash, location.pathname, location.search, location.state, mobileView, navigate, personalSession, selectedId]);
 
   useEffect(() => {
     const state = location.state as { sessionFileForward?: unknown } | null;
@@ -593,12 +597,12 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     sessionsRequestRef.current = null;
   }, []);
 
-  const loadSessions = useCallback((force = false): Promise<boolean> => {
+  const loadSessions = useCallback((force = false): Promise<TmuxSession[] | null> => {
     if (force) cancelSessionsRequest();
     if (sessionsRequestRef.current) return sessionsRequestRef.current.promise;
     const controller = new AbortController();
     const requestSequence = ++sessionsLoadSequenceRef.current;
-    const promise = (async (): Promise<boolean> => {
+    const promise = (async (): Promise<TmuxSession[] | null> => {
       try {
         // Account discovery is loaded separately and cannot hold up the session list.
         const { status, rawResponse } = await requestTmuxSessions(API_ROOT + "/sessions?includeHomes=0", {
@@ -607,7 +611,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             ...details, visibility: document.visibilityState, online: navigator.onLine,
           }),
         });
-        if (controller.signal.aborted || requestSequence !== sessionsLoadSequenceRef.current) return false;
+        if (controller.signal.aborted || requestSequence !== sessionsLoadSequenceRef.current) return null;
         sessionApiResponseRef.current = rawResponse;
         sessionApiStatusRef.current = status;
         let result: { sessions?: unknown[]; error?: string };
@@ -624,12 +628,12 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         setBackendStatus("online");
         setError(null);
         setSelectedId((current) => current && sessionList.some((session) => session.id === current && !session.endedAt && !session.suspendedAt) ? current : null);
-        return true;
+        return sessionList;
       } catch (loadError) {
-        if (requestSequence !== sessionsLoadSequenceRef.current || controller.signal.aborted) return false;
+        if (requestSequence !== sessionsLoadSequenceRef.current || controller.signal.aborted) return null;
         setBackendStatus("offline");
         setError(loadError instanceof Error ? loadError.message : "Could not load tmux sessions.");
-        return false;
+        return null;
       } finally {
         if (sessionsRequestRef.current?.controller === controller) sessionsRequestRef.current = null;
       }
@@ -1001,9 +1005,9 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     };
   }, [loadCurrentCodexUsage, selectedCodexHomeId, selectedSession?.id, terminalEverAttached, terminalStatus, terminalVisible]);
 
-  const selectSession = (sessionId: string): void => {
-    const session = sessions.find((candidate) => candidate.id === sessionId);
-    if (!session || session.endedAt || session.suspendedAt) return;
+  const openSession = useCallback((session: TmuxSession): void => {
+    const sessionId = session.id;
+    if (session.endedAt || session.suspendedAt) return;
     cancelSessionsRequest();
     restoreSessionDetailRef.current = false;
     if (sessionId !== selectedId) {
@@ -1018,7 +1022,37 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
       setMobileView("terminal");
     }
     void recordSessionOpen(session);
+  }, [cancelSessionsRequest, isMobile, recordSessionOpen, selectedId, setNavigationCollapsed]);
+
+  const selectSession = (sessionId: string): void => {
+    const session = sessions.find(candidate => candidate.id === sessionId);
+    if (session) openSession(session);
   };
+
+  // The dashboard remains mounted behind other pages. Only consume an explicit
+  // workbench selection after a live list confirms the original Session identity.
+  useEffect(() => {
+    if (!personalSession || handledPersonalLocation.current === location.key) return;
+    let current = true;
+    setSessionInspector(null);
+    setTerminalInputEnabled(false);
+    void loadSessions().then(list => {
+      if (!current || handledPersonalLocation.current === location.key) return;
+      handledPersonalLocation.current = location.key;
+      const match = list?.find(s => s.id === personalSession.id && s.createdAt === personalSession.createdAt
+        && !s.endedAt && !s.suspendedAt);
+      if (match) openSession(match);
+      else {
+        setSelectedId(null);
+        setMobileView("sessions");
+        setNavigationCollapsed(false);
+        if (list) setError("该 Session 已结束或重建，请重新选择。");
+      }
+      navigate(match ? "/tmux-dashboard?session=" + encodeURIComponent(match.id) : "/tmux-dashboard",
+        { replace: true, state: null });
+    });
+    return () => { current = false; };
+  }, [loadSessions, location.key, navigate, openSession, personalSession, setNavigationCollapsed]);
 
   const showSessionsOnMobile = (): void => {
     restoreSessionDetailRef.current = false;

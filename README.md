@@ -11,6 +11,7 @@
 | 功能 | 用途 |
 | --- | --- |
 | Tmux Dashboard | 从手机或浏览器查看 Bridge 主机上已有的 tmux session，向选中的 Codex session 发送消息，并浏览该 session 工作目录中的文件；可用 `tmux-resurrect` + `tmux-continuum` 按 Session 保存、挂起，并在重启后通过 CLI 手动恢复。 |
+| 工作台 | 在 `/personal` 查看活跃 Tmux 会话及最近提交，切换到共享空间、App 管理，处理邮件和个人跟进。可按来源启用 Codex CLI 分析。详见[连接邮箱与使用说明](doc/personal-agent-workbench-assessment-2026-12-20.md)。 |
 | 飞书 Direct | 从飞书提交文字、图片或文件任务，查看执行状态、续问或取消任务。 |
 | Web Task Desk | 从浏览器为已登记项目创建 Codex 任务，查看运行记录、附加文件、续问和处理支持的重试/审核操作。 |
 | 远程桌面 | 使用已配对的浏览器或手机 App 连接 Bridge 主机的屏幕共享；使用前需在 Mac 上启用并配置屏幕共享。详见[远程桌面指南](doc/remote-desktop.md)。 |

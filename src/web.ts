@@ -8,6 +8,9 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import type { Duplex } from "node:stream";
 
 import { StateDatabase } from "./db.js";
+import { DeskError, PersonalService, personalPath } from "./personal-service.js";
+import { personalAgent } from "./personal-codex.js";
+import { mailConnector } from "./personal-connector.js";
 import { SharedSpaceHub, SHARED_SPACE_CHUNK_BYTES, sharedSpaceIceServers, validSharedSpaceId } from "./shared-space-hub.js";
 import { SharedSpaceError } from "./shared-space-store.js";
 import { MobileIosOta } from "./mobile-ios-ota.js";
@@ -242,6 +245,7 @@ class TaskFileRequestError extends Error {
 export interface DashboardServerOptions {
   db: StateDatabase;
   databasePath?: string;
+  personal?: PersonalService;
   /** Optional isolated shared-space attachment directory, primarily for tests. */
   sharedSpaceDirectory?: string;
   backupRoot?: string;
@@ -300,6 +304,7 @@ export class DashboardServer {
   private readonly downloadUploads: DownloadUploadsService;
   private readonly jjTools: JjToolsService;
   private readonly workbench: WorkbenchService;
+  private personal: PersonalService | undefined;
   private readonly resetCredits: ResetCreditService;
   private readonly eventClients = new Map<ServerResponse, () => boolean>();
   private readonly mobileStreamTickets = new MobileStreamTickets();
@@ -397,6 +402,10 @@ export class DashboardServer {
         this.authorizationCheckTimer = setInterval(() => this.revalidateConnections(), 1_000);
         this.authorizationCheckTimer.unref?.();
         this.workbench.start();
+        const path = this.options.databasePath;
+        if (this.options.personal || (path && existsSync(path) && existsSync(personalPath(path)))) {
+          try { this.personalDesk(); } catch { this.options.logger?.warn("工作台暂不可用。"); }
+        }
         this.resetCredits.start();
         const address = server.address();
         const port = typeof address === "object" && address ? address.port : this.options.port;
@@ -414,6 +423,8 @@ export class DashboardServer {
     this.unsubscribeFromAuth = null;
     if (this.authorizationCheckTimer) clearInterval(this.authorizationCheckTimer);
     this.authorizationCheckTimer = null;
+    await this.personal?.close();
+    this.personal = undefined;
     await this.resetCredits.stop();
     await this.workbench.stop();
     for (const client of this.eventClients.keys()) client.end();
@@ -863,6 +874,15 @@ export class DashboardServer {
         const message = error instanceof Error ? error.message : "TestFlight 操作失败。";
         sendJson(response, /正在进行中|等待内部群组|已有/.test(message) ? 409 : 400, { error: message });
       }
+      return;
+    }
+    if (url.pathname === "/api/personal" || (url.pathname === "/api/personal/due" && request.method === "GET")) {
+      if (request.method !== "GET" && request.method !== "POST") {
+        sendJson(response, 405, { error: "不支持的请求方式。" });
+        return;
+      }
+      if (mutating && !this.requireActionAuthorization(request, response)) return;
+      await this.handlePersonal(request, response, url);
       return;
     }
     if (url.pathname === "/api/workbench" || url.pathname.startsWith("/api/workbench/")) {
@@ -1782,6 +1802,51 @@ export class DashboardServer {
     }
     sendJson(response, 401, { error: "pairing required" });
     return false;
+  }
+
+  private personalDesk(): PersonalService {
+    if (!this.personal) {
+      const path = this.options.databasePath;
+      if (!path && !this.options.personal) throw new DeskError("缺少工作台存储目录。", 503);
+      this.personal = this.options.personal ?? new PersonalService(personalPath(path!), mailConnector,
+        personalAgent(() => this.options.codexHistory?.listHomes() ?? [], this.options.linkToolProxy));
+      this.personal.start();
+    }
+    return this.personal;
+  }
+
+  private async handlePersonal(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+    response.setHeader("Cache-Control", "no-store");
+    try {
+      let device = this.auth.currentDeviceId(request);
+      const authorized = this.auth.connectionAuthorization(request);
+      // Local pairing bypass cannot give every browser on the Mac the same mail grant.
+      if (!device && this.auth.isLocalRequest(request) && authorized()) {
+        const saved = request.headers.cookie?.match(/(?:^|;\s*)bridge_personal=([a-f0-9-]{36})(?:;|$)/)?.[1];
+        const token = saved || randomUUID();
+        if (!saved) response.appendHeader("Set-Cookie", "bridge_personal=" + token + "; Path=/api/personal; HttpOnly; SameSite=Strict; Max-Age=31536000");
+        device = "local-" + createHash("sha256").update(token).digest("hex");
+      }
+      if (!device || !authorized()) throw new DeskError("请重新配对设备。", 401);
+      const ctx = { device, authorized, devices: (this.auth.listDevices(request) ?? []).filter(d => !d.current)
+        .map(d => ({ id: d.sessionId, label: d.deviceName })) };
+      const service = this.personalDesk();
+      if (url.pathname === "/api/personal/due") {
+        sendJson(response, 200, { due: service.reminders(ctx) });
+        return;
+      }
+      const result = request.method === "GET" ? service.view(ctx, url.searchParams.get("includeTasks") === "0" ? [] : this.options.db.queryTasks({
+        states: ["WAITING_REVIEW", "FAILED", "RUNNING", "BLOCKED_CONFIG"], limit: 6,
+      }).items.map(t => ({
+        id: t.task_guid, project: t.project_key, state: t.state, updated: t.updated_at,
+        title: (parseTaskInput(t.input_text)?.summary || t.project_key).slice(0, 160),
+      }))) : await service.request(ctx, await readJsonBody(request));
+      if (!authorized()) throw new DeskError("设备授权已失效。", 401);
+      sendJson(response, 200, result);
+    } catch (error) {
+      sendJson(response, error instanceof DeskError ? error.status : 400,
+        { error: error instanceof DeskError ? error.message : "工作台操作失败，请检查连接或授权。" });
+    }
   }
 
   private listTasks(url: URL, response: ServerResponse): void {
@@ -4294,6 +4359,7 @@ function isSpaRoute(pathname: string): boolean {
     || pathname === "/tasks"
     || pathname === "/requirements"
     || pathname === "/composer-transfer"
+    || pathname === "/personal"
     || pathname === "/shared-space"
     || /^\/tasks\/(?:desk|direct|aamp)\/[^/]+$/.test(pathname)
     || pathname === "/codex-history"
