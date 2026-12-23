@@ -8,6 +8,34 @@ function splitLineNumber(input: string): PreviewTarget {
   return suffix ? { path: input.slice(0, suffix.index), lineNumber: Number(suffix[1] || suffix[2]) } : { path: input };
 }
 
+const OPENING_BRACKET: Record<string, string> = {
+  ")": "(", "）": "（", "]": "[", "】": "【", "］": "［", "}": "{", "｝": "｛", "》": "《", "」": "「", "』": "『",
+};
+
+function trimFileSelection(value: string): string {
+  while (value) {
+    const last = value.at(-1)!;
+    const sentenceEnd = last === "." && !value.endsWith("..") && !value.endsWith("/.");
+    if (sentenceEnd || /[。，、；,;!！?？]/.test(last)) {
+      value = value.slice(0, -1).trimEnd();
+      continue;
+    }
+    const open = OPENING_BRACKET[last];
+    if (!open) break;
+    // Strip a stray closer or a pair surrounding the entire selection.
+    // A matching opener inside the filename belongs to it, e.g. src/draft(2).
+    let depth = 1;
+    let i = value.length - 2;
+    for (; i >= 0; i--) {
+      if (value[i] === last) depth++;
+      if (value[i] === open && --depth === 0) break;
+    }
+    if (i > 0) break;
+    value = value.slice(i === 0 ? 1 : 0, -1).trim();
+  }
+  return value.replace(/^([\x60"'])(.+)\1$/, "$2").trim();
+}
+
 /** Interpret only the selected text, never submit terminal output to search for files. */
 export function selectionAction(text: string): SelectionAction | null {
   const input = text.trim().replace(/^([\x60"'])(.+)\1$/, "$2");
@@ -16,7 +44,8 @@ export function selectionAction(text: string): SelectionAction | null {
     try { return { type: "link", url: new URL(input).href }; }
     catch { return null; }
   }
-  const target = splitLineNumber(input.replace(/[。，、；,;!！?？]+$/, ""));
+  const target = splitLineNumber(trimFileSelection(input));
+  if (target.lineNumber !== undefined) target.path = trimFileSelection(target.path.trimEnd());
   const path = target.path;
   if (!path || path.startsWith("//") || path.endsWith("/") || path.split("/").includes("..")
     || /[<>|*?"\x60\\]/.test(path) || /^[a-z][a-z\d+.-]*:/i.test(path) || path.startsWith("~/")) return null;

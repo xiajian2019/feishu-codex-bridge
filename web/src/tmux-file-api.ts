@@ -1,4 +1,5 @@
 import { getActionToken } from "./api.js";
+import { BridgeResponseError, readBridgeJson } from "./bridge-json.js";
 import { getLocalDraftScope } from "./local-draft-scope.js";
 import { copyMobileImage, copyMobileText, getBridgeOrigin, isMobileApp } from "./mobile-runtime.js";
 
@@ -146,19 +147,20 @@ export async function loadPreview(scope: PreviewScope, path: string, signal: Abo
   }
   const token = await getActionToken(signal);
   checkScope();
+  if (!imageOnly) console.info("[tmux-file-preview] request", { sessionId: scope.sessionId });
   const response = await fetch(endpoint, {
     method: "POST", signal,
     headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token, "X-Bridge-Session-Created-At": String(scope.createdAt) },
     body: JSON.stringify({ path, expectedRoot: scope.root, imageOnly }),
   });
-  if (response.status === 404) throw new Error("文件或 Session 不存在，请检查路径和 Bridge 服务版本。");
-  if (!response.ok) throw new Error(await responseError(response));
-  const file = await response.json() as PreviewFile;
+  if (response.status === 404) throw new BridgeResponseError("文件或 Session 不存在，请检查路径和 Bridge 服务版本。", 404);
+  if (!response.ok) throw new BridgeResponseError(await responseError(response), response.status);
+  const file = await readBridgeJson<PreviewFile>(response);
   checkScope();
   if (!file.downloadUrl?.startsWith(endpoint + "/") || (imageOnly && file.type !== "image")) throw new Error("无效的文件预览响应。");
   if (file.type === "image" || (file.type === "pdf" && isMobileApp())) {
     const media = await fetch(file.downloadUrl, { signal });
-    if (!media.ok) throw new Error(await responseError(media));
+    if (!media.ok) throw new BridgeResponseError(await responseError(media), media.status);
     const blob = await media.blob();
     checkScope();
     file.blob = blob.slice(0, blob.size, file.mimeType);

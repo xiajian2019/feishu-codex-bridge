@@ -9,6 +9,7 @@ import { requestTmuxSessions } from "./tmux-session-request.js";
 import { isDebugLogCaptureActive, logDebugDiagnostic } from "./debug-log-capture.js";
 
 import { bindMobileTerminalTouch, downloadTerminalScrollDiagnostics, type TerminalSelectionDisplay } from "./terminal-touch.js";
+import { TmuxFilePreview } from "./TmuxFilePreview.js";
 import type { PreviewTarget } from "./tmux-preview-path.js";
 import { openTerminalUrl, registerTerminalLinkProvider } from "./terminal-links.js";
 import type { SessionFileForwardRequest, TerminalShortcut } from "./TmuxMessageComposer.js";
@@ -50,7 +51,6 @@ import { TmuxShellTerminalSheet } from "./TmuxShellTerminal.js";
 import { createScheduledRequirement, type RequirementAttachment } from "./workbench-api.js";
 
 const RequirementPool = lazy(() => import("./RequirementPool.js").then((module) => ({ default: module.RequirementPool })));
-const TmuxFilePreview = lazy(() => import("./TmuxFilePreview.js").then(module => ({ default: module.TmuxFilePreview })));
 const TmuxMessageComposer = lazy(() => import("./TmuxMessageComposer.js").then((module) => ({ default: module.TmuxMessageComposer })));
 const TmuxHistoryInspector = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
 const TmuxGitChangesInspector = lazy(() => import("./TmuxGitChanges.js").then((module) => ({ default: module.TmuxGitChanges })));
@@ -2500,9 +2500,12 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                 onMouseDown={(event) => event.preventDefault()}>
                 <button type="button" onClick={() => void copyTerminalSelection()} title="复制选中文字">复制</button>
                 {action?.type === "file" ? (
-                  <button type="button" title={action.target.path} onClick={() => setFilePreview({
-                    sessionId: selectedSession.id, createdAt: selectedSession.createdAt, target: action.target,
-                  })}>预览文件</button>
+                  <button type="button" title={action.target.path} onClick={() => {
+                    console.info("[tmux-file-preview] click", {
+                      sessionId: selectedSession.id, history: terminalHistoryActive, hasLine: !!action.target.lineNumber,
+                    });
+                    setFilePreview({ sessionId: selectedSession.id, createdAt: selectedSession.createdAt, target: action.target });
+                  }}>预览文件</button>
                 ) : action?.type === "link" ? (
                   <button type="button" onClick={() => openTerminalUrl(action.url)}>打开链接</button>
                 ) : null}
@@ -2519,10 +2522,8 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             )}
           </div>
           {active && terminalVisible && filePreview && filePreview.sessionId === selectedSession?.id && filePreview.createdAt === selectedSession.createdAt ? (
-            <Suspense fallback={null}>
-              <TmuxFilePreview sessionId={selectedSession.id} createdAt={selectedSession.createdAt}
-                initial={filePreview.target} onClose={() => setFilePreview(null)} />
-            </Suspense>
+            <TmuxFilePreview sessionId={selectedSession.id} createdAt={selectedSession.createdAt}
+              initial={filePreview.target} onClose={() => setFilePreview(null)} />
           ) : null}
           {terminalVisible ? <Suspense fallback={null}><TmuxMessageComposer
             key={selectedSession?.id ?? "no-session"}

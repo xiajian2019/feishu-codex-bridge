@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import type { Components } from "react-markdown";
 import { BridgeImage } from "./BridgeMedia.js";
+import { BridgeResponseError } from "./bridge-json.js";
 import { isBridgeApiPath } from "./mobile-connection.js";
-import { CodeTextViewer } from "./CodeTextViewer.js";
 import { downloadBridgeFile, isMobileApp, openBridgeExternal, shareBridgeFileToApps } from "./mobile-runtime.js";
 import { LOCAL_DRAFT_SCOPE_WILL_CHANGE_EVENT } from "./local-draft-scope.js";
 import { copyImageToClipboard, copyTextToClipboard, formatFileSize, loadPreview, responseError, shareFileType,
@@ -13,6 +12,27 @@ import { copyImageToClipboard, copyTextToClipboard, formatFileSize, loadPreview,
 import { previewLink, type PreviewTarget } from "./tmux-preview-path.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import "./tmux-file-preview.css";
+
+// The dialog and its request must not wait for Markdown or CodeMirror to download.
+const loadingRenderer = <div className="tmux-files-message tmux-files-preview-feedback" role="status">正在加载预览组件…</div>;
+
+function rendererUnavailable(renderer: string) {
+  console.warn("[tmux-file-preview] renderer load failed", { renderer });
+  return { default: () => (
+    <div className="tmux-files-message tmux-files-preview-feedback is-error" role="alert">
+      预览组件加载失败，请刷新页面重试。也可复制全文或下载文件。
+    </div>
+  ) };
+}
+
+const CodeTextViewer = lazy<typeof import("./CodeTextViewer.js").CodeTextViewer>(() => import("./CodeTextViewer.js")
+  .then(module => ({ default: module.CodeTextViewer }))
+  .catch(() => rendererUnavailable("code")));
+const MarkdownText = lazy(() => Promise.all([import("react-markdown"), import("remark-gfm")])
+  .then(([{ default: Markdown }, { default: gfm }]) => ({
+    default: ({ components, text }: { components: Components; text?: string }) =>
+      <Markdown components={components} remarkPlugins={[gfm]}>{text}</Markdown>,
+  })).catch(() => rendererUnavailable("markdown")));
 
 type SessionFileAction = "view" | "download" | "copy" | "forward";
 export type ForwardTarget = { path: string; name: string; downloadUrl: string };
@@ -196,7 +216,9 @@ function MarkdownReader({ file, scope, onOpen, onError }: {
   }), [file, scope, onOpen, onError]);
   return (
     <article className="tmux-files-markdown codex-assistant-markdown" tabIndex={0}>
-      <ReactMarkdown components={components} remarkPlugins={[remarkGfm]}>{file.content}</ReactMarkdown>
+      <Suspense fallback={loadingRenderer}>
+        <MarkdownText components={components} text={file.content} />
+      </Suspense>
     </article>
   );
 }
@@ -249,7 +271,12 @@ export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }
       setZoom(1);
       setOpened({ target, file: result });
     } catch (failure) {
-      if (!next.signal.aborted) setError(failure instanceof Error ? failure.message : "无法加载预览。");
+      if (next.signal.aborted) return;
+      console.warn("[tmux-file-preview] load failed", {
+        sessionId, operation, error: failure instanceof Error ? failure.name : "unknown",
+        status: failure instanceof BridgeResponseError ? failure.status : undefined,
+      });
+      setError(failure instanceof Error ? failure.message : "无法加载预览。");
     } finally {
       if (!next.signal.aborted) setBusy(false);
     }
@@ -368,7 +395,9 @@ export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }
         ) : file?.type === "binary" ? (
           <p className="tmux-preview-unavailable">{file.tooLarge ? "文本预览上限为 2 MiB。" : "该文件暂不支持内嵌预览。"}可下载或分享后查看。</p>
         ) : file ? (
-          <CodeTextViewer searchRef={search} fileName={file.name} text={(!source && formatted !== null ? formatted : file.content) ?? ""} lineNumber={opened?.target.lineNumber} />
+          <Suspense fallback={loadingRenderer}>
+            <CodeTextViewer searchRef={search} fileName={file.name} text={(!source && formatted !== null ? formatted : file.content) ?? ""} lineNumber={opened?.target.lineNumber} />
+          </Suspense>
         ) : null}
       </div>
       {forward && file ? <FileForwardDialog sessionId={sessionId}

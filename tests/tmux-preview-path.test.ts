@@ -26,6 +26,32 @@ describe("terminal selection menu", () => {
     }
   });
 
+  it("trims over-selected whitespace, closing brackets and punctuation before reading a line suffix", () => {
+    for (const text of ["  README.md ）  ", "README.md).", "README.md)】。", "（ README.md ）", "[README.md]", " 'README.md'）， "]) {
+      expect(selectionAction(text)).toEqual({ type: "file", target: { path: "README.md" } });
+    }
+    for (const text of ["src/example.ts:2  ）。  ", "(src/example.ts:2:8)", "【src/example.ts#L2-L8】", "src/example.ts:2 ) 】 ，", "[src/example.ts] :2）"]) {
+      expect(selectionAction(text)).toEqual({ type: "file", target: { path: "src/example.ts", lineNumber: 2 } });
+    }
+    const header = "+++ b/src/example.ts:2 ）";
+    expect(terminalSelectionAction(buffer([header], 40), 4, header.slice(4))).toEqual({
+      type: "file", target: { path: "src/example.ts", lineNumber: 2 },
+    });
+  });
+
+  it("preserves spaces and balanced brackets in filenames and does not relax path restrictions", () => {
+    for (const path of ["/tmp/方案 （终稿）.md", "src/v (old).md", "src/draft(2)", "src/说明（附录）", "src/docs[1]"]) {
+      for (const text of [path, path + "）", "(" + path + ")", path + ") "]) {
+        expect(selectionAction(text)).toEqual({ type: "file", target: { path } });
+      }
+    }
+    const url = "https://example.org/docs/(draft)";
+    expect(selectionAction(url)).toEqual({ type: "link", url });
+    for (const text of [" （ ） ", "(../secret.md)", "src/..）", "（file:///tmp/test.md）", "src/a.md\nb.md）", "src/ ）"]) {
+      expect(selectionAction(text)).toBeNull();
+    }
+  });
+
   it("opens a Session file when a drag includes a Git diff marker, slash or trailing spaces", () => {
     const path = "web/src/TmuxDashboard.tsx";
     const header = "diff --git a/" + path + " b/" + path + "   ";

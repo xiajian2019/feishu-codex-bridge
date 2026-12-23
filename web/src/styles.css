@@ -918,9 +918,11 @@ pre {
 .dashboard-connection-banner .dashboard-connection-dismiss { font-size: 20px; line-height: 1; }
 .dashboard-terminal-frame { position: relative; display: flex; flex: 1; min-height: 0; background: #10141a; }
 .dashboard-terminal-copy-selection { position: absolute; z-index: 9; min-height: 36px; padding: 0 11px; border: 1px solid #4e806b; border-radius: 8px; color: #e0f5e9; background: #24533f; box-shadow: 0 4px 14px #0005; font-size: 12px; touch-action: manipulation; }
-.dashboard-selection-menu { position: absolute; z-index: 9; display: flex; flex-direction: column; width: max-content; max-width: calc(100% - 12px); max-height: calc(100% - 8px); overflow-y: auto; overscroll-behavior: contain; padding: 3px; border: 1px solid #53766b; border-radius: 10px; background: #1d3932; box-shadow: 0 4px 15px #0005; }
-:root .dashboard-terminal-frame .dashboard-selection-menu button { flex: none; min-width: 0; min-height: 36px; padding: 0 14px; border: 0; border-radius: 6px; background: transparent; color: #f4fbf8; font-size: 13px; line-height: 1.25; text-align: left; touch-action: manipulation; }
-:root .dashboard-terminal-frame .dashboard-selection-menu button + button { border-top: 1px solid #55766b; border-top-left-radius: 0; border-top-right-radius: 0; }
+/* Keep the entire visible row clickable, including the space around its label. */
+.dashboard-selection-menu { position: absolute; z-index: 9; display: flex; flex-direction: column; width: max-content; max-width: calc(100% - 12px); max-height: calc(100% - 8px); overflow-y: auto; overscroll-behavior: contain; border-radius: 10px; background: #1d3932; box-shadow: 0 0 0 1px #53766b, 0 4px 15px #0005; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button { flex: none; min-width: 0; min-height: 40px; padding: 0 18px; border: 0; border-radius: 0; background: transparent; color: #f4fbf8; font-size: 13px; line-height: 1.25; text-align: left; touch-action: manipulation; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button:only-child { min-height: 44px; }
+:root .dashboard-terminal-frame .dashboard-selection-menu button + button { border-top: 1px solid #55766b; }
 :root .dashboard-terminal-frame .dashboard-selection-menu button:is(:hover,:focus-visible,:active) { background: #31584b; }
 .dashboard-terminal-host { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .dashboard-terminal-layer { position: absolute; inset: 0; min-width: 0; min-height: 0; overflow: hidden; }
