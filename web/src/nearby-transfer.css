@@ -9,7 +9,6 @@
   --nearby-log-text: #27313d;
   display: grid;
   gap: 14px;
-  max-width: 920px;
   color: var(--nearby-card-text);
 }
 

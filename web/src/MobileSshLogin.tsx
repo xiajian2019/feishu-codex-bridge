@@ -11,6 +11,7 @@ const EMPTY_OPTIONS: SshOptions = { profiles: [], keys: [] };
 function profileOptionLabel(profile: SshProfileOption): string {
   const address = `${profile.username}@${profile.host}`;
   const label = profile.label.trim();
+  if (label === address + ":" + profile.port) return label;
   return !label || label.toLowerCase() === address.toLowerCase() ? address : `${label} · ${address}`;
 }
 
@@ -28,24 +29,45 @@ export default function MobileSshLogin(): ReactElement {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const formTouched = useRef(false);
-  const loadedInitialOptions = useRef(false);
+  const selectedProfile = useRef<SshProfileOption | undefined>(undefined);
+  const optionsRequest = useRef(0);
+
+  const selectProfile = useCallback((profile: SshProfileOption | undefined, available: SshOptions): void => {
+    selectedProfile.current = profile;
+    setProfileId(profile?.id ?? "");
+    setHost(profile?.host ?? "");
+    setPort(String(profile?.port ?? 22));
+    setUsername(profile?.username ?? "");
+    setKeyId(profile?.keyId ?? "");
+    setStartupCommand(profile?.startupCommand ?? "");
+    setSettingsOpen(!profile?.keyId || !available.keys.some((key) => key.id === profile.keyId));
+    setPassword("");
+    setError(null);
+  }, []);
 
   const refreshOptions = useCallback(async (): Promise<void> => {
+    const request = ++optionsRequest.current;
     try {
       const next = await listNativeSshOptions();
+      if (request !== optionsRequest.current) return;
       setOptions(next);
-      if (!loadedInitialOptions.current) {
-        loadedInitialOptions.current = true;
-        const recent = next.profiles[0];
-        if (recent && !formTouched.current) {
-          setProfileId(recent.id); setHost(recent.host); setPort(String(recent.port));
-          setUsername(recent.username); setKeyId(recent.keyId); setStartupCommand(recent.startupCommand);
-          setSettingsOpen(!recent.keyId || !next.keys.some((key) => key.id === recent.keyId));
-        }
+      const current = selectedProfile.current;
+      if (!current) {
+        if (!formTouched.current && next.profiles[0]) selectProfile(next.profiles[0], next);
+        return;
       }
+      // Never leave an old password or address attached to a changed native profile.
+      // An unrelated change (or just closing the terminal) preserves local edits.
+      const saved = next.profiles.find((profile) => profile.id === current.id);
+      if (!saved || saved.host !== current.host || saved.port !== current.port ||
+          saved.username !== current.username || saved.keyId !== current.keyId ||
+          saved.startupCommand !== current.startupCommand) {
+        selectProfile(saved, next);
+      }
+    } catch (cause) {
+      if (request === optionsRequest.current) setError(cause instanceof Error ? cause.message : "无法读取已保存的 SSH 主机。");
     }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "无法读取已保存的 SSH 主机。"); }
-  }, []);
+  }, [selectProfile]);
   useEffect(() => {
     let disposed = false;
     let removeListener: (() => void) | undefined;
@@ -53,21 +75,8 @@ export default function MobileSshLogin(): ReactElement {
     void onNativeSshWorkspaceClosed(() => { if (!disposed) void refreshOptions(); })
       .then((listener) => { if (disposed) void listener.remove(); else removeListener = () => { void listener.remove(); }; })
       .catch(() => { /* listOptions reports platforms without SSH support */ });
-    return () => { disposed = true; removeListener?.(); };
+    return () => { disposed = true; optionsRequest.current++; removeListener?.(); };
   }, [refreshOptions]);
-
-  const selectProfile = (profile: SshProfileOption | undefined): void => {
-    formTouched.current = true;
-    setProfileId(profile?.id ?? "");
-    setHost(profile?.host ?? "");
-    setPort(String(profile?.port ?? 22));
-    setUsername(profile?.username ?? "");
-    setKeyId(profile?.keyId ?? "");
-    setStartupCommand(profile?.startupCommand ?? "");
-    setSettingsOpen(!profile?.keyId || !options.keys.some((key) => key.id === profile.keyId));
-    setPassword("");
-    setError(null);
-  };
 
   const openWorkspace = async (mode?: "manage"): Promise<void> => {
     if (busy) return;
@@ -113,7 +122,7 @@ export default function MobileSshLogin(): ReactElement {
     <form onChange={() => { formTouched.current = true; }} onSubmit={(event) => void connect(event)}>
       {options.profiles.length > 0 && <div className="mobile-ssh-field">
         <label htmlFor="ssh-profile">已保存的主机</label>
-        <select id="ssh-profile" value={profileId} disabled={busy} onChange={(event) => selectProfile(options.profiles.find((profile) => profile.id === event.target.value))}>
+        <select id="ssh-profile" value={profileId} disabled={busy} onChange={(event) => selectProfile(options.profiles.find((profile) => profile.id === event.target.value), options)}>
           <option value="">输入新主机</option>
           {options.profiles.map((profile) => <option key={profile.id} value={profile.id}>{profileOptionLabel(profile)}</option>)}
         </select>

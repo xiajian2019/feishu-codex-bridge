@@ -3,6 +3,7 @@ import { createPortal, flushSync } from "react-dom";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { getBridgeOrigin, isMobileApp, openMobileConnectionSettings, scanMobilePairingQr } from "./mobile-runtime.js";
 import { parseComposerTransferQrPayload } from "./composer-transfer-link.js";
+import { SESSION_MANAGER_PATH, sessionManagerEnabled } from "./session-manager/trial.js";
 
 
 const PAGES = [
@@ -30,6 +31,7 @@ const SYSTEM_NAVIGATION_GROUPS = [
     column: "left",
     pages: [
       { to: "/system-management/health", label: "运行状态" },
+      { to: "/system-management/host", label: "主机管理" },
       { to: "/system-management/backups", label: "数据备份" },
       { to: "/system-management/uploads", label: "上传下载" },
     ],
@@ -44,6 +46,7 @@ const SYSTEM_NAVIGATION_GROUPS = [
       { to: "/system-management/workspaces", label: "Git 工作区" },
       { to: "/system-management/automations", label: "自动化" },
       { to: "/system-management/machines", label: "执行机器" },
+      { to: SESSION_MANAGER_PATH, label: "Session 管理（试用）" },
     ],
   },
   {
@@ -112,7 +115,7 @@ export function WebNavigation(): ReactElement {
   const mounted = useRef(false);
   const locationKey = useRef(location.key);
   locationKey.current = location.key;
-  const inPersonal = PERSONAL_TOOLS.some(({ to }) => location.pathname === to || location.pathname.startsWith(to + "/"));
+  const inPersonal = location.pathname === SESSION_MANAGER_PATH || PERSONAL_TOOLS.some(({ to }) => location.pathname === to || location.pathname.startsWith(to + "/"));
   const standaloneToolRoute = location.pathname === "/system-management/app-tools" || location.pathname === "/composer-transfer";
   const systemActive = !standaloneToolRoute && !inPersonal && (location.pathname.startsWith("/system-management") || location.pathname === "/pair-admin"
     || location.pathname === "/remote-desktop" || location.pathname === "/tasks" || location.pathname.startsWith("/tasks/")
@@ -246,7 +249,7 @@ export function WebNavigation(): ReactElement {
                 <section key={group.id} className="web-navigation-submenu-group" role="group" aria-labelledby={`system-navigation-group-${group.id}`}>
                   <h2 id={`system-navigation-group-${group.id}`}>{group.label}</h2>
                   <div className="web-navigation-submenu-group-items">
-                    {group.pages.map((page) => (
+                    {group.pages.map((page) => page.to === SESSION_MANAGER_PATH && !sessionManagerEnabled() ? null : (
                       <NavLink
                         key={page.to}
                         to={page.to}

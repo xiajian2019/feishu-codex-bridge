@@ -751,6 +751,8 @@ export interface ClaimRunArgs {
   promptText: string;
   startedComment?: string | ((runId: string) => string);
   attachmentIds?: string[];
+  /** Stable owner for queued runs created by a supervised development API. */
+  serviceInstanceId?: string;
 }
 
 export interface ClaimWebTaskSubmissionArgs extends ClaimRunArgs {
@@ -1033,14 +1035,15 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     return row.installation_id;
   }
 
-  public transaction<T>(callback: () => T): T {
+  /** Guarded development restarts need a write lock before inspecting shared run state. */
+  public transaction<T>(callback: () => T, options: { immediate?: boolean } = {}): T {
     const previousDepth = this.transactionDepth;
     const isOuterTransaction = previousDepth === 0;
     const savepoint = `bridge_tx_${previousDepth}`;
     const pendingChangeCount = this.pendingChanges?.length ?? 0;
     if (isOuterTransaction) this.pendingChanges = [];
     try {
-      if (isOuterTransaction) this.db.exec("BEGIN");
+      if (isOuterTransaction) this.db.exec(options.immediate ? "BEGIN IMMEDIATE" : "BEGIN");
       else this.db.exec(`SAVEPOINT ${savepoint}`);
       this.transactionDepth = previousDepth + 1;
     } catch (error) {
@@ -1071,6 +1074,23 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     }
     if (isOuterTransaction) this.flushChanges();
     return result;
+  }
+
+  /** Shared Task Desk and History records must not be recovered by another live instance. */
+  public hasActiveDevelopmentRecovery(owner?: string): boolean {
+    const history = this.db.prepare(`SELECT EXISTS(SELECT 1 FROM codex_history_runs
+      WHERE state IN ('running', 'cancelling')) AS busy`).get() as { busy: number };
+    if (history.busy === 1) return true;
+    const runs = this.db.prepare(`SELECT state, service_instance_id, worker_pid FROM runs
+      WHERE state IN ('QUEUED', 'RUNNING')`).all() as Array<{ state: string; service_instance_id: string | null; worker_pid: number | null }>;
+    return runs.some((run) => {
+      if (!owner || run.service_instance_id !== owner) return true;
+      if (run.state === "QUEUED") return false;
+      const pid = run.worker_pid;
+      if (!Number.isSafeInteger(pid) || !pid || pid < 1) return true;
+      try { process.kill(pid, 0); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+    });
   }
 
   public subscribe(listener: (change: DatabaseChange) => void): () => void {
@@ -3837,7 +3857,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
             `UPDATE tasks SET
               origin = ?, project_key = ?, mode = ?, repo = ?, state = 'QUEUED',
               input_text = ?, input_hash = ?, active_run_id = ?,
-              completed_at = NULL, last_error = NULL, worker_pid = NULL, service_instance_id = NULL,
+              completed_at = NULL, last_error = NULL, worker_pid = NULL, service_instance_id = ?,
               progress_event = NULL, progress_text = NULL, progress_updated_at = NULL,
               updated_at = ?
              WHERE task_guid = ?`,
@@ -3850,6 +3870,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
             args.inputText,
             args.task.inputHash,
             runId,
+            args.serviceInstanceId ?? null,
             now,
             args.task.taskGuid,
           );
@@ -3860,7 +3881,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
               task_guid, origin, project_key, mode, repo, state, input_text, input_hash,
               thread_id, active_run_id, completed_at, last_error, created_at, updated_at,
               worker_pid, service_instance_id
-            ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, NULL, ?, NULL, NULL, ?, ?, NULL, NULL)`,
+            ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, NULL, ?, NULL, NULL, ?, ?, NULL, ?)`,
           )
           .run(
             args.task.taskGuid,
@@ -3873,6 +3894,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
             runId,
             now,
             now,
+            args.serviceInstanceId ?? null,
           );
       }
 
@@ -3882,7 +3904,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
             run_id, task_guid, input_hash, input_text, previous_input_text, prompt_text,
             thread_id, execution_backend, tmux_session_id, state, final_response, usage_json, started_at, finished_at,
             worker_pid, service_instance_id
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, NULL, ?, NULL, NULL, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, NULL, ?, NULL, NULL, ?)`,
         )
         .run(
           runId,
@@ -3895,6 +3917,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
           "codex-sdk",
           null,
           now,
+          args.serviceInstanceId ?? null,
         );
 
       const attachmentIds = [...new Set(args.attachmentIds ?? [])];
@@ -5052,6 +5075,7 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     const unknownAfter = new Date(this.now().getTime() - 10_000).toISOString();
     return this.db.prepare(`SELECT s.tmux_session_id AS id, s.tmux_created_at AS createdAt,
         a.created_at AS submittedAt, substr(a.content, 1, 1024) AS content,
+        CASE WHEN a.device_id IS NULL AND a.request_id GLOB 'requirement:*' THEN 1 ELSE 0 END AS scheduled,
         CASE WHEN a.status = 'sending' AND a.created_at <= ? THEN 'unconfirmed' ELSE a.status END AS status
       FROM tmux_sessions s
       JOIN tmux_session_actions a ON a.rowid = (
@@ -5060,8 +5084,27 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
         ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1
       )
       WHERE s.ended_at IS NULL AND s.suspended_at IS NULL`).all(unknownAfter) as unknown as Array<{
-        id: string; createdAt: number; submittedAt: string; content: string; status: TmuxSessionActionStatus;
+        id: string; createdAt: number; submittedAt: string; content: string; status: TmuxSessionActionStatus; scheduled: number;
       }>;
+  }
+
+  /** Only an explicit workspace binding may associate a Session with a review.
+   * Accepting a run writes web_run_reviews without changing WAITING_REVIEW. */
+  public tmuxSessionReviews() {
+    return this.db.prepare(`SELECT s.tmux_session_id AS id, s.tmux_created_at AS createdAt,
+        w.task_guid AS taskGuid, r.run_id AS runId, review.decision AS decision
+      FROM tmux_sessions s
+      JOIN task_workspaces w ON w.workspace_id = s.workspace_id
+      JOIN tasks t ON t.task_guid = w.task_guid
+      JOIN runs r ON r.run_id = (
+        SELECT run_id FROM runs WHERE task_guid = w.task_guid ORDER BY started_at DESC LIMIT 1
+      )
+      LEFT JOIN web_run_reviews review ON review.run_id = r.run_id
+      WHERE s.ended_at IS NULL AND s.suspended_at IS NULL AND w.status <> 'removed'
+        AND t.origin = 'web' AND t.state = 'WAITING_REVIEW' AND r.state = 'WAITING_REVIEW'
+        AND (review.decision IS NULL OR review.decision = 'changes_requested')`).all() as unknown as Array<{
+      id: string; createdAt: number; taskGuid: string; runId: string; decision: "changes_requested" | null;
+    }>;
   }
 
   public listTmuxSessionActions(query: TmuxSessionActionQuery = {}): { items: StoredTmuxSessionAction[]; total: number } {

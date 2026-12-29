@@ -24,23 +24,78 @@
 .requirement-reason { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
 .requirement-attachments { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; font-size: 12px; overflow-wrap: anywhere; }
 .requirement-attachments img { display: block; width: 70px; height: 70px; border: 1px solid var(--line); border-radius: 7px; object-fit: cover; }
-.requirement-field, .dashboard-schedule-modal label { display: grid; gap: 5px; margin-top: 9px; font-size: 13px; }
-.requirement-field textarea, .requirement-field input, .dashboard-schedule-modal input { width: 100%; min-width: 0; box-sizing: border-box; font-size: 16px; }
+.requirement-field { display: grid; gap: 5px; margin-top: 9px; font-size: 13px; }
+.requirement-field textarea, .requirement-field input { width: 100%; min-width: 0; box-sizing: border-box; font-size: 16px; }
 .requirement-keep-attachment { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
-.requirement-schedule { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.requirement-schedule { scroll-margin-block: 8px; margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
 .dashboard-schedule-modal h2 { margin: 0; font-size: 18px; }
 .dashboard-schedule-modal p { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .dashboard-schedule-modal .dashboard-schedule-error { color: var(--danger); }
-.schedule-time-picker { display: grid; gap: 6px; margin-top: 12px; }
-.schedule-time-picker label { margin: 2px 0 0; color: inherit; font-size: 13px; }
-.schedule-time-picker input { width: 100%; min-width: 0; box-sizing: border-box; font-size: 16px; }
-.schedule-delay-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.schedule-delay-options button { flex: 1 0 auto; min-height: 36px; }
-.schedule-delay-options button.is-selected { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-.schedule-planned-time { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.schedule-time-picker { scroll-margin-block: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; font-variant-numeric: tabular-nums; }
+.dashboard-schedule-modal .schedule-time-picker { margin-top: 12px; }
+.schedule-delay-options { display: grid; grid-template-columns: minmax(0, 1.42fr) repeat(5, minmax(0, 1fr)); gap: 4px; }
+.dashboard-modal .schedule-time-picker button { min-width: 0; min-height: 32px; padding: 0; font-size: 13px; touch-action: manipulation; }
+.dashboard-modal .schedule-delay-options button { min-height: 36px; }
+.schedule-date-shortcuts { display: flex; align-items: center; gap: 4px; font-size: 13px; }
+.schedule-date-shortcuts span { margin-right: auto; font-weight: 600; }
+.dashboard-modal .schedule-date-shortcuts button { padding-inline: 8px; font-size: 12px; }
+.schedule-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 6px; }
+.schedule-field { position: relative; }
+.schedule-field input { width: 100%; min-width: 0; padding: 7px 36px 7px 10px; font-size: 16px; font-variant-numeric: tabular-nums; }
+.dashboard-modal .schedule-field button { position: absolute; inset: 3px 3px 3px auto; display: grid; width: 32px; place-items: center; }
+.schedule-field svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.schedule-panel { padding-block: 4px; border-block: 1px solid var(--line); }
+.schedule-month { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+.dashboard-modal .schedule-month button { width: 34px; font-size: 22px; line-height: 1; }
+.schedule-days, .schedule-clock-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; text-align: center; }
+.schedule-days span, .schedule-clock span { font-size: 12px; color: var(--muted); }
+.schedule-clock { display: grid; gap: 4px; }
+.schedule-clock-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.schedule-minute-adjust { display: flex; gap: 4px; align-items: center; border-top: 1px solid var(--line); }
+.schedule-minute-adjust span { margin-right: auto; }
+.schedule-minute-adjust strong { min-width: 2ch; font-size: 13px; text-align: center; }
+.dashboard-modal .schedule-minute-adjust button { width: 32px; font-size: 18px; }
+:root .dashboard-modal .schedule-time-picker :is(.schedule-panel, .schedule-field, .schedule-date-shortcuts) button {
+  border-color: transparent; background: transparent; color: var(--ink); font-weight: 500;
+}
+:root .dashboard-modal .schedule-time-picker button:disabled { opacity: .38; }
+:root .dashboard-modal .schedule-time-picker button[aria-current="date"] { color: var(--accent); font-weight: 800; }
+:root .dashboard-modal .schedule-time-picker button:hover:not(:disabled),
+:root .dashboard-modal .schedule-time-picker button[aria-expanded="true"] { color: var(--accent); background: var(--accent-soft); }
+:root .dashboard-modal .schedule-time-picker button[aria-pressed="true"],
+:root .dashboard-modal .schedule-time-picker button[aria-pressed="true"]:hover {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 700;
+}
+.schedule-time-picker :is(input, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.schedule-planned-time { font-size: 12px; color: var(--accent); }
+.schedule-planned-time.is-invalid { color: var(--danger); }
+:root .dashboard-modal .requirement-actions .requirement-run-now { margin-left: auto; color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+:root[data-theme="light"] .dashboard-modal :is(.requirement-schedule, .dashboard-schedule-modal-actions) button.primary {
+  background: var(--accent); border-color: var(--accent); color: white;
+}
 .dashboard-schedule-modal-actions { justify-content: flex-end; }
+.dashboard-schedule-modal-actions button { min-width: 64px; }
 .dashboard-schedule-trigger svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .dashboard-session-entry.is-archived .dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .dashboard-session-entry.is-suspended .dashboard-session-actions { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-@media (max-width: 600px) { .requirement-pool { padding: 13px; } }
+@media (max-width: 600px) {
+  .dashboard-modal.requirement-pool { padding: 12px; }
+  .dashboard-modal.dashboard-schedule-modal { padding: 16px; }
+  .dashboard-modal .requirement-actions button { padding-inline: 6px; }
+}
+@media (max-width: 359px) {
+  .requirement-card { padding-inline: 7px; }
+  .requirement-schedule { padding-inline: 6px; }
+  .schedule-field input { padding-inline: 6px 34px; }
+  .dashboard-modal .schedule-delay-options button { font-size: 12px; }
+  .schedule-days { column-gap: 1px; }
+}
+@media (max-height: 630px) {
+  .dashboard-modal.dashboard-schedule-modal { padding-block: 10px; }
+  .dashboard-schedule-modal .schedule-time-picker { margin-top: 6px; gap: 4px; }
+  .dashboard-schedule-modal :is(p, .dashboard-schedule-modal-actions) { margin: 5px 0 0; }
+  .schedule-panel { padding-block: 2px; }
+  .schedule-clock { gap: 2px; }
+  .schedule-days, .schedule-clock-grid { row-gap: 1px; }
+}

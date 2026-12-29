@@ -50,6 +50,7 @@ export interface RequirementTmux {
   send(target: RequirementTarget, text: string, attemptId: string, isCurrent: () => boolean): Promise<RequirementSendResult>;
 }
 
+type DeliveryMode = "due" | "now";
 type Row = Record<string, unknown>;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS workbench_requirements (
@@ -144,6 +145,18 @@ export class RequirementsStore {
     if (this.db.prepare("SELECT 1 FROM workbench_requirements WHERE state='sent' AND gate!='done' LIMIT 1").get()) {
       this.db.prepare("UPDATE workbench_requirements SET gate='done' WHERE state='sent' AND gate!='done'").run();
     }
+  }
+
+  /** Count only unresolved scheduled sends. Do not read prompts or attachment paths. */
+  sessionAttention() {
+    return this.db.prepare(`SELECT json_extract(target_json, '$.sessionId') AS id,
+        json_extract(target_json, '$.sessionCreatedAt') AS createdAt,
+        sum(state = 'failed') AS failed, sum(state = 'unconfirmed') AS unconfirmed
+      FROM workbench_requirements
+      WHERE target_json IS NOT NULL AND (state = 'failed' OR (state = 'unconfirmed' AND gate <> 'done'))
+      GROUP BY 1, 2`).all() as unknown as Array<{
+      id: string; createdAt: number; failed: number; unconfirmed: number;
+    }>;
   }
 
   list(sessionId?: string, createdAt?: number): Requirement[] {
@@ -274,17 +287,19 @@ export class RequirementsStore {
       WHERE state='sending' AND sending_at<=?`).run(now, now - 60_000);
   }
 
-  claim(id: string, expectedRevision?: number): { item: Requirement; attemptId: string } | null {
+  claim(id: string, expectedRevision?: number, mode: DeliveryMode = "due"): { item: Requirement; attemptId: string } | null {
     const attemptId = randomUUID(); const now = this.now();
+    // A manual send skips the clock and scheduled ordering, never the target lock or revision check.
     const result = this.db.prepare(`UPDATE workbench_requirements AS r SET state='sending', attempt_id=?, sending_at=?,
-      reason=NULL, updated_at=?, revision=revision+1 WHERE requirement_id=? AND state='scheduled' AND scheduled_at<=?
+      reason=NULL, updated_at=?, revision=revision+1 WHERE requirement_id=? AND state='scheduled'
       AND (? IS NULL OR revision=?)
       AND NOT EXISTS (SELECT 1 FROM workbench_requirements b WHERE ${overlapsTarget("b")} AND b.requirement_id!=r.requirement_id
         AND (b.state='sending' OR (b.state='unconfirmed' AND b.gate!='done')))
-      AND NOT EXISTS (SELECT 1 FROM workbench_requirements q WHERE ${overlapsTarget("q")} AND q.state='scheduled'
-        AND q.scheduled_at<=? AND (q.scheduled_at<r.scheduled_at OR (q.scheduled_at=r.scheduled_at AND q.created_at<r.created_at)
-          OR (q.scheduled_at=r.scheduled_at AND q.created_at=r.created_at AND q.requirement_id<r.requirement_id)))`)
-      .run(attemptId, now, now, id, now, expectedRevision ?? null, expectedRevision ?? null, now);
+      AND (?='now' OR (scheduled_at<=? AND NOT EXISTS (
+        SELECT 1 FROM workbench_requirements q WHERE ${overlapsTarget("q")} AND q.state='scheduled'
+          AND (q.scheduled_at<r.scheduled_at OR (q.scheduled_at=r.scheduled_at AND q.created_at<r.created_at)
+            OR (q.scheduled_at=r.scheduled_at AND q.created_at=r.created_at AND q.requirement_id<r.requirement_id)))))`)
+      .run(attemptId, now, now, id, expectedRevision ?? null, expectedRevision ?? null, mode, now);
     return result.changes ? { item: this.get(id)!, attemptId } : null;
   }
 
@@ -314,35 +329,50 @@ export class RequirementsService {
     try {
       this.store.recoverStaleSending();
       if (!this.tmux) return;
-      const due = this.store.due();
-      for (const item of due) {
-        if (!item.target) continue;
-        const observation = await this.tmux.inspect(item.target).catch((): RequirementObservation => ({ state: "unknown", reason: "无法读取目标状态。" }));
-        if (observation.state === "invalid") {
-          const claim = this.store.claim(item.id, item.revision);
-          if (claim) this.store.finish(item.id, claim.attemptId, { state: "invalid", reason: observation.reason });
-          continue;
-        }
-        if (observation.state !== "idle") {
-          const reason = observation.reason ?? "无法读取目标 Session。";
-          if (item.reason !== reason) this.store.setReason(item.id, reason, item.revision);
-          continue;
-        }
-        const claim = this.store.claim(item.id, item.revision);
-        if (!claim || !claim.item.target) continue;
-        const guard = () => this.store.isSending(item.id, claim.attemptId);
-        let result: RequirementSendResult;
-        try {
-          if (claim.item.attachments.length) {
-            if (!this.tmux.validateAttachments) throw new Error("附件验证不可用。");
-            try { await this.tmux.validateAttachments(claim.item.attachments); }
-            catch { this.store.finish(item.id, claim.attemptId, { state: "invalid", reason: "附件不可用，请检查后重新安排。" }); continue; }
-          }
-          result = await this.tmux.send(claim.item.target, buildRequirementPrompt(claim.item.text, claim.item.attachments), claim.attemptId, guard);
-        } catch { result = { state: "unconfirmed", reason: "提交过程异常，请检查 Session 后确认。" }; }
-        this.store.finish(item.id, claim.attemptId, result);
-      }
+      for (const item of this.store.due()) await this.dispatch(item, "due");
     } finally { this.ticking = false; }
+  }
+
+  async runNow(item: Requirement, isAuthorized: () => boolean): Promise<Requirement | null> {
+    if (!this.tmux) throw new Error("当前服务没有配置 tmux。");
+    if (item.state !== "scheduled" || !isAuthorized()) return null;
+    const handled = await this.dispatch(item, "now", isAuthorized);
+    return handled ? this.store.get(item.id) : null;
+  }
+
+  private async dispatch(item: Requirement, mode: DeliveryMode, isAuthorized: () => boolean = () => true): Promise<boolean> {
+    if (!this.tmux || !item.target) return false;
+    const observation = await this.tmux.inspect(item.target).catch((): RequirementObservation => ({ state: "unknown", reason: "无法读取目标状态。" }));
+    if (!isAuthorized()) return false;
+    if (observation.state === "unknown" || observation.state === "busy") {
+      const reason = observation.reason ?? "无法读取目标 Session。";
+      if (mode === "now" && this.store.get(item.id)?.revision !== item.revision) return false;
+      if (item.reason !== reason) this.store.setReason(item.id, reason, item.revision);
+      return true;
+    }
+    const claim = this.store.claim(item.id, item.revision, mode);
+    if (!claim || !claim.item.target) return false;
+    const guard = () => isAuthorized() && this.store.isSending(item.id, claim.attemptId);
+    let result: RequirementSendResult;
+    if (observation.state === "invalid") {
+      result = { state: "invalid", reason: observation.reason };
+    } else {
+      try {
+        await this.validateAttachments(claim.item.attachments);
+      } catch {
+        this.store.finish(item.id, claim.attemptId, { state: "invalid", reason: "附件不可用，请检查后重新安排。" });
+        return true;
+      }
+      try {
+        result = guard()
+          ? await this.tmux.send(claim.item.target, buildRequirementPrompt(claim.item.text, claim.item.attachments), claim.attemptId, guard)
+          : { state: "not_sent", reason: "授权或调度状态已变化。" };
+      } catch {
+        result = { state: "unconfirmed", reason: "提交过程异常，请检查 Session 后确认。" };
+      }
+    }
+    this.store.finish(item.id, claim.attemptId, result);
+    return true;
   }
 
   bind(sessionId: string, createdAt: number): Promise<RequirementTarget> {

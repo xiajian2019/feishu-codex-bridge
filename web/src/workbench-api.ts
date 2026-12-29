@@ -300,6 +300,7 @@ export interface Requirement {
   target: RequirementTarget | null;
   reason: string | null;
   gate: "none" | "awaiting_start" | "running" | "done";
+  revision: number;
   createdAt: number;
   updatedAt: number;
   sentAt: number | null;
@@ -321,6 +322,11 @@ export function editRequirement(id: string, title: string, text: string, attachm
 export function scheduleRequirement(id: string, sessionId: string, sessionCreatedAt: number, scheduledAt: number): Promise<{ requirement: Requirement }> {
   return request(`/api/workbench/requirements/${encodeURIComponent(id)}/schedule`, {
     method: "POST", body: JSON.stringify({ sessionId, sessionCreatedAt, scheduledAt }),
+  });
+}
+export function runRequirementNow(id: string, sessionId: string, sessionCreatedAt: number, revision: number): Promise<{ requirement: Requirement }> {
+  return request(`/api/workbench/requirements/${encodeURIComponent(id)}/run-now`, {
+    method: "POST", body: JSON.stringify({ sessionId, sessionCreatedAt, revision }),
   });
 }
 export function cancelRequirementSchedule(id: string): Promise<{ requirement: Requirement }> {

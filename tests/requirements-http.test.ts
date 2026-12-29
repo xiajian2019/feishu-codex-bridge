@@ -12,11 +12,14 @@ it("protects the requirement pool with pairing, action token and same-origin che
   const db = new StateDatabase(":memory:");
   const auth = new WebPairingAuth({ db, allowLocalRequests: false });
   const session = { id: "$7", name: "fixture", createdAt: 123, windows: 1, cwd: "/private/tmp", attachedClients: 0 };
+  const delivered: string[] = [];
   const tmux = new TmuxDashboardApi({ db, attachmentDirectory: root, operations: {
     listSessions: async () => [session], findSession: async (id) => id === session.id ? session : undefined,
     createSession: async () => session, killSession: async () => {},
     // A shell or an unrecognized/remote Codex does not prevent scheduling.
     getActivePaneId: async () => "%7",
+    pasteTextToPane: async (pane, text, before) => { await before?.(); delivered.push(`${pane}:${text}`); },
+    sendEnterToPane: async (pane, before) => { await before?.(); delivered.push(`${pane}:Enter`); },
   } });
   const server = new DashboardServer({ db, auth, tmuxDashboard: tmux, host: "127.0.0.1", port: 0, modes: [], cleanupExpiredStagedAttachments: false });
   try {
@@ -59,5 +62,24 @@ it("protects the requirement pool with pairing, action token and same-origin che
     expect((await wrongSession.json() as { requirements: unknown[] }).requirements).toHaveLength(0);
     const correct = await fetch(`${url}/api/workbench/requirements?sessionId=%247&sessionCreatedAt=123`, { headers: { Cookie: cookie } });
     expect((await correct.json() as { requirements: unknown[] }).requirements).toHaveLength(2);
+
+    const execute = (changes = {}, requestHeaders: Record<string, string> = headers) =>
+      fetch(`${url}/api/workbench/requirements/${planned.id}/run-now`, {
+        method: "POST", headers: requestHeaders, body: JSON.stringify({ sessionId: "$7", sessionCreatedAt: 123, revision: 0, ...changes }),
+      });
+    expect((await execute({}, { Origin: url })).status).toBe(401);
+    expect((await execute({}, { Cookie: cookie, Origin: url })).status).toBe(403);
+    expect((await execute({}, { ...headers, Origin: "https://outside.example" })).status).toBe(403);
+    expect((await execute({ sessionId: "$8" })).status).toBe(409);
+    expect((await execute({ sessionCreatedAt: 124 })).status).toBe(409);
+    expect((await execute({ revision: 1 })).status).toBe(409);
+    expect(delivered).toEqual([]);
+    const immediate = await execute();
+    expect(immediate.status).toBe(200);
+    expect(await immediate.json()).toMatchObject({ requirement: {
+      id: planned.id, state: "sent", gate: "done", scheduledAt: planned.scheduledAt, target: { paneId: "%7" },
+    } });
+    expect((await execute()).status).toBe(409);
+    expect(delivered).toEqual([`%7:请打开并查看我附上的图片，再结合上面的文字处理：\n<image name=[Image #1] path="${imagePath}">`, "%7:Enter"]);
   } finally { await server.stop(); db.close(); rmSync(root, { recursive: true, force: true }); }
 });

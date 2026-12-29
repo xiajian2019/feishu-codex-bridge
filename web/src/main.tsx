@@ -14,6 +14,7 @@ import { BridgeConnectionStatus } from "./BridgeConnectionStatus.js";
 import { BackendFeatureGate } from "./BackendFeatureGate.js";
 import { RemoteDesktopHost } from "./RemoteDesktopHost.js";
 import { TmuxDashboardHost } from "./TmuxDashboardHost.js";
+import { SESSION_MANAGER_PATH, SessionManagerRoute } from "./session-manager/trial.js";
 import { UploadManagerProvider } from "./upload-manager.js";
 import "./styles.css";
 
@@ -29,6 +30,7 @@ const CodexUsage = lazy(() => import("./CodexUsage.js").then((module) => ({ defa
 const ProjectManagement = lazy(() => import("./ProjectManagement.js").then((module) => ({ default: module.ProjectManagement })));
 const TaskDetailPage = lazy(() => import("./TaskDetailPage.js").then((module) => ({ default: module.TaskDetailPage })));
 const SystemHealth = lazy(() => import("./SystemHealth.js").then((module) => ({ default: module.SystemHealth })));
+const HostManagement = lazy(() => import("./HostManagement.js").then((module) => ({ default: module.HostManagement })));
 const SystemBackups = lazy(() => import("./SystemBackups.js").then((module) => ({ default: module.SystemBackups })));
 const TaskWorkspaces = lazy(() => import("./TaskWorkspaces.js").then((module) => ({ default: module.TaskWorkspaces })));
 const SystemSettings = lazy(() => import("./SystemSettings.js").then((module) => ({ default: module.SystemSettings })));
@@ -233,6 +235,7 @@ async function mountApp(): Promise<void> {
                   <Route path="/" element={<DefaultRoute />} />
                   <Route element={<PersonalSections />}>
                     <Route path="/personal" element={<PersonalDesk />} />
+                    <Route path={SESSION_MANAGER_PATH} element={<SessionManagerRoute />} />
                     <Route path="/shared-space" element={<BackendFeatureGate feature="shared-space"><SharedSpace /></BackendFeatureGate>} />
                     <Route path="/system-management/apps" element={<BackendFeatureGate feature="mobile-app-management"><AppManagement /></BackendFeatureGate>} />
                   </Route>
@@ -262,6 +265,8 @@ async function mountApp(): Promise<void> {
                   <Route path="/system-management/shortcuts" element={<ShortcutManagement />} />
                   <Route path="/system-management/usage" element={<CodexUsage />} />
                   <Route path="/system-management/health" element={<SystemHealth />} />
+                  <Route path="/system-management/host" element={<HostManagement />} />
+                  <Route path="/system-management/host-processes" element={<Navigate to="/system-management/host" replace />} />
                   <Route path="/system-management/backups" element={<BackendFeatureGate feature="backups"><SystemBackups /></BackendFeatureGate>} />
                   <Route path="/system-management/workspaces" element={<TaskWorkspaces />} />
                   <Route path="/system-management/settings" element={<SystemSettings />} />

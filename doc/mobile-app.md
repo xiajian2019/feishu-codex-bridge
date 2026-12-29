@@ -91,7 +91,7 @@ bun run mobile:ios:testflight -- --build-number 3 --archive-only
 bun run mobile:ios:testflight -- --upload-only --archive-path 'ios/App/build/testflight/Bridge-<时间>.xcarchive' --internal-only
 ```
 
-也可以通过环境变量给 `xcodebuild` 提供 App Store Connect API Key；脚本只传递路径、Key ID 和 Issuer ID，不读取或保存 `.p8` 内容：
+也可以通过环境变量配置 App Store Connect API Key。Xcode 使用路径和标识完成上传，群组核对客户端只在签发短期请求令牌时读取私钥。私钥内容和令牌不写入上传状态或数据库。
 
 ```bash
 APP_STORE_CONNECT_API_KEY_PATH=/private/keys/AuthKey_ABC123.p8 \
@@ -100,7 +100,13 @@ APP_STORE_CONNECT_API_ISSUER_ID=00000000-0000-0000-0000-000000000000 \
 bun run mobile:ios:testflight -- --build-number 4 --internal-only
 ```
 
-上传命令成功只表示 Apple 已接收交付，仍需在 App Store Connect → TestFlight 等待 Processing 完成，处理可能出现的 Export Compliance，然后把构建加入 Internal Testing 组。`--internal-only` 适合本人验证，安装仍需在 iPhone 上安装 TestFlight 并用有权访问该 App Store Connect App 的 Apple Account 接受邀请。每次重编译都要递增 `CFBundleVersion`；不能用相同构建号重复上传。
+### 内部测试群组和出口合规
+
+- 直接运行 `--internal-only` 上传并配置 API Key 时，Xcode 归档上传结束后释放签名锁，脚本继续等待 Apple 处理并核对内部群组。仅使用 Xcode 登录账号时请在 App Store Connect 确认分发。仅检查配置或归档不会触发群组操作。
+- 通过 App 管理或旧 TestFlight 页面上传时，由 Bridge 进程跟踪群组，上传脚本不重复处理。默认复用当前 App 下名为「测试」的内部群组，可用 `FEISHU_CODEX_BRIDGE_IOS_TESTFLIGHT_BETA_GROUP_NAME` 指定其他现有内部群组。不会创建新群组或邀请测试人员。
+- 按 Bundle ID、iOS 平台、版本及构建号核对目标。开启自动分发的群组由 Apple 分发，其余群组在构建可测试后提交关联。只有在[群组构建列表](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-betagroups-_id_-builds)中读到该构建的标识才显示「已加入」。
+- Apple 处理状态 `VALID` 与[内测状态](https://developer.apple.com/documentation/appstoreconnectapi/internalbetastate)分开判断。缺少出口合规信息时，请在 TestFlight 打开对应构建，按实际加密情况[填写声明或关联获批文件](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-export-compliance-information-for-beta-builds/)。程序不会代填声明。审核中或未确认时保留原构建。
+- 命令行退出码 `2` 表示已上传、尚未确认群组分发。App 管理会保存分组状态，处理完合规事项后可刷新状态重新核对原构建，失败后的重查间隔至少为 30 秒。不要为此重复上传同一个构建号。
 
 TestFlight 的管理入口是顶部导航的“App 管理”。基础信息保存在 Bridge SQLite 的 `mobile_apps` 表中，iOS 配置仍包含源码目录、Xcode 工程、构建输出目录、Bundle ID、Team、Scheme、Configuration、Target、Info.plist 路径和内部测试开关；上传时浏览器只提交表记录的 `appId`，服务端按记录调用受控脚本，不接受浏览器传入任意命令。旧 TestFlight 页面仍可访问，App Store Connect API Key 仍从 Bridge 进程环境读取，不写入数据库。
 
@@ -234,6 +240,12 @@ App 启动时订阅 Apple MetricKit 的系统崩溃诊断；诊断交付后保�
 ## iOS 原生 SSH 工作区
 
 iOS App 的 `SSH / Mac` 入口会打开原生工作区：支持密码登录、未加密 Ed25519/ECDSA 私钥登录、首次主机密钥确认、交互式 PTY、终端 resize、连接后命令、主机配置保存，以及从 Tmux 页面打开全屏或半屏工作区。可在手机上生成 Ed25519 密钥，或通过系统文件选择器导入私钥；公钥可查看和复制，并需添加到 SSH 主机的 `~/.ssh/authorized_keys`。私钥材料与元数据分离保存到 `WhenUnlockedThisDeviceOnly` Keychain，不进入 WebView；RSA、加密私钥暂不支持。主机密钥显示稳定的 OpenSSH `SHA256:` 指纹，并按规范化主机和端口持久保存已确认的公钥；相同主机密钥自动信任，变化时才重新确认。密码只通过一次性原生调用进入连接对象，不写入 WebView 存储；主机配置只保存主机、端口、用户名、密钥 ID 和启动命令等非敏感元数据。普通进入工作区会自动载入最近保存且有可用私钥的主机并连接；管理模式才打开主机设置。主机设置默认不读取或展开 Bridge Session；可按需展开绑定，或从已选 Tmux Session 打开时自动读取。iOS 使用 Keychain 中的 Bridge token 校验绑定的 `bridgeOrigin + SSH host/port/user + sessionId + createdAt`，身份不一致则拒绝 API 绑定。
+
+在「管理主机和密钥」中，点铅笔编辑原记录，修改地址、端口或用户名不会新增一条。要创建独立配置，请点「添加另一台主机」。主机行的垃圾桶只删除这条连接配置。即使删除最后一台主机，Keychain 中的私钥和已信任的服务器指纹仍然保留。删除 Siri 默认主机后恢复自动选择。私钥区的「删除私钥」有独立确认，会解除所有引用该私钥的主机关联。
+
+SSH 登录后，点终端左上方的「tmux」或当前会话名，按名称或目录搜索、刷新和切换目标。列表来自这次 SSH 登录的主机，未配对 Bridge 也能用。从普通 Shell 首次选择时，App 在原 SSH 连接上另开一个 PTY，保留原来的 Shell。切换或返回时只操作已核对的客户端。目标已重建或状态不明确时，请先刷新确认。会话切换保留当前工作区内各自的草稿和待发送附件。返回 Shell 不会结束 tmux 会话。
+
+在 tmux 实时画面内单指上滑可回看当前窗格的输出，继续上滑查看更早的内容，下滑回到底部或点「返回实时」即可回到最新输出。也可以像以前一样下拉或点顶部时钟进入回看，这两种入口仍按系统滚动方向浏览。回看只读取当前屏幕和 tmux 保留的最近 1,000 行历史，实时输出会继续接收。普通 Shell 仍使用本地滚动历史。半屏模式可以用顶部拖动条调整高度。
 
 iOS Composer 将内容写入当前 SSH 终端；附件经 SFTP 分块上传到当前 SSH 主机，并在内容中附上远端路径。多行内容和附件需要终端启用括号粘贴模式；上传失败或写入结果未知时保留草稿并提示。Session 文件页目前提供只读目录列表，完整预览、上传和下载仍需跟进；Session 列表和 identity 校验仍是只读绑定层。原生 SSH 依赖的 SwiftTerm、SwiftNIO SSH 和固定 revision 的 NIOSFTP 已加入 Xcode App target；Xcode 依赖解析、编译、真实 Mac `sshd`/tmux 和 iPhone 触摸/软键盘验收必须分别完成，不能用浏览器或源码检查替代。
 

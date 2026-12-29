@@ -73,6 +73,7 @@ export class MobileWebBuild {
   private readonly children = new Set<number>();
   private readonly stateDirectory: string;
   private readonly signingDirectory: string;
+  get hasActiveOperations(): boolean { return this.children.size > 0; }
   constructor(private readonly releaseDirectory: string, signingDirectory?: string) {
     const key = createHash("sha256").update(resolve(releaseDirectory)).digest("hex").slice(0, 24);
     this.stateDirectory = join(tmpdir(), `bridge-managed-web-build-${key}`);

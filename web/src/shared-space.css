@@ -1,4 +1,4 @@
-.shared-space-page { max-width: 1280px; padding-top: 18px; }
+.shared-space-page { padding-top: 18px; }
 .shared-space-heading, .shared-space-heading-actions, .shared-space-compose-top, .shared-space-compose-bottom, .shared-space-outbox > div, .shared-space-outbox li, .shared-space-modal-actions { display: flex; align-items: center; gap: 8px; }
 .shared-space-heading { min-height: 36px; margin-bottom: 8px; }
 .shared-space-heading-actions { flex: 0 0 auto; gap: 8px; margin-left: auto; }
@@ -40,7 +40,7 @@
 .shared-space-message-check { display: flex; align-items: flex-start; padding: 6px 2px; }
 .shared-space-message-check input { width: 17px; min-width: 17px; height: 17px; min-height: 17px; padding: 0; margin: 0; accent-color: var(--accent); }
 .shared-space-message-main { flex: 1; min-width: 0; }
-.shared-space-message header { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 7px; row-gap: 2px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.shared-space-message header { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 7px; row-gap: 2px; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; line-height: 1.4; }
 .shared-space-message header strong { color: var(--ink); font-size: 12px; }
 .shared-space-message header time, .shared-space-message header small { font-size: 11px; }
 .shared-space-message header time { white-space: nowrap; }
@@ -74,7 +74,7 @@
 .shared-space-file-picker:hover { background: var(--paper); }
 .shared-space-file-picker:has(input:disabled) { opacity: .5; cursor: default; }
 .shared-space-file-picker:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.shared-space-file-picker input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.shared-space-file-picker input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
 .shared-space-compose textarea { width: 100%; min-height: 64px; font-size: 16px; }
 .shared-space-selected { display: grid; gap: 6px; margin: 0; }
 .shared-space-selected li { display: flex; min-width: 0; align-items: center; gap: 8px; }

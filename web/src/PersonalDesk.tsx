@@ -11,6 +11,7 @@ import { readBridgeJson } from "./bridge-json.js";
 import { getLocalDraftScope, LOCAL_DRAFT_SCOPE_EVENT } from "./local-draft-scope.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import { ReminderOptIn } from "./PersonalReminders.js";
+import { SESSION_MANAGER_PATH, useSessionManagerEnabled } from "./session-manager/trial.js";
 import "./personal.css";
 
 const paths = {
@@ -21,6 +22,7 @@ const paths = {
   sparkle: "M10 3q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9ZM19 2v6m-3-3h6",
   mail: "M3 5h18v14H3zM3 6l9 7 9-7", check: "M20 12a8 8 0 1 1-3-6M8 11l4 4 9-10",
   terminal: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
+  sessions: "M3 4h18v16H3zM10 4v16M6 9h1M6 13h1M13 9l3 3-3 3",
   share: "M9 5H4v15h15v-5M9 14c0-5 3-7 11-7m-4-4 4 4-4 4",
   apps: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   code: "m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16", send: "M12 20V4m-7 7 7-7 7 7",
@@ -43,9 +45,11 @@ function subscribe(fn: () => void) {
 }
 
 export function PersonalSections() {
+  const showManager = useSessionManagerEnabled();
   return <>
     <nav className="page-main pd-sections" aria-label="工作台分区">
       <NavLink to="/personal" end><Icon name="terminal" />工作台概览</NavLink>
+      {showManager && <NavLink to={SESSION_MANAGER_PATH} end className="pd-manager"><Icon name="sessions" />Session 管理（试用）</NavLink>}
       <NavLink to="/shared-space" end><Icon name="share" />共享空间</NavLink>
       <NavLink to="/system-management/apps" end><Icon name="apps" />App 管理</NavLink>
     </nav>

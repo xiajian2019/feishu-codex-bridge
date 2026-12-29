@@ -43,6 +43,8 @@ import { latestWebRelease, revisionPattern } from "./mobile-web-bundle.js";
 import { resolveBridgeDataRoot, resolveBridgeProjectRoot } from "./portable-runtime.js";
 import { GitWorkspaceError, inspectTaskWorkspace, inspectUnmanagedWorktree, listGitWorktrees, removeTaskWorkspaceDirectory, resolveGitRoot, verifyTaskWorkspace } from "./git-workspaces.js";
 import { readBridgeVersion, readSystemHealth } from "./system-health.js";
+import { HostProcessError, HostProcessMonitor } from "./host-processes.js";
+import { HostDiskError, HostDiskManager } from "./host-disk.js";
 import { bridgeBackupSchedule } from "./backup-scheduler.js";
 import { parseTaskInput } from "./fingerprint.js";
 import { LinkToolError, LinkToolsService, type LinkToolProxySettings } from "./link-tools.js";
@@ -116,11 +118,31 @@ interface LocalDemoProxyTarget {
   workingDirectory: string;
   startScript: string;
   startArgs: readonly string[];
+  startEnv?: Readonly<Record<string, string>>;
   /** Forward the public demo prefix upstream instead of stripping it. */
   preservePrefix?: boolean;
+  /** Scope root-relative /static/ and /api/ URLs in standalone Demo pages to the public prefix. */
+  rewriteRootUrls?: boolean;
 }
 
 const LOCAL_DEMO_PROXY_TARGETS: readonly LocalDemoProxyTarget[] = [
+  {
+    id: "meal-planner",
+    prefix: "/api/local-demos/meal-planner",
+    title: "三餐有谱",
+    category: "食谱生成 · HiGHS",
+    description: "按地域、时间和忌口生成一周食谱，支持锁定、换菜、营养复算与采购清单。",
+    steps: ["设置用餐条件", "安排三餐", "换菜与备料"],
+    pinned: true,
+    sortOrder: 12,
+    openPath: "/api/local-demos/meal-planner/",
+    healthPath: "/api/local-demos/meal-planner/api/health",
+    hostname: "127.0.0.1",
+    port: 43131,
+    workingDirectory: "meal-planner",
+    startScript: "start.sh",
+    startArgs: ["--host", "127.0.0.1", "--port", "43131"],
+  },
   {
     id: "food-photo",
     prefix: "/api/local-demos/food-photo",
@@ -137,6 +159,24 @@ const LOCAL_DEMO_PROXY_TARGETS: readonly LocalDemoProxyTarget[] = [
     workingDirectory: "food-photo-fast-path",
     startScript: "start_real.sh",
     startArgs: ["--host", "127.0.0.1", "--port", "43127"],
+  },
+  {
+    id: "food-photo-flywheel",
+    prefix: "/api/local-demos/food-photo-flywheel",
+    title: "食量实验室",
+    category: "拍照估重 · CLIP",
+    description: "拍照识别食物，记录菜名和实称重量，复核样本并比较不同版本的估重误差。",
+    steps: ["拍照采集", "样本复核", "模型评测"],
+    sortOrder: 25,
+    openPath: "/api/local-demos/food-photo-flywheel/",
+    healthPath: "/api/local-demos/food-photo-flywheel/api/health",
+    hostname: "127.0.0.1",
+    port: 43130,
+    workingDirectory: "food-photo-flywheel",
+    startScript: "start.sh",
+    startArgs: [],
+    startEnv: { FLYWHEEL_HOST: "127.0.0.1", FLYWHEEL_PORT: "43130" },
+    rewriteRootUrls: true,
   },
   {
     id: "openai-clip",
@@ -267,6 +307,12 @@ export interface DashboardServerOptions {
   jjTools?: JjToolsService;
   webRoot?: string;
   auth?: WebPairingAuth;
+  /** Injectable for isolated host-monitor tests. */
+  hostProcessMonitor?: Pick<HostProcessMonitor, "snapshot" | "detail"> & Partial<Pick<HostProcessMonitor, "terminate">>;
+  /** Injectable for isolated system-volume tests. */
+  hostDiskManager?: HostDiskManager;
+  /** Only the managed development watcher may request an idle rotation. */
+  developmentRotationEnabled?: boolean;
   tmuxDashboard?: TmuxDashboardApi;
   /** Injectable only by in-process tests; the default target is local Screen Sharing. */
   remoteDesktopConnector?: RemoteDesktopConnector;
@@ -291,6 +337,8 @@ export class DashboardServer {
   private readonly options: DashboardServerOptions;
   private readonly actionToken = randomUUID();
   private readonly auth: WebPairingAuth;
+  private readonly hostProcesses: Pick<HostProcessMonitor, "snapshot" | "detail"> & Partial<Pick<HostProcessMonitor, "terminate">>;
+  private readonly hostDisk: HostDiskManager;
   private readonly webRoot: string;
   private readonly taskAttachmentsDirectory: string;
   private readonly mobileApks: MobileApkStore;
@@ -319,9 +367,19 @@ export class DashboardServer {
   private readonly localDemoProcesses = new Map<string, ChildProcess>();
   private readonly localDemoLogs = new Map<string, string[]>();
   private readonly localDemoErrors = new Map<string, string>();
+  private developmentDraining = false;
+  private readonly developmentRequests = new Set<ServerResponse>();
+  private readonly developmentSockets = new Set<Duplex>();
 
   constructor(options: DashboardServerOptions) {
     this.options = options;
+    this.hostProcesses = options.hostProcessMonitor ?? new HostProcessMonitor();
+    let dataDirectory = join(resolveBridgeDataRoot(import.meta.url), "runtime");
+    if (options.databasePath && options.databasePath !== ":memory:") {
+      try { dataDirectory = dirname(realpathSync(options.databasePath)); }
+      catch { dataDirectory = dirname(resolve(options.databasePath)); }
+    }
+    this.hostDisk = options.hostDiskManager ?? new HostDiskManager(join(dataDirectory, "host-disk"));
     this.remoteDesktop = new RemoteDesktopProxy(options.remoteDesktopConnector);
     this.auth = options.auth
       ?? new WebPairingAuth({ db: options.db, allowLocalRequests: true });
@@ -360,6 +418,18 @@ export class DashboardServer {
       });
     }
     const server = createServer((request, response) => {
+      const isHealth = request.method === "GET" && (request.url ?? "").split("?", 1)[0] === "/healthz";
+      if (this.developmentDraining && !isHealth) {
+        response.setHeader("Retry-After", "1");
+        sendJson(response, 503, { error: "开发服务正在短暂重启，请稍后重试。" });
+        return;
+      }
+      if (this.options.developmentRotationEnabled && !isHealth) {
+        this.developmentRequests.add(response);
+        const remove = (): void => { this.developmentRequests.delete(response); };
+        response.once("finish", remove);
+        response.once("close", remove);
+      }
       void this.handle(request, response).catch((error: unknown) => {
         this.options.logger?.error("dashboard request failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -369,6 +439,11 @@ export class DashboardServer {
       });
     });
     server.on("upgrade", (request, socket, head) => {
+      if (this.developmentDraining) { socket.destroy(); return; }
+      if (this.options.developmentRotationEnabled && (request.url ?? "").split("?", 1)[0] !== "/tmux-dashboard/terminal") {
+        this.developmentSockets.add(socket);
+        socket.once("close", () => this.developmentSockets.delete(socket));
+      }
       try { this.handleUpgrade(request, socket, head); }
       catch (error) {
         this.options.logger?.warn("websocket upgrade failed", {
@@ -414,6 +489,47 @@ export class DashboardServer {
     });
   }
 
+  /** Freeze new requests briefly only after all owned and shared work appears idle. */
+  public async prepareDevelopmentRotation(isDispatcherIdle: () => boolean, noUnsafeChildren: () => Promise<boolean>): Promise<boolean> {
+    if (!this.options.developmentRotationEnabled || this.developmentDraining || !this.server) return false;
+    const blocked = (): boolean => {
+      try {
+        return !isDispatcherIdle() || this.options.db.hasActiveDevelopmentRecovery()
+          || !this.workbench.isIdleForDevelopmentRotation || !this.resetCredits.isIdleForDevelopmentRotation
+          || this.downloadUploads.hasIncompleteUploads || Boolean(this.options.tmuxDashboard?.hasIncompleteUploads)
+          || Boolean(this.options.tmuxDashboard?.hasActiveDevelopmentOperations)
+          || this.hostDisk.hasActiveOperations
+          || this.mobileAndroidBuild.hasActiveOperations || this.mobileWebBuild.hasActiveOperations
+          || this.mobileIosOta.hasActiveOperations || this.mobileIosTestflight.hasActiveOperations
+          || this.mobileIosDeviceInstall.hasActiveOperations || this.jjTools.hasActiveOperations
+          || Boolean(this.personal && !this.personal.isIdleForDevelopmentRotation)
+          || [...this.localDemoProcesses.values()].some((child) => child.exitCode === null && child.signalCode === null)
+          || Boolean(this.options.codexHistory?.listWorkbenchRuns().some((run) => run.state === "running" || run.state === "cancelling"))
+          || this.developmentSockets.size > 0
+          || [...this.developmentRequests].some((response) => !String(response.getHeader("content-type") ?? "").toLowerCase().startsWith("text/event-stream"));
+      } catch { return true; }
+    };
+    if (blocked()) return false;
+    this.developmentDraining = true;
+    let prepared = false;
+    try {
+      if (this.personal && !this.personal.pauseForDevelopmentRotation()) return false;
+      // Both stop methods prevent new scheduled work before awaiting in-flight work.
+      await Promise.all([this.workbench.stop(), this.resetCredits.stop()]);
+      if (blocked() || !await noUnsafeChildren() || blocked()) return false;
+      prepared = true;
+      return true;
+    } finally {
+      if (!prepared) this.cancelDevelopmentRotation();
+    }
+  }
+
+  public cancelDevelopmentRotation(): void {
+    if (!this.developmentDraining) return;
+    this.developmentDraining = false;
+    if (this.server) { this.workbench.start(); this.resetCredits.start(); this.personal?.start(); }
+  }
+
   public async stop(): Promise<void> {
     const server = this.server;
     this.server = null;
@@ -427,6 +543,7 @@ export class DashboardServer {
     this.personal = undefined;
     await this.resetCredits.stop();
     await this.workbench.stop();
+    await this.hostDisk.stop();
     for (const client of this.eventClients.keys()) client.end();
     this.eventClients.clear();
     this.mobileStreamTickets.clear();
@@ -702,6 +819,7 @@ export class DashboardServer {
         this.auth.currentDeviceId(request),
         () => this.auth.isAuthorized(request),
         this.auth.connectionAuthorization(request),
+        this.options.codexHistory,
       );
       return;
     }
@@ -1446,7 +1564,111 @@ export class DashboardServer {
       return;
     }
     if (request.method === "GET" && url.pathname === "/healthz") {
+      if (this.options.developmentRotationEnabled) response.setHeader("X-Bridge-Dev-Watcher-Pid", String(process.pid));
       sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (url.pathname === "/api/system/host-disk" && request.method === "GET") {
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        const result = await this.hostDisk.status();
+        if (this.requireAuthorization(request, response)) sendJson(response, 200, result);
+      } catch (error) {
+        if (this.requireAuthorization(request, response)) sendJson(response, error instanceof HostDiskError ? error.statusCode : 503, {
+          error: error instanceof HostDiskError ? error.message : "磁盘管理暂不可用。",
+        });
+      }
+      return;
+    }
+    if (request.method === "POST" && (url.pathname === "/api/system/host-disk/scan" || url.pathname === "/api/system/host-disk/cancel")) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        if (url.pathname.endsWith("/cancel")) this.hostDisk.cancel();
+        else {
+          let body: Record<string, unknown>;
+          try { body = await readJsonBody(request); }
+          catch { throw new HostDiskError("请求内容无效。"); }
+          if (typeof body.minimumBytes !== "number") throw new HostDiskError("文件大小阈值无效。");
+          this.hostDisk.start(body.minimumBytes, this.auth.connectionAuthorization(request));
+        }
+        sendJson(response, 202, { ok: true });
+      } catch (error) {
+        sendJson(response, error instanceof HostDiskError ? error.statusCode : 503, {
+          error: error instanceof HostDiskError ? error.message : "磁盘扫描暂不可用。",
+        });
+      }
+      return;
+    }
+    if (request.method === "POST" && (url.pathname === "/api/system/host-disk/files/prepare-delete" || url.pathname === "/api/system/host-disk/files/delete")) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        let body: Record<string, unknown>;
+        try { body = await readJsonBody(request); }
+        catch { throw new HostDiskError("请求内容无效。"); }
+        const authorized = this.auth.connectionAuthorization(request);
+        if (url.pathname.endsWith("/prepare-delete")) {
+          if (typeof body.path !== "string" || typeof body.resultAt !== "string" || (body.source !== "current" && body.source !== "previous")) {
+            throw new HostDiskError("文件选择无效，请刷新结果。");
+          }
+          const result = await this.hostDisk.prepareDelete({ path: body.path, source: body.source, resultAt: body.resultAt }, authorized);
+          if (this.requireAuthorization(request, response)) sendJson(response, 200, result);
+        } else {
+          if (typeof body.token !== "string") throw new HostDiskError("删除确认无效，请重新选择文件。");
+          const result = await this.hostDisk.deleteFile(body.token, authorized);
+          // The file may already be gone even if the device was revoked during rm.
+          if (this.requireAuthorization(request, response)) sendJson(response, 200, result);
+        }
+      } catch (error) {
+        if (response.destroyed) return;
+        sendJson(response, error instanceof HostDiskError ? error.statusCode : 503, {
+          error: error instanceof HostDiskError ? error.message : "文件删除暂不可用，请刷新后重试。",
+        });
+      }
+      return;
+    }
+    const hostProcessTerminate = /^\/api\/system\/host-processes\/(\d+)\/terminate$/.exec(url.pathname);
+    if (request.method === "POST" && hostProcessTerminate) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      response.setHeader("Cache-Control", "no-store");
+      let body: Record<string, unknown>;
+      try { body = await readJsonBody(request); }
+      catch { sendJson(response, 400, { error: "请求内容无效。" }); return; }
+      if (typeof body.identity !== "string") { sendJson(response, 400, { error: "进程标识无效，请刷新后重试。" }); return; }
+      if (!this.hostProcesses.terminate) { sendJson(response, 503, { error: "结束进程暂不可用。" }); return; }
+      try {
+        const result = await this.hostProcesses.terminate(Number(hostProcessTerminate[1]), body.identity, this.auth.connectionAuthorization(request));
+        sendJson(response, 200, result);
+      } catch (error) {
+        sendJson(response, error instanceof HostProcessError ? error.statusCode : 503, {
+          error: error instanceof HostProcessError ? error.message : "结束进程失败，请刷新后重试。",
+        });
+      }
+      return;
+    }
+    const hostProcessDetail = /^\/api\/system\/host-processes\/(\d+)$/.exec(url.pathname);
+    if (request.method === "GET" && (url.pathname === "/api/system/host-processes" || hostProcessDetail)) {
+      response.setHeader("Cache-Control", "no-store");
+      const controller = new AbortController();
+      const onClose = (): void => { if (!response.writableEnded) controller.abort(); };
+      response.once("close", onClose);
+      try {
+        const result = hostProcessDetail
+          ? await this.hostProcesses.detail(Number(hostProcessDetail[1]), url.searchParams.get("started") ?? "", controller.signal)
+          : await this.hostProcesses.snapshot(controller.signal);
+        if (controller.signal.aborted || response.destroyed) return;
+        if (!this.requireAuthorization(request, response)) return;
+        sendJson(response, 200, result);
+      } catch (error) {
+        if (controller.signal.aborted || response.destroyed) return;
+        if (!this.requireAuthorization(request, response)) return;
+        sendJson(response, error instanceof HostProcessError ? error.statusCode : 503, {
+          error: error instanceof HostProcessError ? error.message : "主机进程暂不可用，请检查主机权限。",
+        });
+      } finally {
+        response.removeListener("close", onClose);
+      }
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/system/health") {
@@ -3836,7 +4058,7 @@ export class DashboardServer {
       this.appendLocalDemoLog(id, `[launcher] ${startScript} ${target.startArgs.join(" ")}`);
       const child = spawn(startScript, target.startArgs, {
         cwd: workingDirectory,
-        env: { ...process.env, PYTHONUNBUFFERED: "1" },
+        env: { ...process.env, ...target.startEnv, PYTHONUNBUFFERED: "1" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -3913,8 +4135,18 @@ export class DashboardServer {
     }
     const suffix = url.pathname.slice(target.prefix.length) || "/";
     const targetPath = `${target.preservePrefix ? url.pathname : suffix}${url.search}`;
+    const rewriteUrls = target.rewriteRootUrls && (request.method === "GET" || request.method === "HEAD")
+      && (suffix === "/" || /^\/static\/.+\.(?:html|js|css)$/.test(suffix));
     await new Promise<void>((resolve) => {
       const headers = { ...request.headers };
+      if (rewriteUrls) {
+        // Only transform complete, uncompressed page sources. API data and photos stay streamed.
+        headers["accept-encoding"] = "identity";
+        delete headers.range;
+        delete headers["if-range"];
+        delete headers["if-none-match"];
+        delete headers["if-modified-since"];
+      }
       delete headers.host;
       delete headers.connection;
       delete headers.cookie;
@@ -3946,7 +4178,21 @@ export class DashboardServer {
           ) continue;
           response.setHeader(name, value);
         }
-        upstreamResponse.pipe(response);
+        if (rewriteUrls && response.statusCode === 200 && !upstreamResponse.headers["content-encoding"]
+          && /^(?:text\/(?:html|javascript|css)|application\/javascript)(?:;|$)/i.test(upstreamResponse.headers["content-type"] ?? "")) {
+          for (const name of ["content-length", "etag", "last-modified", "accept-ranges"]) response.removeHeader(name);
+          let source = "";
+          upstreamResponse.setEncoding("utf8");
+          upstreamResponse.on("data", (chunk: string) => { source += chunk; });
+          upstreamResponse.once("end", () => {
+            const content = source.replace(/(["'`(])(?=\/(?:static|api)\/)(?!\/api\/local-demos\/)/g, `$1${target.prefix}`);
+            if (request.method !== "HEAD") response.setHeader("Content-Length", Buffer.byteLength(content));
+            response.end(content);
+          });
+          upstreamResponse.once("error", (error) => response.destroy(error));
+        } else {
+          upstreamResponse.pipe(response);
+        }
         upstreamResponse.once("end", resolve);
         upstreamResponse.once("error", resolve);
       });
@@ -4346,8 +4592,11 @@ function isSpaRoute(pathname: string): boolean {
     || pathname === "/system-management/shortcuts"
     || pathname === "/system-management/usage"
     || pathname === "/system-management/health"
+    || pathname === "/system-management/host-processes"
+    || pathname === "/system-management/host"
     || pathname === "/system-management/backups"
     || pathname === "/system-management/workspaces"
+    || pathname === "/system-management/sessions"
     || pathname === "/system-management/settings"
     || pathname === "/system-management/apps"
     || pathname === "/system-management/app-tools"

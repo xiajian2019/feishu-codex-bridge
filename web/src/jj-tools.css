@@ -1,4 +1,4 @@
-.jj-page { max-width: 1420px; margin: 0 auto; padding: 12px 20px 28px; }
+.jj-page { padding: 12px var(--page-gutter) 28px; }
 .jj-actions, .jj-builds, .jj-run-meta, .jj-console-footer, .jj-log-filter { display: flex; align-items: center; gap: 10px; }
 .jj-card { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
 .jj-tabs { display: flex; gap: 8px; margin-bottom: 12px; }

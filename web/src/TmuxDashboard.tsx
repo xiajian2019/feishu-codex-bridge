@@ -28,7 +28,7 @@ import {
 } from "./tmux-codex-account.js";
 import type { CodexUsageAccount } from "./types.js";
 import { useSystemNavigation } from "./WebNavigation.js";
-import { copyMobileText, getBridgeOrigin, getMobileConnection, isMobileApp, MOBILE_RESUME_EVENT } from "./mobile-runtime.js";
+import { copyMobileText, getMobileConnection, isMobileApp, MOBILE_RESUME_EVENT } from "./mobile-runtime.js";
 import { getConfiguredGlobalMacHost } from "./bridge-global-config.js";
 import { bridgeTransportMayBeReachable } from "./connection-state.js";
 import { getTmuxTerminalRenderTheme } from "./tmux-terminal-theme.js";
@@ -54,6 +54,7 @@ const RequirementPool = lazy(() => import("./RequirementPool.js").then((module) 
 const TmuxMessageComposer = lazy(() => import("./TmuxMessageComposer.js").then((module) => ({ default: module.TmuxMessageComposer })));
 const TmuxHistoryInspector = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
 const TmuxGitChangesInspector = lazy(() => import("./TmuxGitChanges.js").then((module) => ({ default: module.TmuxGitChanges })));
+const TmuxCodexProcesses = lazy(() => import("./TmuxCodexProcesses.js").then((module) => ({ default: module.TmuxCodexProcesses })));
 
 type TmuxSession = {
   id: string;
@@ -481,11 +482,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   }, [terminalSelection, filePreview, active]);
   const [terminalHistoryActive, setTerminalHistoryActive] = useState(false);
   const [sessionInspector, setSessionInspector] = useState<SessionInspector | null>(null);
+  const [codexProcessesOpen, setCodexProcessesOpen] = useState(false);
   const [requirementSession, setRequirementSession] = useState<TmuxSession | null>(null);
   useMobileBack(createOpen, () => { if (!createBusy) setCreateOpen(false); }, 100);
   useMobileBack(Boolean(sessionEditTargetId), () => { if (!sessionEditBusy) setSessionEditTargetId(null); }, 100);
   useMobileBack(trackedTaskOpen, () => { if (!trackedTaskBusy) setTrackedTaskOpen(false); }, 100);
   useMobileBack(Boolean(sessionInspector), () => setSessionInspector(null), 900);
+  useMobileBack(codexProcessesOpen, () => setCodexProcessesOpen(false), 900);
   useMobileBack(projectPickerOpen, () => setProjectPickerOpen(false), 110);
   useEffect(() => {
     setConnectionBannerDismissed(false);
@@ -508,8 +511,6 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const sessionsRequestRef = useRef<{ controller: AbortController; promise: Promise<TmuxSession[] | null> } | null>(null);
   const sessionsLastLoadedAtRef = useRef(0);
   const sessionsVisibilityRef = useRef(document.visibilityState);
-  const sessionApiResponseRef = useRef("");
-  const sessionApiStatusRef = useRef<number | null>(null);
   const restoreSessionDetailRef = useRef(shouldRestoreSessionDetail);
   const handledPersonalLocation = useRef<string | null>(null);
   const codexUsageRequestSequenceRef = useRef(0);
@@ -530,6 +531,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [sessionInspector]);
+
+  useEffect(() => {
+    if (!codexProcessesOpen) return;
+    const closeOnEscape = (event: KeyboardEvent): void => { if (event.key === "Escape") setCodexProcessesOpen(false); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [codexProcessesOpen]);
 
   useEffect(() => {
     if (!openToolbarMenu) return;
@@ -605,15 +613,13 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
     const promise = (async (): Promise<TmuxSession[] | null> => {
       try {
         // Account discovery is loaded separately and cannot hold up the session list.
-        const { status, rawResponse } = await requestTmuxSessions(API_ROOT + "/sessions?includeHomes=0", {
+        const { rawResponse } = await requestTmuxSessions(API_ROOT + "/sessions?includeHomes=0", {
           signal: controller.signal,
           onRetry: (details) => console.warn("[tmux-sessions] retrying transient list failure", {
             ...details, visibility: document.visibilityState, online: navigator.onLine,
           }),
         });
         if (controller.signal.aborted || requestSequence !== sessionsLoadSequenceRef.current) return null;
-        sessionApiResponseRef.current = rawResponse;
-        sessionApiStatusRef.current = status;
         let result: { sessions?: unknown[]; error?: string };
         try { result = JSON.parse(rawResponse) as typeof result; }
         catch { throw new Error("The sessions API returned invalid JSON."); }
@@ -722,33 +728,6 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
       window.removeEventListener("online", refreshWhenOnline);
     };
   }, [backendStatus]);
-
-  const copySessionsApiResponse = async (): Promise<void> => {
-    const rawResponse = sessionApiResponseRef.current;
-    if (!rawResponse) {
-      setToast({ message: "No sessions API response has been received yet.", isError: true });
-      return;
-    }
-    let body: unknown = rawResponse;
-    try {
-      body = JSON.parse(rawResponse) as unknown;
-    } catch {
-      // Keep the original response text for non-JSON errors.
-    }
-    const payload = JSON.stringify({
-      request: { method: "GET", url: getBridgeOrigin() + API_ROOT + "/sessions?includeHomes=0" },
-      response: { status: sessionApiStatusRef.current, body },
-    }, null, 2);
-    try {
-      await copyTextToClipboard(payload);
-      setToast({ message: "Copied GET /tmux-dashboard/api/sessions request and response.", isError: false });
-    } catch (copyError) {
-      setToast({
-        message: copyError instanceof Error ? copyError.message : "Could not copy the sessions API response.",
-        isError: true,
-      });
-    }
-  };
 
   const copyTerminalSelection = async (): Promise<void> => {
     if (!terminalSelection?.text) return;
@@ -2300,6 +2279,15 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                 } : undefined}
               />
               <button
+                className="dashboard-action dashboard-icon-button"
+                type="button"
+                onClick={() => setCodexProcessesOpen(true)}
+                aria-label="Codex 进程管理"
+                title="Codex 进程管理"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12h4l2-6 4 12 2-6h6" /></svg>
+              </button>
+              <button
                 className={`dashboard-action dashboard-icon-button dashboard-refresh-button${sessionsRefreshing ? " is-refreshing" : ""}`}
                 type="button"
                 onClick={() => void refreshSessionsList()}
@@ -2326,15 +2314,6 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                   <path d="M12 7v5l3 2" />
                 </svg>
               </button>
-              {import.meta.env.DEV ? (
-                <button
-                  className="dashboard-action dashboard-copy-api"
-                  type="button"
-                  onClick={() => void copySessionsApiResponse()}
-                  aria-label="Copy the latest sessions API request and response"
-                  title="Copy the latest sessions API request and response"
-                >⧉</button>
-              ) : null}
               <button
                 className="dashboard-add dashboard-icon-button"
                 type="button"
@@ -2571,6 +2550,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             disabled={!selectedSession}
             sendDisabled={!selectedSession || terminalStatus !== "ATTACHED"}
             sending={sendingMessage}
+            codexCommandsEnabled={active && !terminalInputEnabled}
             placeholder={selectedSession ? (terminalInputEnabled ? "输入终端命令…" : "Message the Codex session…") : "Select a session to start messaging"}
             onSubmit={sendMessage}
             onSchedule={async (id: string, text: string, attachments: RequirementAttachment[], scheduledAt: number) => {
@@ -2762,6 +2742,22 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
           </section>
         </div>
       ) : null}
+      {codexProcessesOpen && active ? <Suspense fallback={null}><TmuxCodexProcesses
+        onClose={() => setCodexProcessesOpen(false)}
+        onOpenSession={(pane) => {
+          void (async () => {
+            let target = sessions.find((session) => session.id === pane.sessionId && session.createdAt === pane.sessionCreatedAt && !session.endedAt && !session.suspendedAt);
+            if (!target) {
+              const refreshed = await loadSessions(true);
+              target = refreshed?.find((session) => session.id === pane.sessionId && session.createdAt === pane.sessionCreatedAt && !session.endedAt && !session.suspendedAt);
+            }
+            if (!target) { setToast({ message: "Session 已结束或重建，请刷新进程列表。", isError: true }); return; }
+            setCodexProcessesOpen(false);
+            openSession(target);
+            setToast({ message: `已打开 Session；目标为窗口 ${pane.windowIndex}、${pane.paneId}，需要时请在 tmux 内切换。`, isError: false });
+          })();
+        }}
+      /></Suspense> : null}
       {toast ? <div className={`dashboard-toast${toast.isError ? " is-error" : ""}`} role="status">{toast.message}</div> : null}
     </main>
   );

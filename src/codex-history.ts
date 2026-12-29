@@ -661,6 +661,14 @@ export class CodexHistoryService {
     return this.resolveHomes().map(toPublicHome);
   }
 
+  /** A short-lived reader for an explicitly configured Home. The caller
+   * closes it after one preview, without loading the History list or cache. */
+  public openSessionReader(homeId: string): Pick<CodexAppServerQueryClient, "listThreads" | "readThread" | "listThreadTurns" | "close"> {
+    const home = this.resolveHomes().find(candidate => candidate.id === homeId && candidate.available);
+    if (!home) throw new Error("当前 Codex 账号不可用。");
+    return this.createClient(home);
+  }
+
   public setThreadHomePreference(threadId: string, preferredHomeId: string): {
     threadId: string;
     preferredHomeId: string;

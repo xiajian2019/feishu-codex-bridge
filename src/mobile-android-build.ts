@@ -182,6 +182,8 @@ function fileIdentity(path: string): string | null {
 export class MobileAndroidBuild {
   private readonly children = new Map<string, ChildProcess>();
 
+  get hasActiveOperations(): boolean { return this.children.size > 0; }
+
   status(app: StoredMobileApp): MobileAndroidBuildStatus {
     if (!app.android) return { available: false, sourcePath: null, scriptPath: null, state: "idle", unavailableReason: "该 App 未配置 Android。" };
     const config = app.android;

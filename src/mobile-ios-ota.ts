@@ -41,6 +41,8 @@ export class MobileIosOta {
   private publishState: PublishState = { state: "idle" };
   private child: ChildProcess | null = null;
 
+  get hasActiveOperations(): boolean { return this.child !== null; }
+
   constructor(options: { directory?: string; source?: string } = {}) {
     const explicit = options.directory ?? process.env.FEISHU_CODEX_BRIDGE_IOS_OTA_DIR?.trim();
     const local = join(process.cwd(), "ios/App/build/ios-ota");

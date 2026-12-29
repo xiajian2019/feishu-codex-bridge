@@ -11,7 +11,7 @@
 | 功能 | 用途 |
 | --- | --- |
 | Tmux Dashboard | 从手机或浏览器查看 Bridge 主机上已有的 tmux session，向选中的 Codex session 发送消息，并浏览该 session 工作目录中的文件；可用 `tmux-resurrect` + `tmux-continuum` 按 Session 保存、挂起，并在重启后通过 CLI 手动恢复。 |
-| 工作台 | 在 `/personal` 查看活跃 Tmux 会话及最近提交，切换到共享空间、App 管理，处理邮件和个人跟进。可按来源启用 Codex CLI 分析。详见[连接邮箱与使用说明](doc/personal-agent-workbench-assessment-2026-12-20.md)。 |
+| 工作台 | 在 `/personal` 查看最近会话、进入[Session 管理（试用）](doc/session-manager-plan.md)、切换到共享空间或 App 管理。Session 管理可筛选「需要我」，向前台 Codex 发送消息和附件、跟随回复、展开执行记录、处理已识别的提问与审批，并在对话、实时终端输出及概览间切换。手选历史只供查阅，原 Tmux 入口保持不变。工作台也支持处理邮件和个人跟进。可按来源启用 Codex CLI 分析。详见[连接邮箱与使用说明](doc/personal-agent-workbench-assessment-2026-12-20.md)。 |
 | 飞书 Direct | 从飞书提交文字、图片或文件任务，查看执行状态、续问或取消任务。 |
 | Web Task Desk | 从浏览器为已登记项目创建 Codex 任务，查看运行记录、附加文件、续问和处理支持的重试/审核操作。 |
 | 远程桌面 | 使用已配对的浏览器或手机 App 连接 Bridge 主机的屏幕共享；使用前需在 Mac 上启用并配置屏幕共享。详见[远程桌面指南](doc/remote-desktop.md)。 |
@@ -19,9 +19,14 @@
 | 本机 Demo | 从统一目录发现并打开 Bridge 主机上运行的本地模型/实验 Demo；入口通过 Bridge 代理，不要求手机直连 Demo 的 Python 端口。 |
 | 上传下载 | 系统管理 → 上传下载，支持多选上传、进度、取消和同名自动编号；也可提交链接，由 Mac 通过配置的 VPN/HTTP/SOCKS 代理预览或下载。文件保存到 `~/Downloads`。 |
 | 共享空间 | 已配对设备双向共享文字、链接与附件，离线后恢复同步；支持 WebRTC 直连和独立 TURN 中继配置。详见[共享空间说明](doc/shared-space.md)。 |
+| 主机进程 | 系统管理 → 主机进程，查看 Bridge 主机的 CPU、内存和进程占用，按 CPU、macOS 系统内存或 RSS 排序并查看进程详情；确认后可向单个进程发送 SIGKILL（kill -9）；仅在页面处于前台时刷新。 |
 | 设备与运维 | 配对和撤销浏览器设备，查看运行状态；每天凌晨 1 点自动备份 SQLite，也可手动创建、校验和恢复。 |
 
 Tmux Dashboard 默认通过 Composer 给选中的 Codex session 发送消息；需要执行 Shell 命令或操作全屏终端程序时，可以显式开启“终端输入”模式，让 xterm 按键直接进入当前 tmux session。两种输入入口彼此独立。它连接的是 Bridge 主机上的 tmux，不会进入 pane 里可能通过 SSH 登录的另一台机器。
+
+Session 列表顶部的“Codex 进程管理”显示 Bridge 主机当前用户的 Codex 进程、内存、运行时间和可识别的 tmux 归属；打开面板时每 20 秒刷新一次，也可手动刷新。macOS 优先显示系统内存占用，并可按需查看堆分类、压缩或换出及历史峰值；读取失败时显示 RSS，口径不同，不应直接相加。内存分类不能单独证明泄漏或确定具体数据来源。
+
+可定位的前台 tmux Codex 支持确认后向单个 PID 发送 SIGTERM；操作前重新核对进程和 pane 身份，不自动结束其他进程或升级为强制结束。退出不一定代表子进程已停止，也可能关闭直接运行 Codex 的 pane。app-server、Codex App 和无法可靠归属的进程只读展示；忙闲状态未知，系统不会自动结束进程。Session 的“挂起”仍会停止整个 Session，其快照恢复边界与进程结束不同。
 
 tmux 快照安装与进程恢复白名单见 [tmux Session 快照说明](doc/tmux-resurrect.md)。
 
@@ -82,7 +87,10 @@ feishu-codex-bridge install
 2. 在 Mac 上运行 `feishu-codex-bridge web:pair`，按命令提示完成浏览器配对。
 3. 在 iPhone Safari 打开配对时显示的 Bridge 地址，并进入 `/tmux-dashboard`。
 
-配对后也可以进入 `/demos`，从“本机 Demo”目录启动或打开本机实验页面。页面通过 `/api/local-demos` 获取入口配置；当前登记了食物拍照识别、OpenAI CLIP 食物检索、SQLite-vec 索引管理、食物实体与语义搜索、AI Infra 学习台五个入口。Bridge 通过固定代理目标访问，启动按钮只允许启动登记的本机脚本，不接受浏览器传入的任意命令。登记入口不代表对应 Demo 已安装或可访问；AI Infra 入口默认查找同级 `ai-infra-learning-app` checkout，也可通过 `FEISHU_CODEX_AI_INFRA_ROOT` 指定路径。
+配对后可在 `/demos` 启动或打开本机实验页面。页面通过 `/api/local-demos` 获取入口配置，当前包括 AI Infra 学习台、食物实体与语义搜索、三餐有谱、食物拍照识别、食量实验室、OpenAI CLIP 食物检索和 SQLite-vec 索引管理。Bridge 使用固定代理目标，启动按钮只允许执行登记的本机脚本，不接受浏览器传入的任意命令。
+
+各 Demo 需要单独安装。食量实验室通过 `/api/local-demos/food-photo-flywheel/` 访问本机 `127.0.0.1:43130`，已运行时可直接打开，未运行时由 Bridge 调用 Demo 根目录下的 `food-photo-flywheel/start.sh`。Demo 根目录默认为同级 `ai_work/demo`，可用 `FEISHU_CODEX_DEMO_ROOT` 指定。AI Infra 默认查找同级 `ai-infra-learning-app` checkout，也可通过 `FEISHU_CODEX_AI_INFRA_ROOT` 指定路径。
+
 配对后进入“系统管理 → 上传下载”（`/system-management/uploads`），可上传本地文件或切换到“链接下载”预览与下载链接；旧 `/link-tools` 地址会跳转到链接下载标签。链接只处理 `http://` 和 `https://`，预览限制为图片、PDF 和文本类内容；HTML 以安全文本显示，不执行远程脚本。下载由 Mac 保存到 `~/Downloads`，优先使用 `codex.env.HTTP_PROXY/HTTPS_PROXY`，未配置时沿用 Bridge 进程的网络环境。
 
 文件上传使用可恢复的分块流：浏览器和 Composer 默认使用最多 3 个并发的 8 MiB 分片，服务端分别写入临时分片并在完成时按序合并；旧客户端仍可使用单 offset 分块协议。客户端会重试已提交但响应丢失的分片，并在完成接口超时后查询结果。Composer 会显示读取、上传、分块确认和保存阶段，上传失败会保留草稿并给出错误；这条链路不使用单请求 35 MiB 缓冲。
@@ -130,7 +138,12 @@ bun run test
 bun run build
 ```
 
+开发环境可用 `bun run dev:start`、`bun run dev:status` 和 `bun run dev:stop` 管理 17310 API 与 5173 Vite。开发 API 保留 Bun `--watch`，由外层监督器统计重载并在默认 100 次后择空轮换；启动前可用 `FEISHU_CODEX_BRIDGE_DEV_MAX_RELOADS=100` 调整次数。阈值在启动监督器时读取，已运行的旧 watcher 需要下一次开发服务重启后才使用新机制。
+
+轮换前会等待 Task Desk、Codex 历史续聊、未完成上传、Demo 和其他受影响的子进程结束，阻止新请求进入短暂关闭窗口；tmux session 不会被结束，但网页连接需要重连。监督器会对 watcher 意外退出做退避重启，并在持续健康检查失败时请求安全轮换；如果 API 无法确认安全关闭，它不会强杀正在运行的进程。共享数据库中存在其他实例或无法确认归属的活动任务时，自动启动会等待，避免把它们误判为中断；需要检查并处理遗留状态后才会继续。上述机制只用于开发 API，不控制安装版 7310 服务。
+
 - [功能路线图](doc/product-review-roadmap.md)
+- [独立 Session 管理页试用方案](doc/session-manager-plan.md)
 - [阶段交付与验证记录](doc/phase-one-checklist.md)
 - [浏览器验收清单](doc/browser-smoke-checklist.md)
 - [内部演示资料](doc/internal-pilot/README.md)

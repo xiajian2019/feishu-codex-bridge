@@ -222,6 +222,8 @@ export class ResetCreditService {
   constructor(private readonly store: ResetCreditStore, private readonly history?: ResetCreditHistory,
     private readonly now: () => number = Date.now) {}
 
+  get isIdleForDevelopmentRotation(): boolean { return !this.running && !this.active; }
+
   start(): void {
     if (!this.stopping || !this.history) return;
     this.stopping = false;

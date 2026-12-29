@@ -1,7 +1,6 @@
 .crash-diagnostics-panel {
   box-sizing: border-box;
-  width: min(100%, 840px);
-  margin: 16px auto;
+  margin-block: 16px;
   padding: 16px;
   border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
   border-radius: 12px;

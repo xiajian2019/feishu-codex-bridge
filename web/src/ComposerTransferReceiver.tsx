@@ -33,7 +33,8 @@ type ComposerTransferReceiverProps = {
   sessionCreatedAt: number | null;
   onImportText: (text: string) => void;
   onImportFile: (file: File) => Promise<void>;
-  onImportAssets: (adoption: ComposerAssetAdoption) => Promise<void>;
+  // Editors that only submit upload IDs use the existing File import path.
+  onImportAssets?: (adoption: ComposerAssetAdoption) => Promise<void>;
   onClose: () => void;
 };
 
@@ -167,7 +168,7 @@ export function ComposerTransferReceiver({ sessionId, sessionCreatedAt, onImport
     setImporting(true);
     setError(null);
     try {
-      if (supportsComposerAssets() && sessionId && transfer.items.length > 0) {
+      if (onImportAssets && supportsComposerAssets() && sessionId && transfer.items.length > 0) {
         assetAttempt.current = transfer.transferId;
         const adoption = await adoptComposerTransfer(sessionId, sessionCreatedAt, target!.targetId, transfer.transferId);
         const received = new Set(adoption.assets.map((item) => item.itemId));

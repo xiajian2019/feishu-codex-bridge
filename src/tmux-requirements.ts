@@ -108,6 +108,7 @@ export function createRequirementTmux(options: { db: StateDatabase; operations: 
         await enter(target.paneId, async () => {
           if (!isCurrent()) throw new NotReady("调度状态已变化。");
           await current(target);
+          if (!isCurrent()) throw new NotReady("调度状态已变化。");
         });
         db.finishTmuxSessionAction(actionId, "sent");
         return { state: "sent" };

@@ -467,12 +467,17 @@ export interface IosTestflightStatus {
   state: "idle" | "running" | "succeeded" | "failed";
   buildNumber: number | null;
   nextBuildNumber: number;
+  nextBetaGroupName?: string;
   betaGroupName: string;
-  betaGroupState: "pending" | "added" | "failed" | null;
+  betaGroupState: "pending" | "added" | "failed" | "compliance" | null;
   betaGroupMessage?: string;
   message?: string;
   startedAt?: string;
   finishedAt?: string;
+}
+
+export function testflightBusy(status?: IosTestflightStatus): boolean {
+  return status?.state === "running" || (status?.state === "succeeded" && status.betaGroupState === "pending");
 }
 
 export async function fetchIosTestflightApps(): Promise<IosTestflightApp[]> {

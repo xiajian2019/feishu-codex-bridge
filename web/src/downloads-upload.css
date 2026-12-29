@@ -1,4 +1,4 @@
-.downloads-upload-page { width: min(1080px, 100%); margin: 0 auto; padding: 20px 28px 40px; }
+.downloads-upload-page { padding: 20px var(--page-gutter) 40px; }
 .downloads-upload-header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .downloads-upload-header h1 { margin: 0; font-size: 22px; }
 .downloads-upload-header > span, .downloads-upload-note, .downloads-upload-state, .downloads-upload-file > span { color: var(--muted); font-size: 12px; }
@@ -20,7 +20,7 @@
 .downloads-upload-error, .downloads-upload-state .is-error { color: var(--danger); }
 .downloads-upload-error { grid-column: 1 / -1; font-size: 13px; margin: 0; }
 @media (max-width: 760px) {
-  .downloads-upload-page { padding: 16px 14px 28px; }
+  .downloads-upload-page { padding-block: 16px 28px; }
   .downloads-upload-card { padding: 12px; }
   .downloads-upload-item { grid-template-columns: minmax(0, 1fr); }
   .downloads-upload-state { justify-content: flex-start; flex-wrap: wrap; }

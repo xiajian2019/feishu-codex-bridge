@@ -46,6 +46,8 @@ export interface DispatcherOptions {
   workerRunner: WorkerRunner;
   larkOutboxEnabled?: boolean;
   serviceInstanceId?: string;
+  /** Persist queue ownership only for the supervised development instance. */
+  persistQueuedOwner?: boolean;
   logger?: Logger;
   captureWorkspaceSnapshot?: (directory: string) => Promise<GitWorkspaceSnapshot>;
   worktreeRoot?: string;
@@ -66,6 +68,7 @@ export class Dispatcher {
   private readonly workerRunner: WorkerRunner;
   private readonly larkOutboxEnabled: boolean;
   private readonly serviceInstanceId: string;
+  private readonly persistQueuedOwner: boolean;
   private readonly logger: Logger;
   private readonly captureWorkspaceSnapshot?: (directory: string) => Promise<GitWorkspaceSnapshot>;
   private readonly worktreeRoot: string;
@@ -84,6 +87,7 @@ export class Dispatcher {
     this.workerRunner = options.workerRunner;
     this.larkOutboxEnabled = options.larkOutboxEnabled ?? true;
     this.serviceInstanceId = options.serviceInstanceId ?? randomUUID();
+    this.persistQueuedOwner = options.persistQueuedOwner ?? false;
     this.logger = options.logger ?? consoleLogger;
     this.captureWorkspaceSnapshot = options.captureWorkspaceSnapshot;
     this.worktreeRoot = resolve(options.worktreeRoot ?? defaultTaskWorktreeRoot());
@@ -222,7 +226,7 @@ export class Dispatcher {
       if (previous.normalized_request_json !== normalizedRequestJson) throw new WebTaskSubmissionConflictError();
       const task = this.db.getTask(previous.task_guid);
       if (!task) throw new Error("已确认的任务记录不存在。");
-      if (task.state === "QUEUED") {
+      if (task.state === "QUEUED" && this.ownsQueuedWebRun(previous.run_id)) {
         const ready = await this.ensureTaskWorkspaceReady(task.task_guid, previous.run_id);
         if (ready) this.enqueueWebRun(previous.run_id);
       }
@@ -297,6 +301,7 @@ export class Dispatcher {
     const promptText = promptSections.join("\n");
     const submission = this.db.claimWebTaskSubmission({
       idempotencyKey,
+      ...(this.persistQueuedOwner ? { serviceInstanceId: this.serviceInstanceId } : {}),
       normalizedRequestJson,
       task: routedTask,
       inputText: serializeTaskInput(routedTask.input),
@@ -306,7 +311,7 @@ export class Dispatcher {
     });
     const runId = submission.status === "created" ? submission.claim.runId : submission.submission.run_id;
     const claimedTaskGuid = submission.status === "created" ? submission.claim.taskGuid : submission.submission.task_guid;
-    const ready = await this.ensureTaskWorkspaceReady(claimedTaskGuid, runId);
+    const ready = this.ownsQueuedWebRun(runId) && await this.ensureTaskWorkspaceReady(claimedTaskGuid, runId);
     if (ready) this.enqueueWebRun(runId);
     await this.pump();
     const task = this.db.getTask(claimedTaskGuid);
@@ -331,7 +336,7 @@ export class Dispatcher {
         throw new WebTaskSubmissionConflictError();
       }
       const task = this.db.getTask(taskGuid);
-      if (task?.state === "QUEUED") {
+      if (task?.state === "QUEUED" && this.ownsQueuedWebRun(previousSubmission.run_id)) {
         const ready = await this.ensureTaskWorkspaceReady(taskGuid, previousSubmission.run_id);
         if (ready) this.enqueueWebRun(previousSubmission.run_id);
       }
@@ -390,6 +395,7 @@ export class Dispatcher {
     };
     const submission = this.db.claimWebTaskSubmission({
       idempotencyKey: key,
+      ...(this.persistQueuedOwner ? { serviceInstanceId: this.serviceInstanceId } : {}),
       normalizedRequestJson,
       task: routedTask,
       inputText: existing.input_text,
@@ -415,7 +421,7 @@ export class Dispatcher {
         throw new WebTaskSubmissionConflictError();
       }
       const task = this.db.getTask(taskGuid);
-      if (task?.state === "QUEUED") {
+      if (task?.state === "QUEUED" && this.ownsQueuedWebRun(previousSubmission.run_id)) {
         const ready = await this.ensureTaskWorkspaceReady(taskGuid, previousSubmission.run_id);
         if (ready) this.enqueueWebRun(previousSubmission.run_id);
       }
@@ -443,14 +449,14 @@ export class Dispatcher {
       input, completed: false, origin: "web",
     };
     const submission = this.db.claimWebTaskSubmission({
-      idempotencyKey: key, normalizedRequestJson, task: routedTask,
+      idempotencyKey: key, ...(this.persistQueuedOwner ? { serviceInstanceId: this.serviceInstanceId } : {}), normalizedRequestJson, task: routedTask,
       inputText: serializeTaskInput(input),
       promptText: existing.thread_id
         ? `用户通过 Bridge 任务面板追加了信息：\n${normalizedDetails}\n\n请基于当前 thread 继续处理，完成后重新总结结果。`
         : buildRunPrompt(input, previousInput, false),
     });
     const runId = submission.status === "created" ? submission.claim.runId : submission.submission.run_id;
-    const ready = await this.ensureTaskWorkspaceReady(taskGuid, runId);
+    const ready = this.ownsQueuedWebRun(runId) && await this.ensureTaskWorkspaceReady(taskGuid, runId);
     if (ready) this.enqueueWebRun(runId);
     await this.pump();
     return this.db.getTask(taskGuid)!;
@@ -546,8 +552,13 @@ export class Dispatcher {
     void this.pump();
   }
 
+  private ownsQueuedWebRun(runId: string): boolean {
+    const run = this.db.getRun(runId);
+    return Boolean(run && run.state === "QUEUED" && (!this.persistQueuedOwner || run.service_instance_id === this.serviceInstanceId));
+  }
+
   private enqueueWebRun(runId: string): void {
-    if (this.queuedRunIds.has(runId) || this.active.has(runId) || this.db.getRun(runId)?.state !== "QUEUED") return;
+    if (this.queuedRunIds.has(runId) || this.active.has(runId) || !this.ownsQueuedWebRun(runId)) return;
     this.queue.push(runId);
     this.queuedRunIds.add(runId);
   }
@@ -579,6 +590,11 @@ export class Dispatcher {
     return this.active.size;
   }
 
+  /** Includes a queued run currently being provisioned before its worker starts. */
+  public get isIdleForDevelopmentRotation(): boolean {
+    return !this.pumping && this.active.size === 0 && this.queue.length === 0;
+  }
+
   private async pump(): Promise<void> {
     if (this.pumping || this.stopping) return;
     this.pumping = true;
@@ -588,7 +604,7 @@ export class Dispatcher {
         if (!runId) break;
         this.queuedRunIds.delete(runId);
         const run = this.db.getRun(runId);
-        if (!run || run.state !== "QUEUED") continue;
+        if (!run || run.state !== "QUEUED" || (this.persistQueuedOwner && run.service_instance_id !== this.serviceInstanceId)) continue;
         const task = this.db.getTask(run.task_guid);
         const workspace = task?.origin === "web" ? this.db.getTaskWorkspace(task.task_guid) : null;
         if (task?.origin === "web" && workspace && !(await this.ensureTaskWorkspaceReady(task.task_guid, runId))) {

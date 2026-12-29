@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { TestflightComplianceError } from "../src/app-store-connect-testflight.js";
 import { MobileIosTestflight } from "../src/mobile-ios-testflight.js";
 import type { StoredIosTestflightApp } from "../src/types.js";
 
@@ -57,6 +58,65 @@ describe("MobileIosTestflight", () => {
       expect(status.nextBuildNumber).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rechecks the original group and version after an export hold without repeating uploads", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "bridge-testflight-recovery-"));
+    const app = { ...fixtureApp, build_directory: directory };
+    const path = join(directory, ".bridge-web-upload-fixture.json");
+    const calls: unknown[][] = [];
+    let blocked = true;
+    const api = {
+      async attachBuildToInternalGroup(bundle: string, number: number, group: string, version?: string) {
+        calls.push([bundle, number, group, version]);
+        if (blocked) throw new TestflightComplianceError(number, "MISSING_EXPORT_COMPLIANCE");
+        return { appId: "app", buildId: "build", betaGroupId: "group", betaGroupName: group };
+      },
+    };
+    try {
+      writeFileSync(path, JSON.stringify({ state: "succeeded", buildNumber: 8, marketingVersion: "1.0",
+        bundleId: app.bundle_id, betaGroupName: "原群组", betaGroupState: "failed" }));
+      const service = new MobileIosTestflight(api);
+      expect(service.status(app).betaGroupState).toBe("pending");
+      expect(service.status(app).betaGroupState).toBe("pending");
+      expect(service.hasActiveOperations).toBe(true);
+      expect(() => service.startUpload(app)).toThrow("等待内部群组关联");
+      await Bun.sleep(0);
+      expect(service.hasActiveOperations).toBe(false);
+      const held = service.status(app);
+      expect(held).toMatchObject({ state: "succeeded", betaGroupState: "compliance", buildNumber: 8, nextBuildNumber: 9 });
+      expect(held.message).toContain("出口合规");
+      expect(calls).toEqual([[app.bundle_id, 8, "原群组", "1.0"]]);
+
+      blocked = false;
+      const restarted = new MobileIosTestflight(api);
+      expect(restarted.status(app).betaGroupState).toBe("pending");
+      await Bun.sleep(0);
+      expect(restarted.status(app)).toMatchObject({ state: "succeeded", betaGroupState: "added", betaGroupName: "原群组", buildNumber: 8 });
+      expect(calls).toEqual(Array(2).fill([app.bundle_id, 8, "原群组", "1.0"]));
+      expect(JSON.parse(readFileSync(path, "utf8")).betaGroupState).toBe("added");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("does not associate a previous receipt with an edited or disabled app", () => {
+    const directory = mkdtempSync(join(tmpdir(), "bridge-testflight-target-"));
+    const app = { ...fixtureApp, build_directory: directory };
+    let called = false;
+    const service = new MobileIosTestflight({
+      async attachBuildToInternalGroup() { called = true; throw new Error("unexpected write"); },
+    });
+    try {
+      writeFileSync(join(directory, ".bridge-web-upload-fixture.json"), JSON.stringify({
+        state: "succeeded", buildNumber: 4, bundleId: app.bundle_id, betaGroupState: "failed",
+      }));
+      service.status({ ...app, enabled: false });
+      service.status({ ...app, bundle_id: "com.example.other" });
+      expect(called).toBe(false);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 });

@@ -4,6 +4,7 @@ import { readVConsoleVisible, writeVConsoleVisible, readMobileShakeEnabled } fro
 import { readBridgeNetworkSettings, saveBridgeNetworkSettings } from "./bridge-global-config.js";
 import { applyConfiguredBridgeOrigin, isMobileApp, setMobileShakeEnabled } from "./mobile-runtime.js";
 import { useTheme, type ThemeMode } from "./theme.js";
+import { SessionManagerToggle } from "./session-manager/trial.js";
 import { fetchWorkbenchSettings, updateWorkbenchSettings, type WorkbenchNotificationSettings } from "./workbench-api.js";
 import "./workbench.css";
 import { readMobileNotificationPreferences, updateMobileNotificationPreferences, type MobileNotificationPreferences } from "./mobile-notifications.js";
@@ -190,6 +191,7 @@ export function SystemSettings(): ReactElement {
             <option value="light">浅色</option>
           </select>
         </label>
+        <SessionManagerToggle />
         {import.meta.env.DEV ? (
           <label className="system-settings-row" htmlFor="system-settings-vconsole-visible">
             <span>显示 VConsole</span>

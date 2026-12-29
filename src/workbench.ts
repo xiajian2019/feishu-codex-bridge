@@ -45,6 +45,10 @@ export class WorkbenchService {
   }
   private get store() { return this.options.db.workbench; }
 
+  get isIdleForDevelopmentRotation(): boolean {
+    return !this.ticking && this.dispatching.size === 0 && this.inFlight.size === 0;
+  }
+
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
@@ -152,13 +156,27 @@ export class WorkbenchService {
         return ok({ requirement: this.store.requirements.createScheduled(body.id, body.text, attachments, body.scheduledAt as number, target) }, 201);
       }
     }
-    const requirement = /^\/requirements\/([^/]+)(?:\/(schedule|cancel|resolve))?$/.exec(path);
+    const requirement = /^\/requirements\/([^/]+)(?:\/(schedule|run-now|cancel|resolve))?$/.exec(path);
     if (requirement) {
       const id = decode(requirement[1]!);
       if (method === "PATCH" && !requirement[2]) return ok({ requirement: this.store.requirements.edit(id, body.title, body.text, body.attachmentPaths) });
       if (method === "DELETE" && !requirement[2]) return ok({ ok: this.store.requirements.remove(id) });
       if (method === "POST" && requirement[2] === "cancel") return ok({ requirement: this.store.requirements.cancel(id) });
       if (method === "POST" && requirement[2] === "resolve") return ok({ requirement: this.store.requirements.resolveGate(id) });
+      if (method === "POST" && requirement[2] === "run-now") {
+        const item = this.store.requirements.get(id);
+        if (!item) throw new WorkbenchError(404, "任务不存在。");
+        if (item.state !== "scheduled" || item.revision !== body.revision || !item.target
+          || item.target.sessionId !== body.sessionId || item.target.sessionCreatedAt !== body.sessionCreatedAt) {
+          throw new WorkbenchError(409, "任务或目标 Session 已变化，请刷新后核对。");
+        }
+        const sending = this.requirements.runNow(item, isAuthorized);
+        this.track(sending);
+        const current = await sending;
+        if (!isAuthorized()) throw new WorkbenchError(401, "设备授权已失效，请重新连接。");
+        if (!current) throw new WorkbenchError(409, "任务已变化，或目标有正在发送或待核对的任务，请刷新后核对。");
+        return ok({ requirement: current });
+      }
       if (method === "POST" && requirement[2] === "schedule") {
         if (typeof body.sessionId !== "string" || !/^\$\d{1,16}$/.test(body.sessionId)
           || !Number.isSafeInteger(body.sessionCreatedAt) || !Number.isSafeInteger(body.scheduledAt)) {

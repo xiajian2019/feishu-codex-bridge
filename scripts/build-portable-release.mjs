@@ -208,6 +208,7 @@ async function copyApplication(appDir, keepSourceMaps, mode, { includePackageJso
   await copyFiltered(distDir, join(appDir, "dist"), keepSourceMaps ? undefined : (source) => !source.endsWith(".map"));
   await copyFiltered(scriptsDir, join(appDir, "scripts"), (source) => !source.endsWith(".test.mjs"));
   await writePortableConfigExample(appDir);
+  await copyFile(join(PROJECT_ROOT, "THIRD_PARTY_NOTICES.md"), join(appDir, "THIRD_PARTY_NOTICES.md"));
   if (includePackageJson) await copyFile(join(PROJECT_ROOT, "package.json"), join(appDir, "package.json"));
 }
 

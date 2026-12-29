@@ -4,7 +4,6 @@
   --pd-soft: #e5f3eb;
   --pd-hero: #f2faf5;
   --pd-base: #146047;
-  max-width: 1280px;
   padding-top: 14px;
   padding-bottom: max(50px, var(--bridge-safe-bottom, 0px));
 }
@@ -113,7 +112,6 @@ body:has(.pd-drawer[open]) { overflow: hidden; }
   .pd-drawer > div { padding-inline: 15px; }
 }
 @media (max-width: 480px) {
-  .pd { padding-inline: 10px; }
   .pd-drawer { width: 100%; }
   .pd-side small { font-size: 11px; }
   .pd-heading .pd-line button:not([aria-label]) svg { display: none; }
@@ -128,7 +126,10 @@ body:has(.pd-drawer[open]) { overflow: hidden; }
   .pd-tabs { padding-inline: 4px; gap: 0; }
 }
 
-.pd-sections { display: flex; align-items: center; max-width: 1280px; padding-top: 14px; padding-bottom: 0; gap: 5px; }
+.pd-sections {
+  display: flex; align-items: center; height: 48px; padding-block: 0; gap: 5px;
+  border-bottom: 1px solid var(--line); background: var(--card);
+}
 .pd-sections a {
   display: inline-flex; gap: 6px; align-items: center; justify-content: center;
   color: var(--muted); text-decoration: none; font-weight: 600; font-size: 14px;
@@ -138,9 +139,19 @@ body:has(.pd-drawer[open]) { overflow: hidden; }
 @media (max-width: 360px) {
   .system-navigation-shell.is-collapsed ~ .pd-sections svg { display: none; }
 }
+.pd-sections:has(.pd-manager) a { white-space: nowrap; }
+@media (max-width: 640px) {
+  .pd-sections:has(.pd-manager) a { flex: 1 1 0; min-width: 0; gap: 0; padding: 2px 1px; font-size: 12px; line-height: 1.15; overflow-wrap: anywhere; text-align: center; white-space: normal; }
+  .pd-sections:has(.pd-manager) .pd-manager { flex-grow: 1.5; overflow-wrap: normal; word-break: keep-all; }
+  .pd-sections:has(.pd-manager) svg { display: none; }
+}
+@media (max-width: 365px) {
+  .system-navigation-shell:not(.is-collapsed) ~ .pd-sections:has(.pd-manager) { padding-inline: 4px; gap: 1px; }
+  .pd-sections:has(.pd-manager) a { padding-inline: 1px; }
+}
 .pd-sections a:hover { color: var(--accent); }
 .pd-sections a[aria-current] { color: var(--ink); background: var(--card); border-color: var(--line); }
-.pd-sections:has(a[href="/system-management/apps"][aria-current]) { max-width: 1180px; margin-bottom: 16px; }
+.pd-sections:has(a[href="/system-management/apps"][aria-current]) { margin-bottom: 16px; }
 .pd-tmux { margin-bottom: 16px; padding: 13px 17px 16px; }
 .pd-tmux h2, .pd-tmux .pd-line a, .pd-session-top { display: flex; align-items: center; gap: 7px; }
 .pd-tmux h2 { font-size: 18px; }
@@ -177,7 +188,7 @@ body:has(.pd-drawer[open]) { overflow: hidden; }
   .pd a.pd-session { padding: 9px 11px; gap: 4px; }
 }
 @media (max-width: 480px) {
-  .pd-sections { padding: 9px 10px 0; gap: 3px; }
+  .pd-sections { gap: 3px; }
   .pd-sections a { font-size: 13px; padding: 5px 7px; gap: 4px; flex: 1; white-space: nowrap; }
   .pd-sections svg { width: 16px; }
   .pd-tmux .pd-line a { font-size: 12px; }

@@ -126,6 +126,135 @@ describe("requirement pool scheduling", () => {
     } finally { db.close(); }
   });
 
+  it("runs only the selected future plan, preserving its original time and preventing a later replay", async () => {
+    let now = 100_000;
+    const db = new StateDatabase(":memory:", () => new Date(now));
+    try {
+      const f = harness(() => now, db);
+      const first = f.schedule("first");
+      now += 1;
+      const second = f.schedule("second");
+      const sent = await f.service.runNow(second, () => true);
+      expect(sent).toMatchObject({ id: second.id, state: "sent", gate: "done", scheduledAt: second.scheduledAt, sentAt: now });
+      expect(f.sent).toEqual(["second"]);
+      expect(db.workbench.requirements.get(first.id)).toEqual(first);
+      expect(await f.service.runNow(second, () => true)).toBeNull();
+      now += 2_000;
+      await f.service.tick();
+      await f.service.tick();
+      expect(f.sent).toEqual(["second", "first"]);
+    } finally { db.close(); }
+  });
+
+  it("shares one claim across manual clicks and the timer in different Bridge instances", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bridge-requirements-"));
+    let now = 100_000;
+    const a = new StateDatabase(join(dir, "state.db"), () => new Date(now));
+    const b = new StateDatabase(join(dir, "state.db"), () => new Date(now));
+    try {
+      const first = harness(() => now, a);
+      const second = harness(() => now, b);
+      const item = first.schedule("one paste");
+      now += 1_000;
+      await Promise.all([first.service.runNow(item, () => true), second.service.tick(), second.service.runNow(item, () => true)]);
+      await first.service.tick();
+      expect([...first.sent, ...second.sent]).toEqual(["one paste"]);
+      expect(b.workbench.requirements.get(item.id)?.state).toBe("sent");
+    } finally { a.close(); b.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("blocks immediate sends to a busy or unconfirmed pane and refuses stale, cancelled or changed targets", async () => {
+    let now = 100_000;
+    const db = new StateDatabase(":memory:", () => new Date(now));
+    try {
+      const f = harness(() => now, db);
+      const store = db.workbench.requirements;
+      const first = f.schedule("in flight");
+      now += 1_000;
+      const claim = store.claim(first.id)!;
+      const item = store.createScheduled("linked-plan", "later", [], now + 60_000, { ...target, sessionId: "$9" });
+      expect(await f.service.runNow(item, () => true)).toBeNull();
+      store.finish(first.id, claim.attemptId, { state: "unconfirmed", reason: "check the pane" });
+      expect(await f.service.runNow(item, () => true)).toBeNull();
+      expect(store.get(item.id)).toEqual(item);
+      store.resolveGate(first.id);
+      const edited = store.edit(item.id, "", "changed");
+      expect(await f.service.runNow(item, () => true)).toBeNull();
+      store.cancel(item.id);
+      expect(await f.service.runNow(edited, () => true)).toBeNull();
+      const changed = f.schedule("no longer available");
+      f.set({ state: "invalid", reason: "pane changed" });
+      expect(await f.service.runNow(changed, () => true)).toMatchObject({ state: "failed", reason: "pane changed" });
+      expect(f.sent).toEqual([]);
+    } finally { db.close(); }
+  });
+
+  it("checks authorization again after inspecting a plan and while verifying its attachments", async () => {
+    const db = new StateDatabase(":memory:");
+    let authorized = true, revokeDuringInspection = true, sends = 0;
+    const service = new WorkbenchService({ db, requirementsTmux: {
+      bind: async () => target,
+      inspect: async () => { if (revokeDuringInspection) authorized = false; return { state: "idle" }; },
+      validateAttachments: async () => { authorized = false; },
+      send: async () => { sends += 1; return { state: "sent" }; },
+    } });
+    try {
+      const item = db.workbench.requirements.createScheduled("revoke-plan", "test",
+        [{ name: "demo.txt", path: "/fixture/demo.txt", isImage: false }], Date.now() + 60_000, target);
+      const execute = () => service.request("POST", new URL(`/api/workbench/requirements/${item.id}/run-now`, "http://fixture"),
+        { sessionId: target.sessionId, sessionCreatedAt: target.sessionCreatedAt, revision: item.revision }, () => authorized);
+      await expect(execute()).rejects.toThrow(/授权已失效/);
+      expect(db.workbench.requirements.get(item.id)).toEqual(item);
+      authorized = true; revokeDuringInspection = false;
+      await expect(execute()).rejects.toThrow(/授权已失效/);
+      expect(db.workbench.requirements.get(item.id)).toMatchObject({ state: "scheduled", scheduledAt: item.scheduledAt });
+      expect(sends).toBe(0);
+    } finally { await service.stop(); db.close(); }
+  });
+
+  it("keeps the original schedule when a manual send cannot reach the pane", async () => {
+    let now = 100_000;
+    const db = new StateDatabase(":memory:", () => new Date(now));
+    try {
+      const f = harness(() => now, db);
+      const item = f.schedule("later");
+      f.set({ state: "unknown", reason: "temporarily unavailable" });
+      expect(await f.service.runNow(item, () => true)).toMatchObject({
+        state: "scheduled", scheduledAt: item.scheduledAt, reason: "temporarily unavailable", sentAt: null,
+      });
+      f.set({ state: "idle" });
+      await f.service.tick();
+      expect(f.sent).toEqual([]);
+      now += 1_000;
+      await f.service.tick();
+      await f.service.tick();
+      expect(f.sent).toEqual(["later"]);
+    } finally { db.close(); }
+  });
+
+  it("stops before Enter on revocation after paste and never retries the uncertain manual send", async () => {
+    let now = 100_000, pastes = 0, enters = 0;
+    let authorized = true, checkingEnter = false;
+    const db = new StateDatabase(":memory:", () => new Date(now));
+    const session = { id: "$7", name: "fixture", createdAt: 123, windows: 1, cwd: "/private/tmp", attachedClients: 0 };
+    const api = createRequirementTmux({ db, operations: {
+      findSession: async () => session,
+      getActivePaneId: async () => { if (checkingEnter) authorized = false; return target.paneId; },
+      pasteTextToPane: async (_pane, _text, before) => { await before?.(); pastes += 1; },
+      sendEnterToPane: async (_pane, before) => { checkingEnter = true; await before?.(); enters += 1; },
+    } });
+    try {
+      const service = new RequirementsService(db.workbench.requirements, api);
+      const item = db.workbench.requirements.createScheduled("manual-paste", "check me", [], now + 1_000, target);
+      expect(await service.runNow(item, () => authorized)).toMatchObject({ state: "unconfirmed", gate: "awaiting_start" });
+      now += 2_000; authorized = true; checkingEnter = false;
+      await service.tick();
+      expect(await service.runNow(item, () => authorized)).toBeNull();
+      expect({ pastes, enters }).toEqual({ pastes: 1, enters: 0 });
+      expect(db.workbench.requirements.get(item.id)?.state).toBe("unconfirmed");
+    } finally { db.close(); }
+  });
+
   it("runs the pool from the Workbench timer without an open browser", async () => {
     let now = 100_000; const db = new StateDatabase(":memory:", () => new Date(now));
     const sent: string[] = [];

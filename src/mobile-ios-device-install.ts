@@ -101,6 +101,8 @@ export class MobileIosDeviceInstall {
   private readonly children = new Map<string, ChildProcess>();
   private readonly statuses = new Map<string, PersistedStatus>();
 
+  get hasActiveOperations(): boolean { return this.children.size > 0; }
+
   private statusPath(app: StoredMobileApp): string {
     return join(app.ios!.build_directory, `.bridge-managed-install-${app.id}.json`);
   }

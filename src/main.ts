@@ -1,5 +1,6 @@
-import { mkdirSync, existsSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { createReadStream, mkdirSync, existsSync, realpathSync, writeSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { AampTaskAgentRuntime } from "./aamp-task-agent.js";
@@ -43,6 +44,7 @@ function createDashboardTaskDispatcher(
   args: MainArguments,
   db: StateDatabase,
   logger: Logger,
+  supervisedInstance?: string,
 ): Dispatcher {
   const workerScript = isSingleBinaryRuntime()
     ? "--bridge-worker"
@@ -70,6 +72,7 @@ function createDashboardTaskDispatcher(
     workerRunner: codexWorker,
     captureWorkspaceSnapshot: captureGitWorkspaceSnapshot,
     larkOutboxEnabled: false,
+    ...(supervisedInstance ? { serviceInstanceId: supervisedInstance, persistQueuedOwner: true } : {}),
     logger,
   });
   dispatcher.recoverInterruptedRuns();
@@ -152,16 +155,144 @@ function createCodexHistoryService(
   });
 }
 
+const DEV_WATCH_ROLE = "FEISHU_CODEX_BRIDGE_DEV_WATCH_CHILD";
+const DEV_WATCH_MANAGER = "FEISHU_CODEX_BRIDGE_DEV_WATCH_MANAGER_PID";
+const DEV_WATCH_GENERATION = "FEISHU_CODEX_BRIDGE_DEV_WATCH_GENERATION";
+const DEV_WATCH_INSTANCE = "FEISHU_CODEX_BRIDGE_DEV_WATCH_INSTANCE";
+
+function managedDevelopmentWatch(): boolean {
+  if (process.env[DEV_WATCH_ROLE] !== "1") return false;
+  const manager = Number(process.env[DEV_WATCH_MANAGER]);
+  if (!Number.isSafeInteger(manager) || manager <= 1 || process.ppid !== manager || !process.env[DEV_WATCH_GENERATION]
+    || !/^dev-watch-[0-9a-f-]{36}$/i.test(process.env[DEV_WATCH_INSTANCE] ?? "")) {
+    throw new Error("开发 watcher 的管理进程或控制通道不可用。");
+  }
+  return true;
+}
+
+function sendDevelopmentWatchEvent(type: string, reason?: string): boolean {
+  const generation = process.env[DEV_WATCH_GENERATION];
+  if (!generation) return false;
+  try {
+    writeSync(3, `${JSON.stringify({ type, generation, pid: process.pid, ...(reason ? { reason } : {}) })}\n`);
+    return true;
+  } catch { return false; }
+}
+
+/** Unknown live children are a reason to defer; tmux servers and attach clients survive a bridge reconnect. */
+export function hasUnsafeDevelopmentChildren(output: string, parentPid: number, psPid: number | undefined): boolean {
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    if (!match || Number(match[2]) !== parentPid || Number(match[1]) === psPid || match[3]!.startsWith("Z")) continue;
+    const executable = basename(match[4]!.trim().split(/\s+/, 1)[0] ?? "");
+    if (!/^tmux:?$/.test(executable)) return true;
+  }
+  return false;
+}
+
+function noUnsafeDevelopmentChildren(): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    const child = execFile("/bin/ps", ["-axo", "pid=,ppid=,stat=,comm="], { timeout: 3_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+      resolvePromise(!error && !hasUnsafeDevelopmentChildren(stdout, process.pid, child.pid));
+    });
+  });
+}
+
 async function runWebOnlyMode(
   config: ReturnType<typeof loadConfig>,
   args: MainArguments,
   logger: Logger,
+  backups: BridgeBackupScheduler | null,
 ): Promise<void> {
+  const managed = managedDevelopmentWatch();
+  const lostHook = Symbol.for("feishu-codex-bridge.dev-watch-manager-lost");
+  let supervisorLost = false;
+  let onSupervisorLost: () => void = () => {};
+  const markSupervisorLost = (): void => { supervisorLost = true; onSupervisorLost(); };
+  if (managed) (globalThis as unknown as Record<symbol, unknown>)[lostHook] = markSupervisorLost;
+  const control = managed ? createReadStream("", { fd: 4, autoClose: false }) : null;
+  let controlBuffer = "";
+  let prepareRotation: () => Promise<void> = async () => {};
+  let cancelRotation: () => void = () => {};
+  let resolveStartup: (guarded: boolean) => void = () => {};
+  let rejectStartup: (error: Error) => void = () => {};
+  const startupMode = new Promise<boolean>((resolvePromise, rejectPromise) => {
+    resolveStartup = resolvePromise;
+    rejectStartup = rejectPromise;
+  });
+  control?.setEncoding("utf8");
+  control?.on("data", (value: string | Buffer) => {
+    controlBuffer += value.toString();
+    if (controlBuffer.length > 65_536) controlBuffer = "";
+    let newline: number;
+    while ((newline = controlBuffer.indexOf("\n")) >= 0) {
+      const line = controlBuffer.slice(0, newline);
+      controlBuffer = controlBuffer.slice(newline + 1);
+      try {
+        const message = JSON.parse(line) as { type?: string; generation?: string; guarded?: boolean };
+        if (message.generation !== process.env[DEV_WATCH_GENERATION]) continue;
+        if (message.type === "startup" && typeof message.guarded === "boolean") resolveStartup(message.guarded);
+        if (message.type === "prepare") void prepareRotation();
+        if (message.type === "cancel") cancelRotation();
+      } catch { /* Ignore malformed control messages. */ }
+    }
+  });
+  control?.on("error", (error) => { rejectStartup(error); logger.warn("development watcher control unavailable", { error: error.message }); });
+  control?.on("end", () => { markSupervisorLost(); rejectStartup(new Error("开发 watcher 管理器已退出。")); });
+  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let guardedStartup = false;
+  if (managed) {
+    try {
+      guardedStartup = await Promise.race([startupMode, new Promise<never>((_resolve, rejectPromise) => {
+        startupTimer = setTimeout(() => rejectPromise(new Error("开发 watcher 未收到管理器启动确认。")), 5_000);
+      })]);
+    } catch (error) {
+      control?.destroy();
+      if (supervisorLost) process.exit(0);
+      throw error;
+    } finally { if (startupTimer) clearTimeout(startupTimer); }
+  }
   const db = new StateDatabase(args.dbPath);
-  initializeProjectRegistry(db, config.projects);
+  const busy = Symbol("shared development recovery busy");
+  const createServices = () => {
+    initializeProjectRegistry(db, config.projects);
+    return {
+      dispatcher: createDashboardTaskDispatcher(config, args, db, logger, managed ? process.env[DEV_WATCH_INSTANCE] : undefined),
+      codexHistory: createCodexHistoryService(config, resolveBridgeProjectRoot(import.meta.url), logger, db),
+    };
+  };
+  let services: ReturnType<typeof createServices>;
+  try {
+    if (guardedStartup) {
+      let announced = false;
+      for (;;) {
+        try {
+          // Hold a write lock from the shared-state check through both recovery constructors.
+          services = db.transaction(() => {
+            if (db.hasActiveDevelopmentRecovery(process.env[DEV_WATCH_INSTANCE])) throw busy;
+            return createServices();
+          }, { immediate: true });
+          break;
+        } catch (error) {
+          const sqliteBusy = error instanceof Error && /(?:database is locked|database is busy|SQLITE_BUSY)/i.test(error.message);
+          if (error !== busy && !sqliteBusy) throw error;
+          if (!announced) {
+            announced = true;
+            logger.warn("development API startup deferred while shared task or history work is active");
+            sendDevelopmentWatchEvent("blocked", "shared work or database lock");
+          }
+          await new Promise((done) => setTimeout(done, 2_000));
+          if (supervisorLost) { db.close(); process.exit(0); }
+        }
+      }
+    } else services = createServices();
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const { dispatcher, codexHistory } = services;
   const port = args.webPort ?? 17310;
   const auth = new WebPairingAuth({ db, allowLocalRequests: true });
-  const dispatcher = createDashboardTaskDispatcher(config, args, db, logger);
   const tmuxDashboardApi = new TmuxDashboardApi({
     db,
     logger,
@@ -175,7 +306,8 @@ async function runWebOnlyMode(
     codexCliPath: config.codex.cliPath,
     auth,
     tmuxDashboard: tmuxDashboardApi,
-    codexHistory: createCodexHistoryService(config, resolveBridgeProjectRoot(import.meta.url), logger, db),
+    codexHistory,
+    developmentRotationEnabled: managed,
     host: resolveDashboardListenHost(config.web.host),
     port,
     modes: Object.keys(config.modes),
@@ -189,6 +321,11 @@ async function runWebOnlyMode(
     resolveStopped = resolvePromise;
   });
   let stopPromise: Promise<void> | undefined;
+  let stoppingForShutdown = false;
+  let preparingRotation = false;
+  let rotationCancelRequested = false;
+  let rotationPrepared = false;
+  let rotationTimer: ReturnType<typeof setTimeout> | undefined;
   const stop = (): Promise<void> => {
     if (!stopPromise) {
       stopPromise = (async () => {
@@ -206,7 +343,12 @@ async function runWebOnlyMode(
     return stopPromise;
   };
   const onSignal = (): void => {
-    void stop().then(resolveStopped, (error: unknown) => {
+    stoppingForShutdown = true;
+    if (rotationTimer) clearTimeout(rotationTimer);
+    void stop().then(() => {
+      if (rotationPrepared) sendDevelopmentWatchEvent("rotation-stopped");
+      resolveStopped();
+    }, (error: unknown) => {
       logger.error("web-only development API shutdown failed", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -215,16 +357,84 @@ async function runWebOnlyMode(
   };
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
-
+  const resumeAfterFailedRotation = (): void => {
+    if (stoppingForShutdown) return;
+    rotationPrepared = false;
+    dashboard.cancelDevelopmentRotation();
+    backups?.start();
+  };
+  cancelRotation = (): void => {
+    rotationCancelRequested = true;
+    if (!preparingRotation && rotationPrepared) resumeAfterFailedRotation();
+  };
+  const finishWithoutSupervisor = async (): Promise<void> => {
+    if (stoppingForShutdown) return;
+    stoppingForShutdown = true;
+    if (rotationTimer) clearTimeout(rotationTimer);
+    try {
+      await stop();
+      await backups?.stop();
+      process.exit(0);
+    } catch (error) {
+      logger.error("development watcher could not stop after its supervisor exited", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  onSupervisorLost = () => {
+    if (rotationPrepared) void finishWithoutSupervisor();
+    else void prepareRotation();
+  };
+  prepareRotation = async (): Promise<void> => {
+    if (preparingRotation || stoppingForShutdown) return;
+    preparingRotation = true;
+    rotationCancelRequested = false;
+    try {
+      if (backups && !backups.isIdleForDevelopmentRotation) {
+        sendDevelopmentWatchEvent("busy", "scheduled backup is active");
+        return;
+      }
+      await backups?.stop();
+      const prepared = await dashboard.prepareDevelopmentRotation(
+        () => dispatcher.isIdleForDevelopmentRotation,
+        noUnsafeDevelopmentChildren,
+      );
+      if (!prepared) {
+        resumeAfterFailedRotation();
+        sendDevelopmentWatchEvent("busy", "active request, task, transfer, Demo, or child process");
+        return;
+      }
+      if (rotationCancelRequested) {
+        resumeAfterFailedRotation();
+        return;
+      }
+      rotationPrepared = true;
+      if (supervisorLost) { await finishWithoutSupervisor(); return; }
+      if (!sendDevelopmentWatchEvent("rotation-ready")) {
+        resumeAfterFailedRotation();
+        return;
+      }
+      // Do not leave requests blocked if the manager disappears after the acknowledgement.
+      rotationTimer = setTimeout(resumeAfterFailedRotation, 15_000);
+      rotationTimer.unref?.();
+    } catch (error) {
+      resumeAfterFailedRotation();
+      logger.warn("development watcher rotation deferred", { error: error instanceof Error ? error.message : String(error) });
+      sendDevelopmentWatchEvent("busy", "safety check failed");
+    } finally { preparingRotation = false; }
+  };
   try {
     const url = await dashboard.start();
+    if (supervisorLost) onSupervisorLost();
     logger.info("web-only development API started", {
       url,
       database: resolve(args.dbPath),
       messagingRuntime: "disabled",
     });
+    if (managed) sendDevelopmentWatchEvent("ready");
     await stopped;
   } finally {
+    if (rotationTimer) clearTimeout(rotationTimer);
+    if (managed) delete (globalThis as unknown as Record<symbol, unknown>)[lostHook];
+    control?.destroy();
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     await stop();
@@ -333,7 +543,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   });
   backups?.start();
   try {
-    await runConfiguredMode(config, args, logger);
+    await runConfiguredMode(config, args, logger, backups);
   } finally {
     await backups?.stop();
   }
@@ -343,9 +553,10 @@ async function runConfiguredMode(
   config: ReturnType<typeof loadConfig>,
   args: MainArguments,
   logger: Logger,
+  backups: BridgeBackupScheduler | null,
 ): Promise<void> {
   if (args.webOnly) {
-    await runWebOnlyMode(config, args, logger);
+    await runWebOnlyMode(config, args, logger, backups);
     return;
   }
   const projectRoot = resolveBridgeProjectRoot(import.meta.url);

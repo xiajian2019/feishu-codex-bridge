@@ -19,7 +19,6 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     private weak var activeWorkspace: BridgeIOSSHWorkspaceViewController?
-    private static let defaultProfileKey = "bridge.ssh.default-profile-id.v1"
     @MainActor private static var appIntentDeliveryInFlight = false
     @MainActor private var canPresentAppIntent: Bool {
         guard UIApplication.shared.applicationState == .active,
@@ -85,7 +84,7 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
             guard !profiles.isEmpty else {
                 throw BridgeIOSSHAppIntentError.noSavedProfiles
             }
-            let defaultProfile = Self.defaultProfileID().flatMap { id in
+            let defaultProfile = BridgeIOSSHProfileStore.shared.defaultProfileID.flatMap { id in
                 profiles.first(where: { $0.id == id && !$0.keyId.isEmpty })
             }
             guard let savedProfile = defaultProfile ?? profiles.first(where: { !$0.keyId.isEmpty }) else {
@@ -113,7 +112,7 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
             password: "",
             startupCommand: profile.startupCommand,
             bridgeServerOrigin: nil,
-            keyId: profile.keyId
+            keyId: profile.keyId, profileID: profile.id
         )
         try await presentWorkspaceFromAppIntent(launch: launch)
     }
@@ -172,14 +171,14 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func getDefaultProfile(_ call: CAPPluginCall) {
-        let profileID = Self.defaultProfileID()
+        let profileID = BridgeIOSSHProfileStore.shared.defaultProfileID
         call.resolve(["profileId": profileID ?? NSNull()])
     }
 
     @objc func setDefaultProfile(_ call: CAPPluginCall) {
         let profileID = call.getString("profileId")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !profileID.isEmpty else {
-            Self.sharedDefaults?.removeObject(forKey: Self.defaultProfileKey)
+            BridgeIOSSHProfileStore.shared.defaultProfileID = nil
             call.resolve(["profileId": NSNull()])
             return
         }
@@ -189,7 +188,7 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("请选择一台已保存私钥的 SSH 主机。", "INVALID_DEFAULT_PROFILE")
             return
         }
-        Self.sharedDefaults?.set(profileID, forKey: Self.defaultProfileKey)
+        BridgeIOSSHProfileStore.shared.defaultProfileID = profileID
         call.resolve(["profileId": profileID])
     }
 
@@ -296,7 +295,8 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
         if call.getString("bridgeServerOrigin")?.isEmpty == false && bridgeOrigin == nil { return }
         presentWorkspace(
             launch: .terminal(host: host, port: port, username: username, password: password,
-                              startupCommand: startupCommand, bridgeServerOrigin: bridgeOrigin, keyId: keyId?.isEmpty == true ? nil : keyId),
+                              startupCommand: startupCommand, bridgeServerOrigin: bridgeOrigin,
+                              keyId: keyId?.isEmpty == true ? nil : keyId, profileID: call.getString("profileId")),
             call: call
         )
     }
@@ -345,6 +345,7 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
             if let sheet = workspace.sheetPresentationController {
                 sheet.detents = [.medium(), .large()]
                 sheet.prefersGrabberVisible = true
+                sheet.prefersScrollingExpandsWhenScrolledToEdge = false
                 sheet.preferredCornerRadius = 18
             }
             presenter.present(workspace, animated: true) {
@@ -352,16 +353,6 @@ public final class BridgeConnectBotSSHPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.resolve()
             }
         }
-    }
-
-    private static var sharedDefaults: UserDefaults? {
-        UserDefaults.standard
-    }
-
-    private static func defaultProfileID() -> String? {
-        guard let profileID = sharedDefaults?.string(forKey: defaultProfileKey),
-              BridgeIOSSHProfileStore.shared.list().contains(where: { $0.id == profileID && !$0.keyId.isEmpty }) else { return nil }
-        return profileID
     }
 
     private func workspaceClosed(returnToWorkbench: Bool) {

@@ -170,6 +170,13 @@ export class PersonalService {
       CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY, used INTEGER NOT NULL);`);
   }
+  get isIdleForDevelopmentRotation(): boolean { return !this.ticking && this.work.size === 0; }
+  pauseForDevelopmentRotation(): boolean {
+    if (!this.isIdleForDevelopmentRotation) return false;
+    clearInterval(this.timer);
+    this.timer = undefined;
+    return true;
+  }
   start() {
     if (!this.timer) this.timer = setInterval(() => { void this.tick().catch(() => {}); }, 15_000);
     this.timer.unref?.();
