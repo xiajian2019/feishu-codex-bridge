@@ -63,6 +63,10 @@ export class DownloadUploadsService {
     this.timer.unref?.();
   }
 
+  get hasIncompleteUploads(): boolean {
+    return [...this.uploads.values()].some((upload) => !upload.result && !upload.cancelled);
+  }
+
   async create(owner: string, fileName: unknown, sizeBytes: unknown, protocol: DownloadUploadProtocol = "offset", scope?: string) {
     if (this.closed) throw new DownloadUploadError(503, "上传服务已停止。");
     if (typeof fileName !== "string" || !fileName.trim()) throw new DownloadUploadError(400, "请选择文件。");

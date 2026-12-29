@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>UIApplicationShortcutItems</key>
+    <array><dict>
+        <key>UIApplicationShortcutItemType</key><string>dev.feishu.codex.bridge.rollback-web</string>
+        <key>UIApplicationShortcutItemTitle</key><string>回退 Web 资源包</string>
+        <key>UIApplicationShortcutItemIconSymbolName</key><string>arrow.uturn.backward</string>
+    </dict></array>
   <key>CAPACITOR_DEBUG</key>
 	<string>$(CAPACITOR_DEBUG)</string>
     <key>BridgeShareAppGroup</key><string>$(BRIDGE_SHARE_APP_GROUP)</string>

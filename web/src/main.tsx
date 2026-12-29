@@ -4,6 +4,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-route
 
 import { App } from "./App.js";
 import { SystemNavigationProvider, WebNavigation } from "./WebNavigation.js";
+import { PersonalReminders } from "./PersonalReminders.js";
 import { WorkbenchNotifications } from "./Workbench.js";
 import { AuthGate, PairingAdmin } from "./auth.js";
 import { readVConsoleVisible, VCONSOLE_VISIBILITY_CHANGE_EVENT } from "./app-settings.js";
@@ -13,9 +14,12 @@ import { BridgeConnectionStatus } from "./BridgeConnectionStatus.js";
 import { BackendFeatureGate } from "./BackendFeatureGate.js";
 import { RemoteDesktopHost } from "./RemoteDesktopHost.js";
 import { TmuxDashboardHost } from "./TmuxDashboardHost.js";
+import { SESSION_MANAGER_PATH, SessionManagerRoute } from "./session-manager/trial.js";
 import { UploadManagerProvider } from "./upload-manager.js";
 import "./styles.css";
 
+const PersonalDesk = lazy(() => import("./PersonalDesk.js"));
+const PersonalSections = lazy(() => import("./PersonalDesk.js").then(module => ({ default: module.PersonalSections })));
 const SharedSpace = lazy(() => import("./SharedSpace.js").then((module) => ({ default: module.SharedSpace })));
 const TmuxSessionFiles = lazy(() => import("./TmuxSessionFiles.js").then((module) => ({ default: module.TmuxSessionFiles })));
 const TmuxSessionHistory = lazy(() => import("./TmuxSessionHistory.js").then((module) => ({ default: module.TmuxSessionHistory })));
@@ -26,6 +30,7 @@ const CodexUsage = lazy(() => import("./CodexUsage.js").then((module) => ({ defa
 const ProjectManagement = lazy(() => import("./ProjectManagement.js").then((module) => ({ default: module.ProjectManagement })));
 const TaskDetailPage = lazy(() => import("./TaskDetailPage.js").then((module) => ({ default: module.TaskDetailPage })));
 const SystemHealth = lazy(() => import("./SystemHealth.js").then((module) => ({ default: module.SystemHealth })));
+const HostManagement = lazy(() => import("./HostManagement.js").then((module) => ({ default: module.HostManagement })));
 const SystemBackups = lazy(() => import("./SystemBackups.js").then((module) => ({ default: module.SystemBackups })));
 const TaskWorkspaces = lazy(() => import("./TaskWorkspaces.js").then((module) => ({ default: module.TaskWorkspaces })));
 const SystemSettings = lazy(() => import("./SystemSettings.js").then((module) => ({ default: module.SystemSettings })));
@@ -222,15 +227,22 @@ async function mountApp(): Promise<void> {
                 <BridgeConnectionStatus />
                 <WebNavigation />
                 <WorkbenchNotifications />
+                <PersonalReminders />
                 <RemoteDesktopHost />
                 <TmuxDashboardHost />
                 <Suspense fallback={<div className="route-loading">页面加载中…</div>}>
                   <Routes>
                   <Route path="/" element={<DefaultRoute />} />
+                  <Route element={<PersonalSections />}>
+                    <Route path="/personal" element={<PersonalDesk />} />
+                    <Route path={SESSION_MANAGER_PATH} element={<SessionManagerRoute />} />
+                    <Route path="/shared-space" element={<BackendFeatureGate feature="shared-space"><SharedSpace /></BackendFeatureGate>} />
+                    <Route path="/system-management/apps" element={<BackendFeatureGate feature="mobile-app-management"><AppManagement /></BackendFeatureGate>} />
+                  </Route>
                   <Route path="/tasks" element={<App />} />
+                  <Route path="/requirements" element={<Navigate to="/tmux-dashboard" replace />} />
                   <Route path="/mobile-inbox" element={<MobileInboxPage />} />
                   <Route path="/nearby-transfer" element={<NearbyTransferPage />} />
-                  <Route path="/shared-space" element={<BackendFeatureGate feature="shared-space"><SharedSpace /></BackendFeatureGate>} />
                   <Route path="/composer-transfer" element={<ComposerTransferUpload />} />
                   <Route path="/system-management/app-tools" element={<MobileComposerTransferPage />} />
                   <Route path="/tasks/:source/:taskId" element={<TaskDetailPage />} />
@@ -242,7 +254,6 @@ async function mountApp(): Promise<void> {
                   <Route path="/link-tools" element={<Navigate to="/system-management/uploads?tab=download" replace />} />
                   <Route path="/system-management/jj" element={<JjTools />} />
                   <Route path="/system-management/uploads" element={<UploadDownloads />} />
-                  <Route path="/system-management/apps" element={<BackendFeatureGate feature="mobile-app-management"><AppManagement /></BackendFeatureGate>} />
                   <Route path="/system-management/testflight" element={<BackendFeatureGate feature="mobile-ios-testflight"><TestFlight /></BackendFeatureGate>} />
                   <Route path="/tmux-dashboard/history" element={<BackendFeatureGate feature="tmux"><TmuxSessionHistory /></BackendFeatureGate>} />
                   <Route path="/tmux-dashboard/git-changes/:sessionId" element={<BackendFeatureGate feature="tmux"><TmuxGitChanges /></BackendFeatureGate>} />
@@ -254,6 +265,8 @@ async function mountApp(): Promise<void> {
                   <Route path="/system-management/shortcuts" element={<ShortcutManagement />} />
                   <Route path="/system-management/usage" element={<CodexUsage />} />
                   <Route path="/system-management/health" element={<SystemHealth />} />
+                  <Route path="/system-management/host" element={<HostManagement />} />
+                  <Route path="/system-management/host-processes" element={<Navigate to="/system-management/host" replace />} />
                   <Route path="/system-management/backups" element={<BackendFeatureGate feature="backups"><SystemBackups /></BackendFeatureGate>} />
                   <Route path="/system-management/workspaces" element={<TaskWorkspaces />} />
                   <Route path="/system-management/settings" element={<SystemSettings />} />

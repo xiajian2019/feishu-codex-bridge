@@ -20,8 +20,10 @@ import {
 import "./workbench.css";
 import { isMobileApp } from "./mobile-runtime.js";
 import { bridgeTransportMayBeReachable } from "./connection-state.js";
+import { getLocalDraftScope } from "./local-draft-scope.js";
 
 interface WorkbenchSnapshot {
+  scope?: string | null;
   inbox: WorkbenchInbox;
   loading: boolean;
   error: string | null;
@@ -47,6 +49,17 @@ function getWorkbenchSnapshot(): WorkbenchSnapshot {
   return workbenchSnapshot;
 }
 
+/** Share the existing inbox subscription without starting a second poll. */
+export function useWorkbenchPendingActions() {
+  const snapshot = useSyncExternalStore(subscribeWorkbenchSnapshot, getWorkbenchSnapshot, getWorkbenchSnapshot);
+  const current = snapshot.scope === getLocalDraftScope() && snapshot.inbox.connection.state === "connected";
+  return {
+    actions: current && !snapshot.error ? snapshot.inbox.actions : EMPTY_INBOX.actions,
+    loading: snapshot.loading,
+    unavailable: !!snapshot.error || (!snapshot.loading && !current),
+  };
+}
+
 function publishWorkbenchSnapshot(next: WorkbenchSnapshot): void {
   workbenchSnapshot = next;
   for (const listener of snapshotListeners) listener();
@@ -62,6 +75,8 @@ export function refreshWorkbenchInbox(options: { quiet?: boolean } = {}): Promis
 }
 
 async function pollWorkbenchInbox(quiet: boolean): Promise<void> {
+  const scope = getLocalDraftScope();
+  if (scope !== workbenchSnapshot.scope) publishWorkbenchSnapshot({ ...INITIAL_SNAPSHOT, scope });
   const mutationRevision = inboxMutationRevision;
   publishWorkbenchSnapshot({ ...workbenchSnapshot, loading: quiet ? workbenchSnapshot.loading : true, error: null });
   if (!bridgeTransportMayBeReachable()) {
@@ -78,6 +93,7 @@ async function pollWorkbenchInbox(quiet: boolean): Promise<void> {
     fetchWorkbenchInbox(),
     fetchWorkbenchSettings(),
   ]);
+  if (scope !== getLocalDraftScope()) return;
   if (!bridgeTransportMayBeReachable()) {
     publishWorkbenchSnapshot({
       ...workbenchSnapshot,
@@ -106,7 +122,7 @@ async function pollWorkbenchInbox(quiet: boolean): Promise<void> {
   }
   if (settingsResult.status === "rejected") settingsError = toError(settingsResult.reason);
 
-  publishWorkbenchSnapshot({ inbox, loading: false, error, settingsError });
+  publishWorkbenchSnapshot({ scope, inbox, loading: false, error, settingsError });
 }
 
 function observeWorkbenchNotifications(notifications: WorkbenchNotification[], enabled: boolean): void {

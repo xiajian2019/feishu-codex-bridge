@@ -7,11 +7,26 @@ interface AppStoreConnectResource {
   type: string;
   id: string;
   attributes?: Record<string, unknown>;
+  relationships?: Record<string, { data?: { type: string; id: string } }>;
 }
 
 interface AppStoreConnectResponse {
   data?: AppStoreConnectResource[];
+  included?: AppStoreConnectResource[];
+  links?: { next?: string | null };
   errors?: Array<{ code?: string; title?: string; detail?: string }>;
+}
+
+export class TestflightComplianceError extends Error {
+  constructor(buildNumber: number, state: "MISSING_EXPORT_COMPLIANCE" | "IN_EXPORT_COMPLIANCE_REVIEW") {
+    super(state === "MISSING_EXPORT_COMPLIANCE"
+      ? `构建 ${buildNumber} 缺少出口合规信息，请在 App Store Connect 的 TestFlight 中确认加密声明，无需重新上传。`
+      : `构建 ${buildNumber} 的出口合规信息正在审核，审核后可继续核对群组。`);
+  }
+}
+
+export function testflightGroupName(): string {
+  return process.env.FEISHU_CODEX_BRIDGE_IOS_TESTFLIGHT_BETA_GROUP_NAME?.trim() || "测试";
 }
 
 export interface AppStoreConnectTestflightClientOptions {
@@ -84,6 +99,8 @@ export class AppStoreConnectTestflightClient {
   private async request<T extends AppStoreConnectResponse>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await this.fetcher(`${this.apiRoot}${path}`, {
       ...init,
+      signal: init.signal ?? AbortSignal.timeout(30_000),
+      redirect: "error",
       headers: {
         Accept: "application/json",
         ...(init.body ? { "Content-Type": "application/json" } : {}),
@@ -105,7 +122,7 @@ export class AppStoreConnectTestflightClient {
   private async findAppId(bundleId: string): Promise<string> {
     const query = new URLSearchParams({ "filter[bundleId]": bundleId, limit: "200" });
     const result = await this.request<{ data?: AppStoreConnectResource[] }>(`/v1/apps?${query}`);
-    const app = result.data?.find((item) => resourceAttribute(item, "bundleId") === bundleId) ?? result.data?.[0];
+    const app = result.data?.find(item => item.type === "apps" && resourceAttribute(item, "bundleId") === bundleId);
     if (!app) throw new Error(`App Store Connect 中找不到 Bundle ID 为 ${bundleId} 的 App。`);
     return app.id;
   }
@@ -117,46 +134,100 @@ export class AppStoreConnectTestflightClient {
       limit: "200",
     });
     const result = await this.request<{ data?: AppStoreConnectResource[] }>(`/v1/betaGroups?${query}`);
-    const group = result.data?.find((item) => resourceAttribute(item, "name") === groupName
+    const group = result.data?.find((item) => item.type === "betaGroups" && resourceAttribute(item, "name") === groupName
       && resourceAttribute(item, "isInternalGroup") === true);
     if (!group) throw new Error(`App Store Connect 中找不到 Bundle ID 为 ${bundleId} 的内部测试群组“${groupName}”。`);
     return group;
   }
 
-  private async findBuild(appId: string, buildNumber: number): Promise<AppStoreConnectResource | null> {
-    // The app-scoped builds endpoint currently rejects filter[version] and sort
-    // even though those parameters are accepted by the global builds endpoint.
-    // Fetch the allowed page and match the build number locally instead.
-    const query = new URLSearchParams({ limit: "200" });
-    const result = await this.request<{ data?: AppStoreConnectResource[] }>(`/v1/apps/${encodeURIComponent(appId)}/builds?${query}`);
-    return result.data?.find((item) => resourceAttribute(item, "version") === String(buildNumber)) ?? null;
+  private async findBuild(appId: string, buildNumber: number, marketingVersion?: string) {
+    // Only the global builds collection supports filtering on the build number.
+    // A version train or platform can reuse a number. Never pick a different one.
+    const query = new URLSearchParams({
+      "filter[app]": appId,
+      "filter[version]": String(buildNumber),
+      "filter[preReleaseVersion.platform]": "IOS",
+      include: "preReleaseVersion,buildBetaDetail",
+      limit: "200",
+    });
+    const result = await this.request<AppStoreConnectResponse>(`/v1/builds?${query}`);
+    const related = (build: AppStoreConnectResource, name: string) => {
+      const link = build.relationships?.[name]?.data;
+      return link && result.included?.find(item => item.type === link.type && item.id === link.id)?.attributes;
+    };
+    const matches = result.data?.filter(build => {
+      const release = related(build, "preReleaseVersion");
+      return build.type === "builds" && build.attributes?.version === String(buildNumber)
+        && release?.platform === "IOS" && (!marketingVersion || release.version === marketingVersion);
+    }) ?? [];
+    if (matches.length > 1 || result.links?.next) throw new Error(`无法唯一确定 iOS 构建 ${buildNumber}，请核对版本号。`);
+    const build = matches[0];
+    return build ? { build, internalState: related(build, "buildBetaDetail")?.internalBuildState } : null;
   }
 
-  private async buildHasGroup(buildId: string, groupId: string): Promise<boolean> {
-    const result = await this.request<{ data?: AppStoreConnectResource[] }>(`/v1/builds/${encodeURIComponent(buildId)}/relationships/betaGroups?limit=200`);
-    return Boolean(result.data?.some((item) => item.id === groupId));
+  private async groupHasBuild(groupId: string, buildId: string): Promise<boolean> {
+    // The inverse /builds/{id}/relationships/betaGroups endpoint is write-only.
+    const path = `/v1/betaGroups/${encodeURIComponent(groupId)}/builds`;
+    const query = new URLSearchParams({ limit: "200", "fields[builds]": "version" });
+    const seen = new Set<string>();
+    for (;;) {
+      const page = await this.request<AppStoreConnectResponse>(`${path}?${query}`);
+      if (!Array.isArray(page.data)) throw new Error("无法读取测试群组的构建列表。");
+      if (page.data.some(item => item.type === "builds" && item.id === buildId)) return true;
+      if (!page.links?.next) return false;
+      const next = new URL(page.links.next, this.apiRoot);
+      const cursor = next.searchParams.get("cursor");
+      if (!cursor || seen.has(cursor)) throw new Error("测试群组构建列表的分页信息无效。");
+      seen.add(cursor);
+      query.set("cursor", cursor);
+    }
   }
 
-  public async attachBuildToInternalGroup(bundleId: string, buildNumber: number, groupName: string): Promise<AttachedBetaGroup> {
+  public async attachBuildToInternalGroup(
+    bundleId: string, buildNumber: number, groupName: string, marketingVersion?: string,
+  ): Promise<AttachedBetaGroup> {
     const appId = await this.findAppId(bundleId);
     const group = await this.findInternalGroup(appId, bundleId, groupName);
-    for (let attempt = 0; attempt < this.maxAttempts; attempt += 1) {
-      const build = await this.findBuild(appId, buildNumber);
-      const processingState = build ? resourceAttribute(build, "processingState") : null;
-      if (build && processingState === "VALID") {
-        if (!(await this.buildHasGroup(build.id, group.id))) {
-          await this.request(`/v1/builds/${encodeURIComponent(build.id)}/relationships/betaGroups`, {
-            method: "POST",
-            body: JSON.stringify({ data: [{ type: "betaGroups", id: group.id }] }),
-          });
-        }
-        return { appId, buildId: build.id, betaGroupId: group.id, betaGroupName: groupName };
+    const automatic = group.attributes?.hasAccessToAllBuilds === true;
+    let selectedId: string | undefined;
+    let submitted = false;
+    let waiting = "Apple 处理";
+    for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
+      if (attempt) await delay(this.pollIntervalMs);
+      const match = await this.findBuild(appId, buildNumber, marketingVersion);
+      if (!match) continue;
+      const { build, internalState } = match;
+      if (selectedId && build.id !== selectedId) throw new Error("构建标识已变化，请重新核对版本。");
+      selectedId = build.id;
+      const processing = build.attributes?.processingState;
+      if (build.attributes?.expired || internalState === "EXPIRED") throw new Error(`构建 ${buildNumber} 已过期。`);
+      if (processing === "FAILED" || processing === "INVALID" || internalState === "PROCESSING_EXCEPTION") {
+        throw new Error(`构建 ${buildNumber} 在 Apple 处理失败（${processing === "VALID" ? internalState : processing}）。`);
       }
-      if (processingState === "FAILED" || processingState === "INVALID") {
-        throw new Error(`构建 ${buildNumber} 在 App Store Connect Processing 失败（${processingState}）。`);
+      if (processing !== "VALID" || !internalState || internalState === "PROCESSING") continue;
+      if (internalState === "MISSING_EXPORT_COMPLIANCE" || internalState === "IN_EXPORT_COMPLIANCE_REVIEW") {
+        throw new TestflightComplianceError(buildNumber, internalState);
       }
-      if (attempt + 1 < this.maxAttempts) await delay(this.pollIntervalMs);
+      if (internalState !== "READY_FOR_BETA_TESTING" && internalState !== "IN_BETA_TESTING") {
+        throw new Error(`构建 ${buildNumber} 当前无法内测（${internalState}）。`);
+      }
+      const result = { appId, buildId: build.id, betaGroupId: group.id, betaGroupName: groupName };
+      if (await this.groupHasBuild(group.id, build.id)) return result;
+      waiting = `内部群组“${groupName}”${automatic ? "自动分发" : "关联确认"}`;
+      if (automatic || submitted) continue;
+      try {
+        await this.request(`/v1/builds/${encodeURIComponent(build.id)}/relationships/betaGroups`, {
+          method: "POST",
+          body: JSON.stringify({ data: [{ type: "betaGroups", id: group.id }] }),
+        });
+        submitted = true;
+      } catch (error) {
+        // A concurrent association or a lost response can leave the build linked.
+        if (await this.groupHasBuild(group.id, build.id)) return result;
+        throw error;
+      }
+      if (await this.groupHasBuild(group.id, build.id)) return result;
     }
-    throw new Error(`构建 ${buildNumber} 在 App Store Connect 仍未完成 Processing，暂未加入内部测试群组“${groupName}”。`);
+    throw new Error(`构建 ${buildNumber} 正在等待${waiting}，请稍后核对，无需重新上传。`);
   }
 }

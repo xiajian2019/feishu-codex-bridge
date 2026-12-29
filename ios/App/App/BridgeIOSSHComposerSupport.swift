@@ -68,6 +68,7 @@ enum BridgeIOSSHInputResult: Equatable {
 final class BridgeIOSSHInputQueue {
     private enum Operation {
         case raw(Data)
+        case barrier(() -> Void)
         case composer(Data, (BridgeIOSSHInputResult) -> Void)
     }
     private let active: () -> Bool
@@ -94,11 +95,20 @@ final class BridgeIOSSHInputQueue {
         drain()
     }
 
+    /// A tmux switch must not overtake a queued keystroke or the delayed Enter.
+    func whenDrained(_ action: @escaping () -> Void) {
+        pending.append(.barrier(action))
+        drain()
+    }
+
     private func drain() {
         guard !busy, !pending.isEmpty else { return }
         busy = true
         let operation = pending.removeFirst()
         switch operation {
+        case .barrier(let action):
+            action()
+            finish()
         case .raw(let data):
             guard active() else { finish(); return }
             write(data) { [self] _ in finish() }

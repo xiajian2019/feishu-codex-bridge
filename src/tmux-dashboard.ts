@@ -301,6 +301,61 @@ export async function getCurrentPanePath(id: string, knownSession?: TmuxSession)
   return cwd;
 }
 
+/** Read the pane and its owning Session atomically. Never select a pane or attach a client. */
+export async function readSessionPane(id: string) {
+  if (!isSessionId(id)) throw new ValidationError("Invalid tmux session id.");
+  const format = "#{session_id}\t#{session_created}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_command}\t#{pane_current_path}";
+  const line = await runTmux(["display-message", "-p", "-t", id, format], { timeoutMs: 4_000 });
+  const [sessionId, createdAt, paneId, pid, tty, command, cwd, ...rest] = line.split("\t");
+  if (sessionId !== id || !/^\d+$/.test(createdAt) || !/^%\d+$/.test(paneId)
+      || !/^[1-9]\d*$/.test(pid) || !tty?.startsWith("/dev/") || !command || !cwd?.startsWith("/")
+      || rest.length || /[\r\n\0]/.test(line)) throw new SessionNotFoundError("无法核实当前窗格。");
+  return { sessionId, createdAt: Number(createdAt), paneId, panePid: Number(pid), tty, command, cwd };
+}
+
+export async function captureSessionPane(paneId: string): Promise<string> {
+  validatePaneId(paneId);
+  return runTmux(["capture-pane", "-p", "-t", paneId, "-S", "-240"], { timeoutMs: 4_000, preserveOutput: true });
+}
+
+/** One short-lived tmux client. Never attach or change the pane size to observe output. */
+export async function captureLivePane(sessionId: string, paneId: string, signal: AbortSignal) {
+  if (!isSessionId(sessionId)) throw new ValidationError("Invalid tmux session id.");
+  validatePaneId(paneId);
+  const identity = "#{session_id}\t#{session_created}\t#{pane_id}\t#{pane_pid}\t#{pane_in_mode}\t#{pane_current_command}";
+  const output = await runTmux([
+    "display-message", "-p", "-t", sessionId, identity + "\t#{cursor_x}\t#{cursor_y}\t#{pane_height}\t#{pane_width}",
+    ";", "capture-pane", "-p", "-e", "-t", paneId, "-S", "-240",
+    ";", "display-message", "-p", "-t", sessionId, identity,
+  ], { timeoutMs: 3500, signal, preserveOutput: true });
+  const lines = output.replace(/\n$/, "").split("\n");
+  const fields = lines.shift()!.split("\t");
+  if (fields.length !== 10 || fields[0] !== sessionId || fields[2] !== paneId || lines.pop() !== fields.slice(0, 6).join("\t")) {
+    throw new ValidationError("Session 或窗格已切换。");
+  }
+  const [cursorX, cursorY, height, width] = fields.slice(6).map(Number);
+  if (![cursorX, cursorY, height, width].every(Number.isSafeInteger) || height < 1 || width < 1 || lines.length < height) {
+    throw new ValidationError("无法读取窗格尺寸。");
+  }
+  return { createdAt: Number(fields[1]), panePid: Number(fields[3]), inMode: fields[4] !== "0", command: fields[5],
+    cursorX, cursorY, height, width, lines };
+}
+
+export async function sendSessionKey(paneId: string, key: "Escape" | "Up" | "Down" | "Enter"): Promise<void> {
+  validatePaneId(paneId);
+  if (!["Escape", "Up", "Down", "Enter"].includes(key)) throw new ValidationError("Invalid session key.");
+  await runTmux(["send-keys", "-t", paneId, key], { timeoutMs: 3000 });
+}
+
+/** Resolve the active pane without inspecting its foreground process. */
+export async function getActivePaneId(id: string, knownSession?: TmuxSession): Promise<string> {
+  if (!isSessionId(id)) throw new ValidationError("Invalid tmux session id.");
+  if (!knownSession && !(await findSession(id))) throw new SessionNotFoundError("Session no longer exists.");
+  const paneId = await runTmux(["display-message", "-p", "-t", id, "#{pane_id}"]);
+  validatePaneId(paneId);
+  return paneId;
+}
+
 export async function inspectReviewPane(id: string, knownSession?: TmuxSession): Promise<TmuxReviewPaneSnapshot> {
   if (!isSessionId(id)) throw new ValidationError("Invalid tmux session id.");
   if (!knownSession && !(await findSession(id))) throw new SessionNotFoundError("Session no longer exists.");
@@ -428,6 +483,27 @@ export async function inspectCodexHome(
   } catch {
     return { status: "unavailable" };
   }
+}
+
+export interface TmuxPaneView {
+  screen: string;
+  cursorX: number;
+  cursorY: number;
+  height: number;
+  width: number;
+}
+
+/** Read only the current viewport of one explicit pane, including style information. */
+export async function capturePaneView(paneId: string): Promise<TmuxPaneView> {
+  validatePaneId(paneId);
+  const details = await runTmux(["display-message", "-p", "-t", paneId,
+    "#{cursor_x}\t#{cursor_y}\t#{pane_height}\t#{pane_width}"], { timeoutMs: 4_000 });
+  const [cursorX, cursorY, height, width] = details.split("\t").map(Number);
+  if (![cursorX, cursorY, height, width].every(Number.isSafeInteger) || height! < 1 || width! < 1) {
+    throw new ValidationError("The tmux pane viewport is unavailable.");
+  }
+  const screen = await runTmux(["capture-pane", "-p", "-e", "-t", paneId, "-S", "0"], { preserveOutput: true, timeoutMs: 4_000 });
+  return { screen, cursorX: cursorX!, cursorY: cursorY!, height: height!, width: width! };
 }
 
 export async function capturePane(

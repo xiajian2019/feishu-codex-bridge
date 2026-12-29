@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
   parseOptions,
   readAppProjectSettings,
   resolveAuthentication,
+  shouldCheckInternalGroup,
 } from "../scripts/ios-testflight.mjs";
 import { readIosDevelopmentTeam } from "../scripts/ios-signing-config.mjs";
 
@@ -73,6 +74,79 @@ describe("iOS TestFlight upload", () => {
     expect(() => parseOptions(["--archive-only", "--upload-only", "--archive-path", "Bridge.xcarchive"])).toThrow("不能同时");
     expect(() => parseOptions(["--build-number", "0"])).toThrow("正整数");
     expect(() => parseOptions(["--check", "--build-number", "2"])).toThrow("--check");
+  });
+
+  test("checks the group once for direct internal uploads and delegates managed uploads", () => {
+    for (const args of [["--internal-only"], ["--internal-only", "--upload-only", "--archive-path", "Example.xcarchive"]]) {
+      const opts = parseOptions(args);
+      expect(shouldCheckInternalGroup(opts, {})).toBe(true);
+      expect(shouldCheckInternalGroup(opts, { BRIDGE_IOS_TESTFLIGHT_MANAGED: "1" })).toBe(false);
+    }
+    for (const args of [[], ["--check", "--internal-only"], ["--archive-only", "--internal-only"]]) {
+      expect(shouldCheckInternalGroup(parseOptions(args), {})).toBe(false);
+    }
+  });
+
+  test("checks the actual uploaded archive outside the lock, without repeating a managed upload", () => {
+    if (process.platform !== "darwin") return;
+    const root = mkdtempSync(join(tmpdir(), "bridge-testflight-cli-"));
+    const scripts = join(root, "scripts");
+    const project = join(root, "ios/App/App.xcodeproj");
+    const archive = join(root, "old.xcarchive");
+    const app = join(archive, "Products/Applications/App.app");
+    const trace = join(root, "trace");
+    try {
+      for (const directory of [scripts, join(root, "src"), join(project, "xcshareddata/xcschemes"), app]) {
+        mkdirSync(directory, { recursive: true });
+      }
+      for (const file of ["ios-testflight.mjs", "ios-auto-renew.mjs", "ios-signing-config.mjs"]) {
+        copyFileSync(join(import.meta.dir, "..", "scripts", file), join(scripts, file));
+      }
+      writeFileSync(join(project, "project.pbxproj"), `/* PersonalRelease */ = {
+        isa = XCBuildConfiguration;
+        buildSettings = {
+          CURRENT_PROJECT_VERSION = 1;
+          INFOPLIST_FILE = App/Info.plist;
+          MARKETING_VERSION = 2.0;
+          PRODUCT_NAME = App;
+          PRODUCT_BUNDLE_IDENTIFIER = com.example.fixture;
+        };
+        name = PersonalRelease;
+      };`);
+      writeFileSync(join(project, "xcshareddata/xcschemes/App.xcscheme"), 'buildConfiguration = "PersonalRelease"');
+      writeFileSync(join(app, "Info.plist"), JSON.stringify({
+        CFBundleIdentifier: "com.example.fixture", CFBundleShortVersionString: "1.2", CFBundleVersion: "3",
+      }));
+      writeFileSync(join(root, "xcodebuild"), '#!/bin/sh\n[ "$1" = "-exportArchive" ] || exit 3\necho export >> "$TRACE"\nexit 0\n', { mode: 0o700 });
+      writeFileSync(join(root, "src/app-store-connect-testflight.ts"), `
+        import { appendFileSync } from "node:fs";
+        export const testflightGroupName = () => "测试";
+        export class AppStoreConnectTestflightClient {
+          async attachBuildToInternalGroup(...args) {
+            if (process.env.BRIDGE_IOS_SIGNING_LOCK_HELD) throw Error("still locked");
+            appendFileSync(process.env.TRACE, JSON.stringify(args) + "\\n");
+            if (process.env.HOLD) throw Error("等待出口合规");
+          }
+        }
+      `);
+      function run(extra: Record<string, string>) {
+        writeFileSync(trace, "");
+        const result = spawnSync(process.execPath, [join(scripts, "ios-testflight.mjs"),
+          "--internal-only", "--upload-only", "--archive-path", archive], {
+          encoding: "utf8", cwd: root, timeout: 10_000,
+          env: { HOME: root, PATH: root, TRACE: trace, BRIDGE_IOS_TESTFLIGHT_BUNDLE_ID: "com.example.fixture",
+            BRIDGE_IOS_DEVELOPMENT_TEAM: "TEAM123456", APP_STORE_CONNECT_API_KEY_ID: "unused",
+            APP_STORE_CONNECT_API_ISSUER_ID: "unused", APP_STORE_CONNECT_API_KEY_PATH: trace, ...extra },
+        });
+        return { code: result.status, trace: readFileSync(trace, "utf8").trim(), error: result.stderr };
+      }
+      const confirmation = 'export\n["com.example.fixture",3,"测试","1.2"]';
+      expect(run({})).toMatchObject({ code: 0, trace: confirmation });
+      expect(run({ BRIDGE_IOS_TESTFLIGHT_MANAGED: "1" })).toMatchObject({ code: 0, trace: "export" });
+      expect(run({ HOLD: "1" })).toMatchObject({ code: 2, trace: confirmation, error: expect.stringContaining("上传已成功") });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("generates a valid upload-only export options plist", () => {

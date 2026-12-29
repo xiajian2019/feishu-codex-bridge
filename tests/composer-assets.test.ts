@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { link, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -63,6 +63,40 @@ it("promotes once, recovers an unacknowledged adoption, and enforces scope", asy
     f.assets.release(f.context, asset.assetId);
     expect(f.db.getComposerDraftAsset(asset.assetId)?.status).toBe("retained");
     expect((await stat(saved.path)).size).toBe(3);
+  } finally { await close(f); }
+});
+
+it("resolves an adopted hard link while other links exist and after the upload source is cleaned", async () => {
+  const f = await fixture();
+  try {
+    const alias = join(f.root, "upload-alias.png");
+    await link(f.item.local_path, alias);
+    const result = await f.assets.adopt(f.context, f.target.targetId, f.claim.transferId);
+    const id = result.assets[0]!.assetId;
+    const asset = f.db.getComposerDraftAsset(id)!;
+    const expected = join(await realpath(join(f.root, "attachments")), asset.storage_name);
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const file = await f.assets.getFile(f.context, id);
+      expect(file.path).toBe(expected);
+      expect(await readFile(file.path, "utf8")).toBe("abc");
+    }
+    for (let attempt = 0; attempt < 100 && !f.db.getComposerAssetAdoption(f.claim.transferId)?.source_cleaned; attempt += 1) await Bun.sleep(10);
+    expect(f.db.getComposerAssetAdoption(f.claim.transferId)?.source_cleaned).toBe(true);
+    await expect(stat(f.item.local_path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await f.assets.getFile(f.context, id)).path).toBe(expected);
+    expect(await readFile(alias, "utf8")).toBe("abc");
+  } finally { await close(f); }
+});
+
+it("rejects an upload source replaced by a symbolic link", async () => {
+  const f = await fixture();
+  try {
+    const outside = join(f.root, "outside-upload.png");
+    await writeFile(outside, "abc");
+    await rm(f.item.local_path);
+    await symlink(outside, f.item.local_path);
+    await expect(f.assets.adopt(f.context, f.target.targetId, f.claim.transferId)).rejects.toThrow("传输文件路径无效");
+    expect(await readFile(outside, "utf8")).toBe("abc");
   } finally { await close(f); }
 });
 
@@ -136,6 +170,22 @@ it("does not resolve or delete a replacement file at an adopted path", async () 
     await maintenance.runMaintenance();
     await maintenance.runMaintenance();
     expect((await stat(path)).size).toBe(3);
+  } finally { await close(f); }
+});
+
+it("rejects an adopted path replaced by a symbolic link", async () => {
+  const f = await fixture();
+  try {
+    const result = await f.assets.adopt(f.context, f.target.targetId, f.claim.transferId);
+    const id = result.assets[0]!.assetId;
+    const asset = f.db.getComposerDraftAsset(id)!;
+    const path = join(f.root, "attachments", asset.storage_name);
+    const outside = join(f.root, "outside.png");
+    await writeFile(outside, "abc");
+    await rm(path);
+    await symlink(outside, path);
+    await expect(f.assets.getFile(f.context, id)).rejects.toThrow("不存在或已变化");
+    expect(await readFile(outside, "utf8")).toBe("abc");
   } finally { await close(f); }
 });
 

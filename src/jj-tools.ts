@@ -107,6 +107,8 @@ export class JjToolsService {
   private readonly executable: string | null;
   private readonly runtime?: JjTerminalRuntime;
 
+  get hasActiveOperations(): boolean { return [...this.runs.values()].some((run) => run.state === "running"); }
+
   constructor(options: { executable?: string; runtime?: JjTerminalRuntime } = {}) {
     this.executable = options.executable ?? findJj();
     this.runtime = options.runtime;

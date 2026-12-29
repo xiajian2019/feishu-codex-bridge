@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactElement } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactElement, type ReactNode } from "react";
 
 import type { TerminalShortcut } from "./tmux-shortcuts.js";
 import "./tmux-direction-pad.css";
@@ -10,6 +10,7 @@ type TmuxDirectionPadProps = {
   disabled: boolean;
   onClose: () => void;
   onTerminalShortcut: (shortcut: TerminalShortcut) => Promise<{ ok: boolean; message?: string }>;
+  actions?: ReactNode;
 };
 
 const keys: Array<{ className: string; label: string; shortcut: TerminalShortcut; content: ReactElement | string }> = [
@@ -45,7 +46,7 @@ function clampPosition(panel: HTMLElement, position?: Position): Position | null
   };
 }
 
-export function TmuxDirectionPad({ disabled, onClose, onTerminalShortcut }: TmuxDirectionPadProps): ReactElement {
+export function TmuxDirectionPad({ disabled, onClose, onTerminalShortcut, actions }: TmuxDirectionPadProps): ReactElement {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<Drag | null>(null);
   const [position, setPosition] = useState<Position | null>(null);
@@ -146,6 +147,7 @@ export function TmuxDirectionPad({ disabled, onClose, onTerminalShortcut }: Tmux
           >{key.content}</button>
         ))}
       </div>
+      {actions ? <div className="dashboard-direction-pad-actions" role="toolbar" aria-label="Composer 辅助操作">{actions}</div> : null}
     </div>
   );
 }

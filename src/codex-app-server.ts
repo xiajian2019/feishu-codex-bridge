@@ -208,6 +208,7 @@ export interface CodexAppServerQueryClient {
   listThreadTurns?(threadId: string, params?: CodexThreadTurnsListParams): Promise<CodexThreadTurnsListResponse>;
   listModels?(): Promise<CodexModelListResponse>;
   readAccountRateLimits?(): Promise<CodexAccountRateLimitsResponse>;
+  readAccountIdentity?(): Promise<{ type: string; email: string | null }>;
   readAccountTokenUsage?(): Promise<CodexAccountTokenUsageResponse>;
   close(): Promise<void>;
 }
@@ -388,6 +389,14 @@ export class CodexAppServerClient implements CodexAppServerQueryClient {
   public async readAccountRateLimits(): Promise<CodexAccountRateLimitsResponse> {
     await this.initialize();
     return parseAccountRateLimitsResponse(await this.request("account/rateLimits/read"));
+  }
+
+  public async readAccountIdentity(): Promise<{ type: string; email: string | null }> {
+    await this.initialize();
+    const result = asRecord(await this.request("account/read", { refreshToken: false }));
+    const account = asRecord(result.account);
+    if (typeof account.type !== "string") throw new Error("Codex account is not signed in");
+    return { type: account.type, email: nullableString(account.email) };
   }
 
   public async readAccountTokenUsage(): Promise<CodexAccountTokenUsageResponse> {

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 
-import { consumeCodexResetCredit, fetchCodexUsage, setCodexAccountRenewalDate } from "./api.js";
+import { cancelCodexResetCreditSchedule, consumeCodexResetCredit, fetchCodexUsage, scheduleCodexResetCredit, setCodexAccountRenewalDate } from "./api.js";
 import { preserveLastSuccessfulCodexUsage } from "./codex-usage-utils.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import { startForegroundPolling } from "./foreground-polling.js";
 import type {
   CodexResetCreditConsumeOutcome,
+  CodexResetCreditSchedule,
   CodexUsageResetCredit,
   CodexUsageAccount,
   CodexUsageLimitBucket,
@@ -263,7 +264,7 @@ export function CodexUsageDialog({
         <div className="codex-usage-details-body">
           {error ? <div className="codex-usage-error" role="alert">{error}</div> : null}
           {loading && !account ? <div className="codex-usage-empty">正在读取 Codex 账户用量…</div> : null}
-          {account ? <UsageAccountCard account={account} onRefresh={onRefresh} showResetCredits={false} embedded /> : null}
+          {account ? <UsageAccountCard account={account} onRefresh={onRefresh} embedded /> : null}
           {!loading && !account && !error ? <div className="codex-usage-empty">暂无可显示的 Codex 账户用量。</div> : null}
         </div>
       </section>
@@ -279,6 +280,8 @@ function UsageAccountCard({ account, onRefresh, showResetCredits = true, embedde
 }): ReactElement {
   const [resetCreditsOpen, setResetCreditsOpen] = useState(false);
   const [confirmingCredit, setConfirmingCredit] = useState<CodexUsageResetCredit | null>(null);
+  const [schedulingCredit, setSchedulingCredit] = useState<CodexUsageResetCredit | null>(null);
+  const [scheduledAt, setScheduledAt] = useState(() => localResetScheduleTime(Date.now() + 5 * 60 * 60_000));
   const [consumeBusy, setConsumeBusy] = useState(false);
   const [consumeError, setConsumeError] = useState<string | null>(null);
   const [consumeMessage, setConsumeMessage] = useState<string | null>(null);
@@ -299,6 +302,29 @@ function UsageAccountCard({ account, onRefresh, showResetCredits = true, embedde
         : { label: "状态未提供", state: "unknown" }
     : { label: "账户目录不可用", state: "unavailable" };
 
+  const openCredit = (credit: CodexUsageResetCredit, schedule: boolean): void => {
+    setConsumeError(null);
+    setConsumeMessage(null);
+    setConfirmingCredit(schedule ? null : credit);
+    setSchedulingCredit(schedule ? credit : null);
+    if (schedule) setScheduledAt(localResetScheduleTime(Date.now() + 5 * 60 * 60_000));
+    setResetCreditsOpen(true);
+  };
+  const cancelSchedule = async (id: string): Promise<void> => {
+    setConsumeBusy(true);
+    setConsumeError(null);
+    try {
+      await cancelCodexResetCreditSchedule(account.homeId, id);
+      setConsumeMessage("定时使用已取消。");
+      await onRefresh();
+    } catch (error) {
+      setConsumeError(error instanceof Error ? error.message : String(error));
+    } finally { setConsumeBusy(false); }
+  };
+  const creditList = <ResetCreditList account={account} credits={resetCredits} availableCount={resetCreditCount} compact={embedded}
+    busy={consumeBusy} submittedCreditIds={submittedCreditIds} onChoose={(credit) => openCredit(credit, false)}
+    onSchedule={(credit) => openCredit(credit, true)} onCancelSchedule={cancelSchedule} />;
+
   return (
     <article className={`codex-usage-account${embedded ? " is-embedded" : ""}`}>
       <header className="codex-usage-account-header">
@@ -308,294 +334,226 @@ function UsageAccountCard({ account, onRefresh, showResetCredits = true, embedde
             {planType ? <span className="codex-usage-plan">{formatPlanType(planType)}</span> : null}
             <span className="codex-usage-status-with-renewal">
               <span className={`codex-usage-status is-${status.state}`}>{status.label}</span>
-              {account.label === "默认" ? <SubscriptionRenewal
-                homeId={account.homeId}
-                renewalAt={account.renewalAt ?? null}
-                onRefresh={onRefresh}
-              /> : null}
+              {account.label === "默认" ? <SubscriptionRenewal homeId={account.homeId}
+                renewalAt={account.renewalAt ?? null} onRefresh={onRefresh} /> : null}
             </span>
           </div>
-          {showResetCredits && typeof resetCreditCount === "number" ? (
-            <button
-              className="codex-usage-credit-trigger"
-              type="button"
-              onClick={() => {
-                setConsumeError(null);
-                setConsumeMessage(null);
-                setConfirmingCredit(null);
-                setResetCreditsOpen(true);
-              }}
-              aria-label={`${account.label}有 ${resetCreditCount} 张可用重置卡，查看详情`}
-            >
-              可用重置卡 {resetCreditCount}<span aria-hidden="true">›</span>
-            </button>
-          ) : null}
         </div>
       </header>
 
       <section className="codex-usage-section">
         <div className="codex-usage-section-heading">
           <h3>额度窗口</h3>
+          {showResetCredits && typeof resetCreditCount === "number" ? (
+            <button className="codex-usage-credit-trigger" type="button" onClick={() => {
+              setConsumeError(null); setConsumeMessage(null); setConfirmingCredit(null); setSchedulingCredit(null); setResetCreditsOpen(true);
+            }} aria-label={`${account.label}有 ${resetCreditCount} 张可用重置卡，查看详情`}>
+              重置卡 {resetCreditCount}<span aria-hidden="true">›</span>
+            </button>
+          ) : null}
         </div>
         {account.stale?.quota ? <p className="codex-usage-stale">本次读取失败，以下为上次成功结果。</p> : null}
         {account.errors?.quota && !account.stale?.quota ? <p className="codex-usage-inline-error">{account.errors.quota}</p> : null}
-        {!account.errors?.quota && buckets.length === 0 ? (
-          <p className="codex-usage-muted">Codex 当前没有返回额度窗口。</p>
-        ) : null}
-        {buckets.length > 0 ? (
-          <div className="codex-usage-buckets">
-            {buckets.map((bucket, index) => (
-              <QuotaBucket key={`${bucket.limitId ?? bucket.limitName ?? "limit"}-${index}`} bucket={bucket} />
-            ))}
-          </div>
-        ) : null}
+        {!account.errors?.quota && buckets.length === 0 ? <p className="codex-usage-muted">Codex 当前没有返回额度窗口。</p> : null}
+        {buckets.length > 0 ? <div className="codex-usage-buckets">
+          {buckets.map((bucket, index) => <QuotaBucket key={`${bucket.limitId ?? bucket.limitName ?? "limit"}-${index}`} bucket={bucket} />)}
+        </div> : null}
       </section>
 
       <section className="codex-usage-section codex-usage-token-section">
-        <div className="codex-usage-section-heading">
-          <h3>Token 统计</h3>
+        <div className="codex-usage-section-heading"><h3>Token 统计</h3>
           {account.tokenUsageUpdatedAt ? <span className="codex-usage-muted">同步于 {formatTimestamp(account.tokenUsageUpdatedAt)}</span> : null}
         </div>
         {account.stale?.tokenUsage ? <p className="codex-usage-stale">本次读取失败，以下为上次成功结果。</p> : null}
         {account.errors?.tokenUsage && !account.stale?.tokenUsage ? <p className="codex-usage-inline-error">{account.errors.tokenUsage}</p> : null}
-        {!account.errors?.tokenUsage ? (
-          <>
-            <div className="codex-usage-metrics">
-              <UsageMetric
-                label="累计 Token"
-                value={formatTokenUnit(summary?.lifetimeTokens)}
-              />
-              <UsageMetric
-                label="单日峰值"
-                value={formatTokenUnit(summary?.peakDailyTokens)}
-              />
-              <UsageMetric label="连续活跃" value={formatDays(summary?.currentStreakDays)} />
-            </div>
-            <DailyUsageChart buckets={dailyBuckets} />
-          </>
-        ) : null}
+        {!account.errors?.tokenUsage ? <>
+          <div className="codex-usage-metrics">
+            <UsageMetric label="累计 Token" value={formatTokenUnit(summary?.lifetimeTokens)} />
+            <UsageMetric label="单日峰值" value={formatTokenUnit(summary?.peakDailyTokens)} />
+            <UsageMetric label="连续活跃" value={formatDays(summary?.currentStreakDays)} />
+          </div>
+          <DailyUsageChart buckets={dailyBuckets} />
+        </> : null}
       </section>
 
-      {showResetCredits && resetCreditsOpen ? (
-        <ResetCreditDialog
-          account={account}
-          credits={resetCredits}
-          availableCount={resetCreditCount}
-          confirmingCredit={confirmingCredit}
-          consumeBusy={consumeBusy}
-          consumeError={consumeError}
-          consumeMessage={consumeMessage}
-          submittedCreditIds={submittedCreditIds}
-          onRefresh={onRefresh}
-          onClose={() => {
-            if (consumeBusy) return;
-            setResetCreditsOpen(false);
-            setConfirmingCredit(null);
-          }}
-          onChoose={(credit) => {
-            setConsumeError(null);
-            setConsumeMessage(null);
-            setConfirmingCredit(credit);
-          }}
-          onCancelConfirm={() => {
-            if (consumeBusy) return;
-            setConfirmingCredit(null);
-            setConsumeError(null);
-          }}
-          onConfirm={async () => {
-            if (!confirmingCredit || consumeBusy) return;
-            setConsumeBusy(true);
-            setConsumeError(null);
-            const attempt = getOrCreateResetAttemptKey(account.homeId, confirmingCredit.id);
-            try {
-              const result = await consumeCodexResetCredit({
-                homeId: account.homeId,
-                creditId: confirmingCredit.id,
-                idempotencyKey: attempt.idempotencyKey,
-              });
-              setConsumeMessage(resetCreditOutcomeMessage(result.outcome));
-              if (result.outcome === "reset" || result.outcome === "alreadyRedeemed") {
-                setSubmittedCreditIds((current) => new Set(current).add(confirmingCredit.id));
-                setConfirmingCredit(null);
-              } else if (result.outcome !== "unknown") {
-                clearResetAttemptKey(attempt.storageKey);
-                setConfirmingCredit(null);
-              }
-              await onRefresh();
-            } catch (requestError: unknown) {
-              setConsumeError(
-                `${requestError instanceof Error ? requestError.message : String(requestError)} 消费结果可能尚未确认；再次确认会复用同一请求编号。`,
-              );
-            } finally {
-              setConsumeBusy(false);
-            }
-          }}
-        />
-      ) : null}
+      {showResetCredits && resetCreditsOpen ? <ResetCreditDialog
+        account={account} list={creditList} compact={embedded} confirmingCredit={confirmingCredit} schedulingCredit={schedulingCredit}
+        scheduledAt={scheduledAt} onScheduledAtChange={setScheduledAt} consumeBusy={consumeBusy}
+        consumeError={consumeError} consumeMessage={consumeMessage} onRefresh={onRefresh}
+        onClose={() => { if (!consumeBusy) { setResetCreditsOpen(false); setConfirmingCredit(null); setSchedulingCredit(null); } }}
+        onBack={() => { if (!consumeBusy) { setConfirmingCredit(null); setSchedulingCredit(null); setConsumeError(null); } }}
+        onConfirm={async () => {
+          if (!confirmingCredit || consumeBusy) return;
+          setConsumeBusy(true); setConsumeError(null);
+          const attempt = getOrCreateResetAttemptKey(account.homeId, confirmingCredit.id);
+          try {
+            const result = await consumeCodexResetCredit({ homeId: account.homeId, creditId: confirmingCredit.id, idempotencyKey: attempt.idempotencyKey });
+            setConsumeMessage(resetCreditOutcomeMessage(result.outcome));
+            if (result.outcome === "reset" || result.outcome === "alreadyRedeemed") {
+              setSubmittedCreditIds((current) => new Set(current).add(confirmingCredit.id)); setConfirmingCredit(null);
+            } else if (result.outcome !== "unknown") { clearResetAttemptKey(attempt.storageKey); setConfirmingCredit(null); }
+            await onRefresh();
+          } catch (error) {
+            setConsumeError(`${error instanceof Error ? error.message : String(error)} 再次确认会复用同一请求编号。`);
+          } finally { setConsumeBusy(false); }
+        }}
+        onConfirmSchedule={async () => {
+          if (!schedulingCredit || consumeBusy) return;
+          const timestamp = new Date(scheduledAt).getTime();
+          if (!Number.isFinite(timestamp) || timestamp <= Date.now()) { setConsumeError("请选择未来的执行时间。"); return; }
+          setConsumeBusy(true); setConsumeError(null);
+          try {
+            await scheduleCodexResetCredit({ homeId: account.homeId, creditId: schedulingCredit.id, scheduledAt: timestamp });
+            setSchedulingCredit(null); setConsumeMessage(`已计划于 ${new Date(timestamp).toLocaleString("zh-CN")} 使用。`);
+            await onRefresh();
+          } catch (error) { setConsumeError(error instanceof Error ? error.message : String(error)); }
+          finally { setConsumeBusy(false); }
+        }} /> : null}
     </article>
   );
 }
 
-function ResetCreditDialog({
-  account,
-  credits,
-  availableCount,
-  confirmingCredit,
-  consumeBusy,
-  consumeError,
-  consumeMessage,
-  submittedCreditIds,
-  onRefresh,
-  onClose,
-  onChoose,
-  onCancelConfirm,
-  onConfirm,
-}: {
+function ResetCreditList({ account, credits, availableCount, compact, busy, submittedCreditIds, onChoose, onSchedule, onCancelSchedule }: {
   account: CodexUsageAccount;
   credits?: CodexUsageResetCredit[] | null;
   availableCount?: number | null;
+  compact: boolean;
+  busy: boolean;
+  submittedCreditIds: Set<string>;
+  onChoose: (credit: CodexUsageResetCredit) => void;
+  onSchedule: (credit: CodexUsageResetCredit) => void;
+  onCancelSchedule: (id: string) => Promise<void>;
+}): ReactElement {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const sortedCredits = Array.isArray(credits) ? credits.filter((credit) => !compact || credit.status === "available").sort((left, right) => {
+    const statusOrder = Number(right.status === "available") - Number(left.status === "available");
+    return statusOrder || (left.expiresAt ?? Number.MAX_SAFE_INTEGER) - (right.expiresAt ?? Number.MAX_SAFE_INTEGER);
+  }) : [];
+  const detailsUnavailable = !Array.isArray(credits);
+  const allSchedules = account.resetCreditSchedules ?? [];
+  const schedules = compact ? allSchedules.filter((item) => !["success", "cancelled"].includes(item.status)) : allSchedules;
+  return <div className={`codex-reset-list-content${compact ? " is-compact" : ""}`}>
+    {typeof availableCount === "number" && sortedCredits.length > 0 && availableCount > sortedCredits.length ?
+      <p className="codex-usage-modal-note">Codex 返回 {availableCount} 张可用卡片；当前显示 {sortedCredits.length} 条详情。</p> : null}
+    {!detailsUnavailable && sortedCredits.length === 0 && (availableCount ?? 0) === 0 ? <p className="codex-usage-modal-empty">当前没有可用的重置卡。</p> : null}
+    {detailsUnavailable ? <p className="codex-usage-modal-empty">{typeof availableCount === "number" && availableCount === 0
+      ? "当前没有可用的重置卡。" : (availableCount ?? 0) > 0
+        ? `Codex 返回了 ${availableCount} 张可用卡，但没有提供单卡详情。` : "暂无重置卡详情，请刷新后重试。"}</p> : null}
+    {!detailsUnavailable && sortedCredits.length === 0 && (availableCount ?? 0) > 0 ? <p className="codex-usage-modal-empty">Codex 暂未返回可展示的卡片详情，请刷新后重试。</p> : null}
+    {sortedCredits.map((credit) => {
+      const expired = isResetCreditExpired(credit.expiresAt, now);
+      const alreadySubmitted = submittedCreditIds.has(credit.id);
+      const activePlan = allSchedules.some((item) => item.creditId === credit.id && ["scheduled", "preparing", "sending", "retry_wait", "unconfirmed"].includes(item.status));
+      const waitingPlan = allSchedules.some((item) => item.creditId === credit.id && ["scheduled", "preparing", "sending", "retry_wait"].includes(item.status));
+      const canUse = account.available && !account.stale?.quota && !account.resetCreditsCached && availableCount !== 0
+        && credit.status === "available" && !expired && !alreadySubmitted && !waitingPlan;
+      return <article className="codex-usage-credit-row" key={credit.id}>
+        <div className="codex-usage-credit-main">
+          {!compact ? <div className="codex-usage-credit-title"><strong>{credit.title || "Codex 用量重置卡"}</strong>
+            <span className={`codex-usage-credit-status is-${credit.status}`}>{formatResetCreditStatus(credit.status)}</span></div> : null}
+          <div className={`codex-usage-credit-expiry${expired ? " is-expired" : ""}`}>到期时间：{formatCreditExpiry(credit.expiresAt, now)}</div>
+          {!compact ? <div className="codex-usage-credit-granted">获得于 {formatTimestampFromSeconds(credit.grantedAt)}</div> : null}
+          {!compact && credit.description ? <p className="codex-usage-credit-description">{credit.description}</p> : null}
+          {expired && credit.status === "available" ? <p className="codex-usage-stale">卡片已到期，请刷新账户状态。</p> : null}
+        </div>
+        {credit.status === "available" ? <div className="codex-reset-credit-actions">
+          <button type="button" className="codex-usage-credit-use" disabled={!canUse || busy} onClick={() => onChoose(credit)}>{alreadySubmitted ? "本次请求已完成" : compact ? "使用" : "使用此卡"}</button>
+          <button type="button" className="codex-usage-credit-use" disabled={!canUse || activePlan || busy} onClick={() => onSchedule(credit)}>{activePlan ? "已有计划" : compact ? "延迟使用" : "定时使用"}</button>
+        </div> : null}
+      </article>;
+    })}
+    {account.stale?.quota || account.resetCreditsCached ? <p className="codex-usage-stale">当前为本地记录，请刷新后使用重置卡。</p> : null}
+    {schedules.length > 0 ? <div className="codex-reset-schedules" aria-label="重置卡定时记录">
+      <strong>定时记录</strong>
+      {schedules.map((schedule) => <div className="codex-reset-schedule-row" key={schedule.id}>
+        <div><span>{compact ? "计划时间" : schedule.creditTitle} · {new Date(schedule.scheduledAt).toLocaleString("zh-CN")}</span>
+          <small>{resetScheduleStatus(schedule.status)}{schedule.error ? `：${schedule.error}` : ""}</small></div>
+        {schedule.canCancel ? <button type="button" disabled={busy} onClick={() => void onCancelSchedule(schedule.id)}>取消</button> : null}
+      </div>)}
+    </div> : null}
+  </div>;
+}
+
+function ResetCreditDialog({ account, list, compact, confirmingCredit, schedulingCredit, scheduledAt, onScheduledAtChange,
+  consumeBusy, consumeError, consumeMessage, onRefresh, onClose, onBack, onConfirm, onConfirmSchedule }: {
+  account: CodexUsageAccount;
+  list: ReactElement;
+  compact: boolean;
   confirmingCredit: CodexUsageResetCredit | null;
+  schedulingCredit: CodexUsageResetCredit | null;
+  scheduledAt: string;
+  onScheduledAtChange: (value: string) => void;
   consumeBusy: boolean;
   consumeError: string | null;
   consumeMessage: string | null;
-  submittedCreditIds: Set<string>;
   onRefresh: () => Promise<void>;
   onClose: () => void;
-  onChoose: (credit: CodexUsageResetCredit) => void;
-  onCancelConfirm: () => void;
+  onBack: () => void;
   onConfirm: () => Promise<void>;
+  onConfirmSchedule: () => Promise<void>;
 }): ReactElement {
-  const [refreshingDetails, setRefreshingDetails] = useState(false);
-  useMobileBack(true, () => {
-    if (consumeBusy) return;
-    if (confirmingCredit) onCancelConfirm();
-    else onClose();
-  }, 210);
-  const sortedCredits = Array.isArray(credits)
-    ? [...credits].sort((left, right) => {
-      const statusOrder = Number(right.status === "available") - Number(left.status === "available");
-      if (statusOrder !== 0) return statusOrder;
-      return (left.expiresAt ?? Number.MAX_SAFE_INTEGER) - (right.expiresAt ?? Number.MAX_SAFE_INTEGER);
-    })
-    : [];
-  const detailsUnavailable = !Array.isArray(credits);
-  const noCredits = !detailsUnavailable && sortedCredits.length === 0 && (availableCount ?? 0) === 0;
+  const [refreshing, setRefreshing] = useState(false);
+  useMobileBack(true, () => { if (!consumeBusy) { if (confirmingCredit || schedulingCredit) onBack(); else onClose(); } }, 210);
+  const selected = confirmingCredit ?? schedulingCredit;
+  return <div className="codex-usage-modal-backdrop" role="presentation" onMouseDown={(event) => {
+    if (event.target === event.currentTarget && !consumeBusy) onClose();
+  }}>
+    <section className="codex-usage-modal" role="dialog" aria-modal="true" aria-labelledby="codex-reset-credit-title">
+      <header className="codex-usage-modal-header">
+        <div className="codex-usage-modal-title"><h2 id="codex-reset-credit-title">{confirmingCredit ? "确认使用重置卡" : schedulingCredit ? "定时使用重置卡" : `${account.label}重置卡`}</h2></div>
+        <div className="codex-usage-modal-header-actions">
+          <button className="codex-usage-modal-refresh" type="button" disabled={refreshing || consumeBusy || Boolean(selected)} onClick={async () => {
+            setRefreshing(true); try { await onRefresh(); } finally { setRefreshing(false); }
+          }}>{refreshing ? "刷新中…" : "刷新"}</button>
+          <button className="codex-usage-modal-close" type="button" onClick={onClose} disabled={consumeBusy} aria-label="关闭">×</button>
+        </div>
+      </header>
+      {selected ? <div className="codex-usage-confirm-body">
+        <div className="codex-usage-credit-selected">{!compact ? <strong>{selected.title || "Codex 用量重置卡"}</strong> : null}<span>到期时间：{formatCreditExpiry(selected.expiresAt)}</span></div>
+        {schedulingCredit ? <>
+          <div className="codex-reset-time-options" role="group" aria-label="快捷延迟时间">
+            {[30, 60, 180, 300].map((minutes) => <button type="button" key={minutes}
+              onClick={() => onScheduledAtChange(localResetScheduleTime(Date.now() + minutes * 60_000))}>
+              {minutes < 60 ? `${minutes} 分钟后` : `${minutes / 60} 小时后`}</button>)}
+          </div>
+          <label className="codex-reset-time-label">执行时间<input type="datetime-local" value={scheduledAt}
+            onChange={(event) => onScheduledAtChange(event.target.value)} /></label>
+          <p className="codex-usage-confirm-warning">到时自动使用此卡；Bridge 服务需要运行。服务重启后最多补执行 15 分钟，卡片到期后不会使用。</p>
+        </> : <p className="codex-usage-confirm-warning">确认后会立即消耗这张卡，并尝试重置该账户当前符合条件的额度窗口。此操作无法撤回。</p>}
+        {!compact && selected.description ? <p className="codex-usage-credit-description">{selected.description}</p> : null}
+        {consumeError ? <div className="codex-usage-modal-error" role="alert">{consumeError}</div> : null}
+        {consumeMessage ? <div className="codex-usage-modal-result" role="status">{consumeMessage}</div> : null}
+        <footer className="codex-usage-modal-actions">
+          <button type="button" onClick={onBack} disabled={consumeBusy}>返回卡片列表</button>
+          <button className="danger" type="button" onClick={() => void (schedulingCredit ? onConfirmSchedule() : onConfirm())} disabled={consumeBusy}>
+            {consumeBusy ? "正在确认…" : schedulingCredit ? "确认定时使用" : consumeError || consumeMessage ? "使用同一请求重试" : "确认使用这张卡"}</button>
+        </footer>
+      </div> : <div className="codex-usage-credit-list">
+        {!compact && account.resetCreditsUpdatedAt ? <p className="codex-usage-modal-note">{account.resetCreditsCached ? "本地记录" : "上次同步"}：{formatTimestamp(account.resetCreditsUpdatedAt)}</p> : null}
+        {consumeError ? <div className="codex-usage-modal-error" role="alert">{consumeError}</div> : null}
+        {consumeMessage ? <div className="codex-usage-modal-result" role="status">{consumeMessage}</div> : null}
+        {list}
+      </div>}
+    </section>
+  </div>;
+}
 
-  return (
-    <div
-      className="codex-usage-modal-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !consumeBusy) onClose();
-      }}
-    >
-      <section className="codex-usage-modal" role="dialog" aria-modal="true" aria-labelledby="codex-reset-credit-title">
-        <header className="codex-usage-modal-header">
-          <div className="codex-usage-modal-title">
-            <h2 id="codex-reset-credit-title">{confirmingCredit ? "确认使用重置卡" : `${account.label}重置卡`}</h2>
-          </div>
-          <div className="codex-usage-modal-header-actions">
-            <button
-              className="codex-usage-modal-refresh"
-              type="button"
-              onClick={async () => {
-                setRefreshingDetails(true);
-                try {
-                  await onRefresh();
-                } finally {
-                  setRefreshingDetails(false);
-                }
-              }}
-              disabled={refreshingDetails || consumeBusy || confirmingCredit !== null}
-            >{refreshingDetails ? "刷新中…" : "刷新"}</button>
-            <button
-              className="codex-usage-modal-close"
-              type="button"
-              onClick={onClose}
-              disabled={consumeBusy}
-              aria-label="关闭"
-            >×</button>
-          </div>
-        </header>
+function localResetScheduleTime(at: number): string {
+  const rounded = Math.ceil(at / 60_000) * 60_000;
+  return new Date(rounded - new Date(rounded).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
 
-        {confirmingCredit ? (
-          <div className="codex-usage-confirm-body">
-            <div className="codex-usage-credit-selected">
-              <strong>{confirmingCredit.title || "Codex 用量重置卡"}</strong>
-              <span>{formatCreditExpiry(confirmingCredit.expiresAt)}</span>
-            </div>
-            <p className="codex-usage-confirm-warning">
-              确认后会立即消耗这张卡，并尝试重置该账户当前符合条件的额度窗口。此操作无法撤回。
-            </p>
-            {confirmingCredit.description ? <p className="codex-usage-credit-description">{confirmingCredit.description}</p> : null}
-            {consumeError ? <div className="codex-usage-modal-error" role="alert">{consumeError}</div> : null}
-            {consumeMessage ? <div className="codex-usage-modal-result" role="status">{consumeMessage}</div> : null}
-            <footer className="codex-usage-modal-actions">
-              <button type="button" onClick={onCancelConfirm} disabled={consumeBusy}>返回卡片列表</button>
-              <button className="danger" type="button" onClick={() => void onConfirm()} disabled={consumeBusy}>
-                {consumeBusy ? "正在确认…" : consumeError || consumeMessage ? "使用同一请求重试" : "确认使用这张卡"}
-              </button>
-            </footer>
-          </div>
-        ) : (
-          <div className="codex-usage-credit-list">
-            {typeof availableCount === "number" && sortedCredits.length > 0 && availableCount > sortedCredits.length ? (
-              <p className="codex-usage-modal-note">Codex 返回 {availableCount} 张可用卡片；当前显示 {sortedCredits.length} 条详情。</p>
-            ) : null}
-            {consumeMessage ? <div className="codex-usage-modal-result" role="status">{consumeMessage}</div> : null}
-            {noCredits ? <p className="codex-usage-modal-empty">当前没有可用的重置卡。</p> : null}
-            {detailsUnavailable && (availableCount ?? 0) > 0 ? (
-              <p className="codex-usage-modal-empty">
-                Codex 返回了 {availableCount} 张可用卡，但没有提供单卡详情。当前无法确认卡片到期时间或指定要使用哪一张。
-              </p>
-            ) : null}
-            {!detailsUnavailable && sortedCredits.length === 0 && !noCredits ? (
-              <p className="codex-usage-modal-empty">Codex 暂未返回可展示的卡片详情，请刷新后重试。</p>
-            ) : null}
-            {sortedCredits.map((credit) => {
-              const expired = isResetCreditExpired(credit.expiresAt);
-              const alreadySubmitted = submittedCreditIds.has(credit.id);
-              const canConsume = account.available
-                && !account.stale?.quota
-                && availableCount !== 0
-                && credit.status === "available"
-                && !expired
-                && !alreadySubmitted;
-              return (
-                <article className="codex-usage-credit-row" key={credit.id}>
-                  <div className="codex-usage-credit-main">
-                    <div className="codex-usage-credit-title">
-                      <strong>{credit.title || "Codex 用量重置卡"}</strong>
-                      <span className={`codex-usage-credit-status is-${credit.status}`}>{formatResetCreditStatus(credit.status)}</span>
-                    </div>
-                    <div className={`codex-usage-credit-expiry${expired ? " is-expired" : ""}`}>
-                      到期时间：{formatCreditExpiry(credit.expiresAt)}
-                    </div>
-                    <div className="codex-usage-credit-granted">获得于 {formatTimestampFromSeconds(credit.grantedAt)}</div>
-                    {credit.description ? <p className="codex-usage-credit-description">{credit.description}</p> : null}
-                    {expired && credit.status === "available" ? (
-                      <p className="codex-usage-stale">服务端仍标记为可用，但到期时间已过；请刷新账户状态后再试。</p>
-                    ) : null}
-                  </div>
-                  {credit.status === "available" ? (
-                    <button
-                      className="codex-usage-credit-use"
-                      type="button"
-                      onClick={() => onChoose(credit)}
-                      disabled={!canConsume}
-                    >
-                      {alreadySubmitted ? "本次请求已完成" : "使用此卡"}
-                    </button>
-                  ) : null}
-                </article>
-              );
-            })}
-            {account.stale?.quota ? <p className="codex-usage-stale">额度数据是上次成功读取的结果；刷新成功前不能使用重置卡。</p> : null}
-          </div>
-        )}
-      </section>
-    </div>
-  );
+function resetScheduleStatus(status: CodexResetCreditSchedule["status"]): string {
+  const labels: Record<CodexResetCreditSchedule["status"], string> = {
+    scheduled: "已计划", preparing: "准备中", sending: "使用中", retry_wait: "结果未确认，等待重试",
+    success: "重置成功", nothing_to_reset: "没有符合条件的额度", no_credit: "卡片不可用", failed: "未执行",
+    missed: "已错过", cancelled: "已取消", unconfirmed: "结果未确认",
+  };
+  return labels[status];
 }
 
 function QuotaBucket({ bucket }: { bucket: CodexUsageLimitBucket }): ReactElement {
@@ -948,7 +906,7 @@ function resetCreditOutcomeMessage(outcome: CodexResetCreditConsumeOutcome): str
     case "alreadyRedeemed": return "这次请求此前已成功完成，不会再次消耗重置卡。";
     case "nothingToReset": return "当前没有符合条件的额度窗口，未应用重置。";
     case "noCredit": return "账户当前没有可用重置卡，未应用重置。";
-    default: return "Codex 返回了未识别的结果。请求编号已保留；请刷新状态后再用同一请求重试。";
+    default: return "使用结果尚未确认；请求编号已保留，请刷新状态后使用同一请求重试。";
   }
 }
 
@@ -961,12 +919,12 @@ function formatResetCreditStatus(status: string): string {
   return labels[status] || "状态未知";
 }
 
-function isResetCreditExpired(expiresAt?: number | null): boolean {
-  return typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt * 1_000 <= Date.now();
+function isResetCreditExpired(expiresAt?: number | null, now = Date.now()): boolean {
+  return typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt * 1_000 <= now;
 }
 
-function formatCreditExpiry(expiresAt?: number | null): string {
-  if (expiresAt === null) return "永不过期";
+function formatCreditExpiry(expiresAt?: number | null, now = Date.now()): string {
+  if (expiresAt === null) return "Codex 未提供到期时间";
   if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return "Codex 未提供到期时间";
   const date = new Date(expiresAt * 1_000);
   if (Number.isNaN(date.getTime())) return "到期时间无效";
@@ -978,7 +936,7 @@ function formatCreditExpiry(expiresAt?: number | null): string {
     minute: "2-digit",
     hour12: false,
   });
-  const difference = date.getTime() - Date.now();
+  const difference = date.getTime() - now;
   if (difference <= 0) return `已于 ${dateLabel} 到期`;
   const remainingMinutes = Math.max(1, Math.ceil(difference / 60_000));
   const days = Math.floor(remainingMinutes / (24 * 60));

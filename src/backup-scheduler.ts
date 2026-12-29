@@ -43,6 +43,8 @@ export class BridgeBackupScheduler {
 
   constructor(private readonly options: BridgeBackupSchedulerOptions) {}
 
+  public get isIdleForDevelopmentRotation(): boolean { return this.running === null; }
+
   public start(): void {
     if (!this.stopped) return;
     this.stopped = false;

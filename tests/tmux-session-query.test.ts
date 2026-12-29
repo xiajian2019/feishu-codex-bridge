@@ -71,6 +71,52 @@ describe("bounded tmux Session enumeration", () => {
     } finally { await api.stop(); db.close(); }
   });
 
+  it("summarizes the newest task submission per live incarnation, distinct from terminal input", async () => {
+    let time = Date.parse("2026-12-20T09:00:00Z");
+    const db = new StateDatabase(":memory:", () => new Date(time));
+    const live = Array.from({ length: 5 }, (_, i) => ({
+      id: "$" + i, name: "session-" + i, createdAt: 50 + i, cwd: "/private/project", windows: 1, attachedClients: 0,
+    }));
+    const save = (index: number, content: string, type: "task_submit" | "shortcut" | "terminal_command" = "task_submit",
+      createdAt = live[index]!.createdAt) => {
+      time += 1000;
+      const session = db.recordTmuxSession({ ...live[index]!, createdAt });
+      const action = db.beginTmuxSessionAction({ sessionRecordId: session.record_id, deviceId: null,
+        actionType: type, content, requestId: null });
+      db.finishTmuxSessionAction(action.actionId, "confirmed");
+    };
+    save(2, "old message");
+    save(1, '<image name=[Image #1] path="/private/hidden.png">');
+    save(2, '整理   上线评审\n继续复查\n\n请读取我附上的文件，再结合上面的文字处理：\n<file name="brief" path="/private/brief">');
+    save(2, "never show shell", "terminal_command");
+    save(2, "Escape", "shortcut");
+    save(4, "wrong incarnation", "task_submit", 9);
+    const api = new TmuxDashboardApi({ db, operations: {
+      listSessions: async () => live, findSession: async () => live[0],
+      createSession: async () => live[0]!, killSession: async () => {},
+    } });
+    async function recent(active: boolean) {
+      const response = responseFixture();
+      await api.handleRequest({ method: "GET", url: "/tmux-dashboard/api/recent-sessions" } as IncomingMessage,
+        response as unknown as ServerResponse, null, () => true, () => active);
+      return response;
+    }
+    try {
+      const result = await recent(true);
+      expect(result.statusCode).toBe(200);
+      const { sessions, total } = JSON.parse(result.body);
+      expect(total).toBe(5);
+      expect(sessions).toHaveLength(4);
+      expect(sessions[0]).toMatchObject({ id: "$2", submission: { text: "整理 上线评审 继续复查", status: "confirmed" } });
+      expect(sessions[1].submission.text).toBe("提交了附件");
+      expect(sessions[2]).toMatchObject({ id: "$4", submission: null });
+      expect(result.body).not.toMatch(/wrong incarnation|old message|private|never show shell|Escape/);
+      expect(db.getLatestTmuxSession("$3")).toBeNull();
+      expect(db.getLatestTmuxSession("$4")?.tmux_created_at).toBe(9);
+      expect((await recent(false)).statusCode).toBe(401);
+    } finally { await api.stop(); db.close(); }
+  });
+
   it("keeps Session GET read-only and does not auto-restore or sync external Sessions", async () => {
     const db = new StateDatabase(":memory:");
     const saved = { id: "$1", name: "saved", cwd: "/tmp", createdAt: 1, windows: 1, attachedClients: 0 };

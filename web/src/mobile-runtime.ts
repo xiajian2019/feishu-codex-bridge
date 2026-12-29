@@ -546,6 +546,21 @@ export async function downloadBridgeFile(path: string, fileName = "bridge-file")
   await native.downloadBridgeFile(url.toString(), fileName, selected?.token ?? null, selected?.server);
 }
 
+/** Hand the actual authenticated Bridge file to the native system share sheet. */
+export async function shareBridgeFileToApps(path: string, fileName: string, signal?: AbortSignal): Promise<void> {
+  const selected = connection;
+  if (!selected?.token) throw new Error("请先配对 Bridge。");
+  const url = new URL(bridgeUrl(path));
+  if (url.origin !== selected.server || !isBridgeApiPath(url.pathname)) throw new Error("该文件不属于当前 Bridge。");
+  const assertCurrent = (): void => {
+    if (signal?.aborted) throw new DOMException("已取消分享。", "AbortError");
+    if (connection !== selected) throw new DOMException("Bridge 环境已变化，请重新选择文件。", "AbortError");
+  };
+  const native = await import("./mobile-native.js");
+  assertCurrent();
+  await native.shareBridgeFileToApps(url.toString(), fileName, selected.token, assertCurrent);
+}
+
 /** @deprecated Use downloadBridgeFile for authenticated Bridge files. */
 export async function shareBridgeFile(path: string, fileName = "bridge-file"): Promise<void> {
   await downloadBridgeFile(path, fileName);
@@ -604,6 +619,14 @@ export async function scanMobilePairingQr(instructions?: string): Promise<string
 
 export async function setMobileShakeEnabled(enabled: boolean): Promise<void> {
   await (await import("./mobile-native.js")).setShakeEnabled(enabled);
+}
+
+export async function applyPendingMobileWebUpdate(): Promise<void> {
+  if (!isAppForeground()) throw new Error("请回到前台后启用页面。");
+  await connectionSwitch.run(async () => {
+    const { webUpdate } = await import("./mobile-web-update.js");
+    await webUpdate.apply();
+  }, () => true);
 }
 
 export async function supportsMobileApkUpdates(): Promise<boolean> {

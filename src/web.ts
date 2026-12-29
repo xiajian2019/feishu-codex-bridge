@@ -8,11 +8,15 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import type { Duplex } from "node:stream";
 
 import { StateDatabase } from "./db.js";
+import { DeskError, PersonalService, personalPath } from "./personal-service.js";
+import { personalAgent } from "./personal-codex.js";
+import { mailConnector } from "./personal-connector.js";
 import { SharedSpaceHub, SHARED_SPACE_CHUNK_BYTES, sharedSpaceIceServers, validSharedSpaceId } from "./shared-space-hub.js";
 import { SharedSpaceError } from "./shared-space-store.js";
 import { MobileIosOta } from "./mobile-ios-ota.js";
 import { MobileIosTestflight } from "./mobile-ios-testflight.js";
 import { WorkbenchError, WorkbenchService } from "./workbench.js";
+import { ResetCreditError, ResetCreditService } from "./codex-reset-credits.js";
 import {
   checkBridgeBackupUpgradeCompatibility,
   createBridgeBackup,
@@ -35,9 +39,12 @@ import {
 } from "./codex-history.js";
 import { writeProjectRegistrySnapshot } from "./project-registry.js";
 import type { TmuxDashboardApi } from "./tmux-dashboard-api.js";
-import { resolveBridgeProjectRoot } from "./portable-runtime.js";
+import { latestWebRelease, revisionPattern } from "./mobile-web-bundle.js";
+import { resolveBridgeDataRoot, resolveBridgeProjectRoot } from "./portable-runtime.js";
 import { GitWorkspaceError, inspectTaskWorkspace, inspectUnmanagedWorktree, listGitWorktrees, removeTaskWorkspaceDirectory, resolveGitRoot, verifyTaskWorkspace } from "./git-workspaces.js";
 import { readBridgeVersion, readSystemHealth } from "./system-health.js";
+import { HostProcessError, HostProcessMonitor } from "./host-processes.js";
+import { HostDiskError, HostDiskManager } from "./host-disk.js";
 import { bridgeBackupSchedule } from "./backup-scheduler.js";
 import { parseTaskInput } from "./fingerprint.js";
 import { LinkToolError, LinkToolsService, type LinkToolProxySettings } from "./link-tools.js";
@@ -49,6 +56,7 @@ import { RemoteDesktopProxy, type RemoteDesktopConnector } from "./remote-deskto
 import { listRemoteDesktopDisplays, type RemoteDesktopDisplay } from "./remote-desktop-displays.js";
 import { MobileApkStore, type MobileApkMetadata } from "./mobile-apk.js";
 import { MobileAndroidBuild } from "./mobile-android-build.js";
+import { MobileWebBuild } from "./mobile-web-build.js";
 import { MobileIosDeviceInstall } from "./mobile-ios-device-install.js";
 import { DemoBrowserAccess } from "./demo-browser-access.js";
 import {
@@ -94,10 +102,58 @@ const TASK_FILE_TEXT_EXTENSIONS = new Set([
   "log", "lua", "md", "markdown", "mjs", "py", "rb", "rs", "sh", "sql", "svg", "toml", "ts", "tsx", "txt", "xml", "yaml", "yml",
 ]);
 
-const LOCAL_DEMO_PROXY_TARGETS = [
+interface LocalDemoProxyTarget {
+  id: string;
+  prefix: string;
+  title: string;
+  category: string;
+  description: string;
+  steps: readonly string[];
+  pinned?: boolean;
+  sortOrder: number;
+  openPath: string;
+  healthPath: string;
+  hostname: string;
+  port: number;
+  workingDirectory: string;
+  startScript: string;
+  startArgs: readonly string[];
+  startEnv?: Readonly<Record<string, string>>;
+  /** Forward the public demo prefix upstream instead of stripping it. */
+  preservePrefix?: boolean;
+  /** Scope root-relative /static/ and /api/ URLs in standalone Demo pages to the public prefix. */
+  rewriteRootUrls?: boolean;
+}
+
+const LOCAL_DEMO_PROXY_TARGETS: readonly LocalDemoProxyTarget[] = [
+  {
+    id: "meal-planner",
+    prefix: "/api/local-demos/meal-planner",
+    title: "三餐有谱",
+    category: "食谱生成 · HiGHS",
+    description: "按地域、时间和忌口生成一周食谱，支持锁定、换菜、营养复算与采购清单。",
+    steps: ["设置用餐条件", "安排三餐", "换菜与备料"],
+    pinned: true,
+    sortOrder: 12,
+    openPath: "/api/local-demos/meal-planner/",
+    healthPath: "/api/local-demos/meal-planner/api/health",
+    hostname: "127.0.0.1",
+    port: 43131,
+    workingDirectory: "meal-planner",
+    startScript: "start.sh",
+    startArgs: ["--host", "127.0.0.1", "--port", "43131"],
+  },
   {
     id: "food-photo",
     prefix: "/api/local-demos/food-photo",
+    title: "食物拍照识别",
+    category: "视觉识别 · FAST PATH",
+    description: "YOLOE/Core ML 在本机分割一桌菜，按区域裁剪并输出可视化结果。",
+    steps: ["上传图片", "识别分区", "检索确认"],
+    pinned: true,
+    sortOrder: 20,
+    openPath: "/api/local-demos/food-photo/?scene=multidish",
+    healthPath: "/api/local-demos/food-photo/api/multidish/health",
     hostname: "127.0.0.1",
     port: 43127,
     workingDirectory: "food-photo-fast-path",
@@ -105,8 +161,33 @@ const LOCAL_DEMO_PROXY_TARGETS = [
     startArgs: ["--host", "127.0.0.1", "--port", "43127"],
   },
   {
+    id: "food-photo-flywheel",
+    prefix: "/api/local-demos/food-photo-flywheel",
+    title: "食量实验室",
+    category: "拍照估重 · CLIP",
+    description: "拍照识别食物，记录菜名和实称重量，复核样本并比较不同版本的估重误差。",
+    steps: ["拍照采集", "样本复核", "模型评测"],
+    sortOrder: 25,
+    openPath: "/api/local-demos/food-photo-flywheel/",
+    healthPath: "/api/local-demos/food-photo-flywheel/api/health",
+    hostname: "127.0.0.1",
+    port: 43130,
+    workingDirectory: "food-photo-flywheel",
+    startScript: "start.sh",
+    startArgs: [],
+    startEnv: { FLYWHEEL_HOST: "127.0.0.1", FLYWHEEL_PORT: "43130" },
+    rewriteRootUrls: true,
+  },
+  {
     id: "openai-clip",
     prefix: "/api/local-demos/openai-clip",
+    title: "OpenAI CLIP 食物检索",
+    category: "视觉检索 · CLIP",
+    description: "本地 OpenAI CLIP 编码图片，使用 SQLite-vec 检索食物文本向量并返回 Top-K 候选。",
+    steps: ["上传图片", "SQLite 向量", "Top-K 候选"],
+    sortOrder: 30,
+    openPath: "/api/local-demos/openai-clip/",
+    healthPath: "/api/local-demos/openai-clip/api/health",
     hostname: "127.0.0.1",
     port: 43128,
     workingDirectory: "openai-clip-sqlite-vec",
@@ -116,6 +197,13 @@ const LOCAL_DEMO_PROXY_TARGETS = [
   {
     id: "sqlite-vec-admin",
     prefix: "/api/local-demos/sqlite-vec-admin",
+    title: "SQLite-vec 索引管理",
+    category: "数据管理 · DATASET",
+    description: "通过 Datasette 浏览同一个 SQLite-vec 数据库、vec0 表和 SQL 查询；图片关联样本仍可从 CLIP Demo 查看。",
+    steps: ["SQLite 表", "vec0 SQL", "关联图片"],
+    sortOrder: 40,
+    openPath: "/api/local-demos/sqlite-vec-admin/",
+    healthPath: "/api/local-demos/sqlite-vec-admin/.json",
     hostname: "127.0.0.1",
     port: 8001,
     workingDirectory: "openai-clip-sqlite-vec",
@@ -125,13 +213,55 @@ const LOCAL_DEMO_PROXY_TARGETS = [
   {
     id: "food-semantic-search",
     prefix: "/api/local-demos/food-semantic-search",
+    title: "食物实体与语义搜索",
+    category: "文本检索 · QWEN EMBEDDING",
+    description: "本地规则和 DeepSeek 可选解析，结合 Meilisearch 中文文本检索、千问 Embedding 与 SQLite-vec。",
+    steps: ["输入食物描述", "Meilisearch 文本召回", "主体校验与混合检索"],
+    pinned: true,
+    sortOrder: 10,
+    openPath: "/api/local-demos/food-semantic-search/",
+    healthPath: "/api/local-demos/food-semantic-search/api/health",
     hostname: "127.0.0.1",
     port: 43129,
     workingDirectory: "food-semantic-search",
     startScript: "start_food_search.sh",
     startArgs: ["--host", "127.0.0.1", "--port", "43129"],
   },
-] as const;
+  {
+    id: "ai-infra",
+    prefix: "/api/local-demos/ai-infra",
+    title: "AI Infra 学习台",
+    category: "学习工作台 · AI INFRA",
+    description: "按故障任务推进推理延迟、GPU 平台与模型服务学习，记录关卡证据、模拟实验和每周复盘。",
+    steps: ["选择故障关卡", "运行模拟实验", "保存证据与复盘"],
+    pinned: true,
+    sortOrder: 5,
+    openPath: "/api/local-demos/ai-infra/",
+    healthPath: "/api/local-demos/ai-infra/api/v1/health",
+    hostname: "127.0.0.1",
+    port: 3303,
+    workingDirectory: process.env.FEISHU_CODEX_AI_INFRA_ROOT?.trim()
+      || resolve(process.cwd(), "..", "ai-infra-learning-app"),
+    startScript: "scripts/start-demo.sh",
+    startArgs: [],
+  },
+];
+
+const LOCAL_DEMO_RESERVED_ROUTES = new Set(["start", "logs", "browser-ticket", "browser-open"]);
+
+function localDemoOpenPath(target: LocalDemoProxyTarget, value: string): URL | null {
+  if (!value || value.includes("\\") || value.includes("#")) return null;
+  const url = new URL(value, "http://bridge.invalid");
+  if (url.origin !== "http://bridge.invalid" || url.username || url.password) return null;
+  if (url.pathname !== target.prefix && !url.pathname.startsWith(`${target.prefix}/`)) return null;
+  const suffix = url.pathname.slice(target.prefix.length).replace(/^\/+/, "");
+  const firstSegment = suffix.split("/", 1)[0] ?? "";
+  if (LOCAL_DEMO_RESERVED_ROUTES.has(firstSegment)) return null;
+  let decodedPath: string;
+  try { decodedPath = decodeURIComponent(url.pathname); } catch { return null; }
+  if (decodedPath.split("/").some((segment) => segment === "." || segment === "..")) return null;
+  return url;
+}
 
 function localDemoRoot(): string {
   return resolve(
@@ -155,6 +285,7 @@ class TaskFileRequestError extends Error {
 export interface DashboardServerOptions {
   db: StateDatabase;
   databasePath?: string;
+  personal?: PersonalService;
   /** Optional isolated shared-space attachment directory, primarily for tests. */
   sharedSpaceDirectory?: string;
   backupRoot?: string;
@@ -170,11 +301,18 @@ export interface DashboardServerOptions {
   downloadsDirectory?: string;
   /** Local debug APK exposed only to authenticated native App clients. */
   mobileApkPath?: string;
+  mobileWebReleaseDirectory?: string;
   iosOtaDirectory?: string;
   iosOtaSource?: string;
   jjTools?: JjToolsService;
   webRoot?: string;
   auth?: WebPairingAuth;
+  /** Injectable for isolated host-monitor tests. */
+  hostProcessMonitor?: Pick<HostProcessMonitor, "snapshot" | "detail"> & Partial<Pick<HostProcessMonitor, "terminate">>;
+  /** Injectable for isolated system-volume tests. */
+  hostDiskManager?: HostDiskManager;
+  /** Only the managed development watcher may request an idle rotation. */
+  developmentRotationEnabled?: boolean;
   tmuxDashboard?: TmuxDashboardApi;
   /** Injectable only by in-process tests; the default target is local Screen Sharing. */
   remoteDesktopConnector?: RemoteDesktopConnector;
@@ -199,11 +337,14 @@ export class DashboardServer {
   private readonly options: DashboardServerOptions;
   private readonly actionToken = randomUUID();
   private readonly auth: WebPairingAuth;
+  private readonly hostProcesses: Pick<HostProcessMonitor, "snapshot" | "detail"> & Partial<Pick<HostProcessMonitor, "terminate">>;
+  private readonly hostDisk: HostDiskManager;
   private readonly webRoot: string;
   private readonly taskAttachmentsDirectory: string;
   private readonly mobileApks: MobileApkStore;
   private readonly managedMobileApkCache = new Map<string, { key: string; latest: MobileApkMetadata | null; error: string | null }>();
   private readonly mobileAndroidBuild = new MobileAndroidBuild();
+  private readonly mobileWebBuild: MobileWebBuild;
   private readonly mobileIosOta: MobileIosOta;
   private readonly mobileIosTestflight: MobileIosTestflight;
   private readonly mobileIosDeviceInstall: MobileIosDeviceInstall;
@@ -211,6 +352,8 @@ export class DashboardServer {
   private readonly downloadUploads: DownloadUploadsService;
   private readonly jjTools: JjToolsService;
   private readonly workbench: WorkbenchService;
+  private personal: PersonalService | undefined;
+  private readonly resetCredits: ResetCreditService;
   private readonly eventClients = new Map<ServerResponse, () => boolean>();
   private readonly mobileStreamTickets = new MobileStreamTickets();
   private readonly remoteDesktop: RemoteDesktopProxy;
@@ -224,9 +367,19 @@ export class DashboardServer {
   private readonly localDemoProcesses = new Map<string, ChildProcess>();
   private readonly localDemoLogs = new Map<string, string[]>();
   private readonly localDemoErrors = new Map<string, string>();
+  private developmentDraining = false;
+  private readonly developmentRequests = new Set<ServerResponse>();
+  private readonly developmentSockets = new Set<Duplex>();
 
   constructor(options: DashboardServerOptions) {
     this.options = options;
+    this.hostProcesses = options.hostProcessMonitor ?? new HostProcessMonitor();
+    let dataDirectory = join(resolveBridgeDataRoot(import.meta.url), "runtime");
+    if (options.databasePath && options.databasePath !== ":memory:") {
+      try { dataDirectory = dirname(realpathSync(options.databasePath)); }
+      catch { dataDirectory = dirname(resolve(options.databasePath)); }
+    }
+    this.hostDisk = options.hostDiskManager ?? new HostDiskManager(join(dataDirectory, "host-disk"));
     this.remoteDesktop = new RemoteDesktopProxy(options.remoteDesktopConnector);
     this.auth = options.auth
       ?? new WebPairingAuth({ db: options.db, allowLocalRequests: true });
@@ -240,14 +393,17 @@ export class DashboardServer {
         ?? join(process.cwd(), "android", "app", "build", "outputs", "apk", "debug", "app-debug.apk"),
     );
     this.mobileApks = new MobileApkStore(mobileApkPath, join(dirname(mobileApkPath), ".bridge-updates"));
+    this.mobileWebBuild = new MobileWebBuild(this.mobileWebReleaseDirectory());
     this.mobileIosOta = new MobileIosOta({ directory: options.iosOtaDirectory, source: options.iosOtaSource });
     this.mobileIosTestflight = new MobileIosTestflight();
     this.mobileIosDeviceInstall = new MobileIosDeviceInstall();
     this.linkTools = new LinkToolsService({ proxy: options.linkToolProxy });
     this.downloadUploads = new DownloadUploadsService({ directory: options.downloadsDirectory });
     this.jjTools = options.jjTools ?? new JjToolsService();
+    this.resetCredits = new ResetCreditService(options.db.resetCredits, options.codexHistory);
     this.workbench = new WorkbenchService({ db: options.db, history: options.codexHistory,
-      tmuxAvailable: Boolean(options.tmuxDashboard), actions: options.actions, logger: options.logger });
+      tmuxAvailable: Boolean(options.tmuxDashboard), requirementsTmux: options.tmuxDashboard?.requirementTmux(),
+      actions: options.actions, logger: options.logger });
   }
 
   public async start(): Promise<string> {
@@ -262,6 +418,18 @@ export class DashboardServer {
       });
     }
     const server = createServer((request, response) => {
+      const isHealth = request.method === "GET" && (request.url ?? "").split("?", 1)[0] === "/healthz";
+      if (this.developmentDraining && !isHealth) {
+        response.setHeader("Retry-After", "1");
+        sendJson(response, 503, { error: "开发服务正在短暂重启，请稍后重试。" });
+        return;
+      }
+      if (this.options.developmentRotationEnabled && !isHealth) {
+        this.developmentRequests.add(response);
+        const remove = (): void => { this.developmentRequests.delete(response); };
+        response.once("finish", remove);
+        response.once("close", remove);
+      }
       void this.handle(request, response).catch((error: unknown) => {
         this.options.logger?.error("dashboard request failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -271,6 +439,11 @@ export class DashboardServer {
       });
     });
     server.on("upgrade", (request, socket, head) => {
+      if (this.developmentDraining) { socket.destroy(); return; }
+      if (this.options.developmentRotationEnabled && (request.url ?? "").split("?", 1)[0] !== "/tmux-dashboard/terminal") {
+        this.developmentSockets.add(socket);
+        socket.once("close", () => this.developmentSockets.delete(socket));
+      }
       try { this.handleUpgrade(request, socket, head); }
       catch (error) {
         this.options.logger?.warn("websocket upgrade failed", {
@@ -304,11 +477,57 @@ export class DashboardServer {
         this.authorizationCheckTimer = setInterval(() => this.revalidateConnections(), 1_000);
         this.authorizationCheckTimer.unref?.();
         this.workbench.start();
+        const path = this.options.databasePath;
+        if (this.options.personal || (path && existsSync(path) && existsSync(personalPath(path)))) {
+          try { this.personalDesk(); } catch { this.options.logger?.warn("工作台暂不可用。"); }
+        }
+        this.resetCredits.start();
         const address = server.address();
         const port = typeof address === "object" && address ? address.port : this.options.port;
         resolve(`http://${this.options.host}:${port}`);
       });
     });
+  }
+
+  /** Freeze new requests briefly only after all owned and shared work appears idle. */
+  public async prepareDevelopmentRotation(isDispatcherIdle: () => boolean, noUnsafeChildren: () => Promise<boolean>): Promise<boolean> {
+    if (!this.options.developmentRotationEnabled || this.developmentDraining || !this.server) return false;
+    const blocked = (): boolean => {
+      try {
+        return !isDispatcherIdle() || this.options.db.hasActiveDevelopmentRecovery()
+          || !this.workbench.isIdleForDevelopmentRotation || !this.resetCredits.isIdleForDevelopmentRotation
+          || this.downloadUploads.hasIncompleteUploads || Boolean(this.options.tmuxDashboard?.hasIncompleteUploads)
+          || Boolean(this.options.tmuxDashboard?.hasActiveDevelopmentOperations)
+          || this.hostDisk.hasActiveOperations
+          || this.mobileAndroidBuild.hasActiveOperations || this.mobileWebBuild.hasActiveOperations
+          || this.mobileIosOta.hasActiveOperations || this.mobileIosTestflight.hasActiveOperations
+          || this.mobileIosDeviceInstall.hasActiveOperations || this.jjTools.hasActiveOperations
+          || Boolean(this.personal && !this.personal.isIdleForDevelopmentRotation)
+          || [...this.localDemoProcesses.values()].some((child) => child.exitCode === null && child.signalCode === null)
+          || Boolean(this.options.codexHistory?.listWorkbenchRuns().some((run) => run.state === "running" || run.state === "cancelling"))
+          || this.developmentSockets.size > 0
+          || [...this.developmentRequests].some((response) => !String(response.getHeader("content-type") ?? "").toLowerCase().startsWith("text/event-stream"));
+      } catch { return true; }
+    };
+    if (blocked()) return false;
+    this.developmentDraining = true;
+    let prepared = false;
+    try {
+      if (this.personal && !this.personal.pauseForDevelopmentRotation()) return false;
+      // Both stop methods prevent new scheduled work before awaiting in-flight work.
+      await Promise.all([this.workbench.stop(), this.resetCredits.stop()]);
+      if (blocked() || !await noUnsafeChildren() || blocked()) return false;
+      prepared = true;
+      return true;
+    } finally {
+      if (!prepared) this.cancelDevelopmentRotation();
+    }
+  }
+
+  public cancelDevelopmentRotation(): void {
+    if (!this.developmentDraining) return;
+    this.developmentDraining = false;
+    if (this.server) { this.workbench.start(); this.resetCredits.start(); this.personal?.start(); }
   }
 
   public async stop(): Promise<void> {
@@ -320,7 +539,11 @@ export class DashboardServer {
     this.unsubscribeFromAuth = null;
     if (this.authorizationCheckTimer) clearInterval(this.authorizationCheckTimer);
     this.authorizationCheckTimer = null;
+    await this.personal?.close();
+    this.personal = undefined;
+    await this.resetCredits.stop();
     await this.workbench.stop();
+    await this.hostDisk.stop();
     for (const client of this.eventClients.keys()) client.end();
     this.eventClients.clear();
     this.mobileStreamTickets.clear();
@@ -361,6 +584,26 @@ export class DashboardServer {
     }
     if (request.method === "POST" && url.pathname === "/api/auth/mobile/pair") {
       await this.claimPairing(request, response, true);
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/api/mobile/web-updates/")) {
+      if (!this.auth.isBearerAuthorized(request)) { sendJson(response, 401, { error: "bearer token required" }); return; }
+      const directory = this.mobileWebReleaseDirectory();
+      const resource = url.pathname.slice("/api/mobile/web-updates/".length);
+      response.setHeader("Cache-Control", "private, no-store");
+      if (resource === "latest") {
+        sendJson(response, 200, { release: await latestWebRelease(directory) });
+      } else if (revisionPattern.test(resource)) {
+        const path = join(directory, resource, "payload.bin");
+        const info = await stat(path).catch(() => null);
+        if (!info?.isFile()) { sendJson(response, 404, { error: "页面包不存在。" }); return; }
+        response.setHeader("Content-Type", "application/octet-stream");
+        response.setHeader("Content-Length", info.size);
+        const file = createReadStream(path);
+        response.once("close", () => file.destroy());
+        file.once("error", error => response.destroy(error));
+        file.pipe(response);
+      } else sendJson(response, 404, { error: "页面包不存在。" });
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/mobile/update") {
@@ -453,7 +696,7 @@ export class DashboardServer {
         ...(status.authenticated ? { client: {
           schemaVersion: 1, protocolVersion: 1, minimumClientProtocol: 1,
           version: await readBridgeVersion(),
-          features: ["download-uploads", "mobile-apk-update", "mobile-ios-ota", "mobile-ios-testflight", "mobile-app-management", "backups", "remote-desktop", "shared-space",
+          features: ["mobile-web-updates", "download-uploads", "mobile-apk-update", "mobile-ios-ota", "mobile-ios-testflight", "mobile-app-management", "backups", "remote-desktop", "shared-space",
             ...(this.options.tmuxDashboard ? ["tmux", "composer-transfer-assets", "shared-space-composer-references"] : []),
             ...(this.options.codexHistory ? ["codex-history"] : [])],
         } } : {}),
@@ -576,6 +819,7 @@ export class DashboardServer {
         this.auth.currentDeviceId(request),
         () => this.auth.isAuthorized(request),
         this.auth.connectionAuthorization(request),
+        this.options.codexHistory,
       );
       return;
     }
@@ -640,7 +884,7 @@ export class DashboardServer {
       response.setHeader("Referrer-Policy", "no-referrer");
       const appMatch = /^\/api\/mobile\/apps\/([^/]+)$/.exec(url.pathname);
       const androidDownloadMatch = /^\/api\/mobile\/apps\/([^/]+)\/android\/download$/.exec(url.pathname);
-      const appActionMatch = /^\/api\/mobile\/apps\/([^/]+)\/(?:ios\/(?:testflight\/upload|install)|android\/build)$/.exec(url.pathname);
+      const appActionMatch = /^\/api\/mobile\/apps\/([^/]+)\/(?:ios\/(?:testflight\/upload|install)|android\/build|web\/build)$/.exec(url.pathname);
       if (request.method === "GET" && androidDownloadMatch) {
         const app = this.options.db.getMobileApp(decodeURIComponent(androidDownloadMatch[1]!));
         if (!app?.android) { sendJson(response, 404, { error: "Android App 不存在或未配置 APK。" }); return; }
@@ -673,11 +917,18 @@ export class DashboardServer {
           if (app.android && this.mobileAndroidBuild.status(app).state === "running") {
             sendJson(response, 409, { error: "Android 构建正在进行中，请完成后再编辑配置。" }); return;
           }
+          if ((await this.mobileWebBuild.status(app))?.state === "running") {
+            sendJson(response, 409, { error: "页面资源构建正在进行中，请完成后再编辑配置。" }); return;
+          }
           const updated = this.options.db.updateMobileApp(app.id, parseMobileAppPatch(await readJsonBody(request), app));
           if (!updated) sendJson(response, 404, { error: "App 不存在。" });
           else sendJson(response, 200, await this.mobileAppPayload(updated));
         } else if (request.method === "POST" && url.pathname.endsWith("/android/build")) {
           this.mobileAndroidBuild.start(app);
+          sendJson(response, 202, await this.mobileAppPayload(this.options.db.getMobileApp(app.id)!));
+        } else if (request.method === "POST" && url.pathname.endsWith("/web/build")) {
+          const body = await readJsonBody(request);
+          await this.mobileWebBuild.start(app, body.notes);
           sendJson(response, 202, await this.mobileAppPayload(this.options.db.getMobileApp(app.id)!));
         } else if (request.method === "POST" && url.pathname.endsWith("/ios/testflight/upload")) {
           if (!app.ios) { sendJson(response, 409, { error: "该 App 未配置 iOS。" }); return; }
@@ -743,11 +994,22 @@ export class DashboardServer {
       }
       return;
     }
+    if (url.pathname === "/api/personal" || (url.pathname === "/api/personal/due" && request.method === "GET")) {
+      if (request.method !== "GET" && request.method !== "POST") {
+        sendJson(response, 405, { error: "不支持的请求方式。" });
+        return;
+      }
+      if (mutating && !this.requireActionAuthorization(request, response)) return;
+      await this.handlePersonal(request, response, url);
+      return;
+    }
     if (url.pathname === "/api/workbench" || url.pathname.startsWith("/api/workbench/")) {
       if (mutating && !this.requireActionAuthorization(request, response)) return;
       try {
+        const isAuthorized = this.auth.connectionAuthorization(request);
         const body = mutating ? await readJsonBody(request) : {};
-        const result = await this.workbench.request(request.method ?? "GET", url, body);
+        if (mutating && !isAuthorized()) throw new WorkbenchError(401, "设备授权已失效，请重新连接。");
+        const result = await this.workbench.request(request.method ?? "GET", url, body, isAuthorized);
         sendJson(response, result.status, result.body);
       } catch (error) {
         const message = error instanceof Error ? error.message : "workbench request failed";
@@ -768,6 +1030,26 @@ export class DashboardServer {
       await this.handleJj(request, response, url);
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/local-demos") {
+      response.setHeader("Cache-Control", "no-store");
+      const demos = [...LOCAL_DEMO_PROXY_TARGETS]
+        .sort((left, right) => Number(right.pinned === true) - Number(left.pinned === true)
+          || left.sortOrder - right.sortOrder || left.id.localeCompare(right.id))
+        .map((demo) => ({
+          id: demo.id,
+          title: demo.title,
+          category: demo.category,
+          description: demo.description,
+          steps: demo.steps,
+          pinned: demo.pinned,
+          openPath: demo.openPath,
+          healthPath: demo.healthPath,
+          startPath: `${demo.prefix}/start`,
+          logsPath: `${demo.prefix}/logs`,
+        }));
+      sendJson(response, 200, { demos });
+      return;
+    }
     const demoTicket = /^\/api\/local-demos\/([^/]+)\/browser-ticket$/.exec(url.pathname);
     if (request.method === "POST" && demoTicket) {
       if (!this.auth.isBearerAuthorized(request) || !this.requireActionAuthorization(request, response)) {
@@ -777,8 +1059,7 @@ export class DashboardServer {
       const target = LOCAL_DEMO_PROXY_TARGETS.find((demo) => demo.id === demoTicket[1]);
       const body = await readJsonBody(request);
       const path = typeof body.path === "string" ? body.path : "";
-      if (!target || !path.startsWith(target.prefix + "/") || path.includes("\\") || path.includes("#")
-        || new URL(path, "http://bridge.invalid").pathname !== target.prefix + "/") {
+      if (!target || !localDemoOpenPath(target, path)) {
         sendJson(response, 400, { error: "Demo 打开地址无效。" }); return;
       }
       const ticket = this.demoBrowserAccess.issue(target.id, path, this.auth.connectionAuthorization(request));
@@ -970,7 +1251,7 @@ export class DashboardServer {
         sendJson(response, 200, {
           ...usage,
           accounts: usage.accounts.map((account) => ({
-            ...account,
+            ...this.resetCredits.decorate(account),
             renewalAt: renewals.get(account.homeId) ?? null,
           })),
         });
@@ -1029,6 +1310,37 @@ export class DashboardServer {
       }
       return;
     }
+    if (request.method === "POST" && url.pathname === "/api/codex/usage/reset-credit/schedule") {
+      if (!this.requireActionAuthorization(request, response)) return;
+      try {
+        const body = await readJsonBody(request);
+        const homeId = typeof body.homeId === "string" ? body.homeId.trim() : "";
+        const creditId = typeof body.creditId === "string" ? body.creditId.trim() : "";
+        const scheduledAt = typeof body.scheduledAt === "number" ? body.scheduledAt : NaN;
+        const schedule = await this.resetCredits.schedule(homeId, creditId, scheduledAt, this.auth.connectionAuthorization(request));
+        sendJson(response, 201, { schedule });
+      } catch (error) {
+        sendJson(response, error instanceof ResetCreditError ? error.status : 502, {
+          error: error instanceof ResetCreditError ? error.message : "无法读取重置卡状态，请刷新后重试。",
+        });
+      }
+      return;
+    }
+    const resetScheduleCancel = /^\/api\/codex\/usage\/reset-credit\/schedules\/([^/]+)\/cancel$/.exec(url.pathname);
+    if (request.method === "POST" && resetScheduleCancel) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      try {
+        const body = await readJsonBody(request);
+        const homeId = typeof body.homeId === "string" ? body.homeId.trim() : "";
+        const schedule = this.resetCredits.cancel(decodeURIComponent(resetScheduleCancel[1]!), homeId);
+        sendJson(response, 200, { schedule });
+      } catch (error) {
+        sendJson(response, error instanceof ResetCreditError ? error.status : 400, {
+          error: error instanceof Error ? error.message : "取消计划失败。",
+        });
+      }
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/api/codex/usage/reset-credit/consume") {
       const history = this.options.codexHistory;
       if (!history) {
@@ -1051,10 +1363,12 @@ export class DashboardServer {
         return;
       }
       try {
-        const result = await history.consumeResetCredit(homeId, creditId, idempotencyKey);
+        const result = await this.resetCredits.consumeNow(homeId, creditId, idempotencyKey, this.auth.connectionAuthorization(request));
         sendJson(response, 200, result);
-      } catch {
-        sendJson(response, 502, { error: "重置卡消费结果未确认，请使用相同请求重试或刷新账户状态。" });
+      } catch (error) {
+        sendJson(response, error instanceof ResetCreditError ? error.status : 502, {
+          error: error instanceof ResetCreditError ? error.message : "重置卡读取失败，请刷新账户后重试。",
+        });
       }
       return;
     }
@@ -1250,7 +1564,111 @@ export class DashboardServer {
       return;
     }
     if (request.method === "GET" && url.pathname === "/healthz") {
+      if (this.options.developmentRotationEnabled) response.setHeader("X-Bridge-Dev-Watcher-Pid", String(process.pid));
       sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (url.pathname === "/api/system/host-disk" && request.method === "GET") {
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        const result = await this.hostDisk.status();
+        if (this.requireAuthorization(request, response)) sendJson(response, 200, result);
+      } catch (error) {
+        if (this.requireAuthorization(request, response)) sendJson(response, error instanceof HostDiskError ? error.statusCode : 503, {
+          error: error instanceof HostDiskError ? error.message : "磁盘管理暂不可用。",
+        });
+      }
+      return;
+    }
+    if (request.method === "POST" && (url.pathname === "/api/system/host-disk/scan" || url.pathname === "/api/system/host-disk/cancel")) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        if (url.pathname.endsWith("/cancel")) this.hostDisk.cancel();
+        else {
+          let body: Record<string, unknown>;
+          try { body = await readJsonBody(request); }
+          catch { throw new HostDiskError("请求内容无效。"); }
+          if (typeof body.minimumBytes !== "number") throw new HostDiskError("文件大小阈值无效。");
+          this.hostDisk.start(body.minimumBytes, this.auth.connectionAuthorization(request));
+        }
+        sendJson(response, 202, { ok: true });
+      } catch (error) {
+        sendJson(response, error instanceof HostDiskError ? error.statusCode : 503, {
+          error: error instanceof HostDiskError ? error.message : "磁盘扫描暂不可用。",
+        });
+      }
+      return;
+    }
+    if (request.method === "POST" && (url.pathname === "/api/system/host-disk/files/prepare-delete" || url.pathname === "/api/system/host-disk/files/delete")) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        let body: Record<string, unknown>;
+        try { body = await readJsonBody(request); }
+        catch { throw new HostDiskError("请求内容无效。"); }
+        const authorized = this.auth.connectionAuthorization(request);
+        if (url.pathname.endsWith("/prepare-delete")) {
+          if (typeof body.path !== "string" || typeof body.resultAt !== "string" || (body.source !== "current" && body.source !== "previous")) {
+            throw new HostDiskError("文件选择无效，请刷新结果。");
+          }
+          const result = await this.hostDisk.prepareDelete({ path: body.path, source: body.source, resultAt: body.resultAt }, authorized);
+          if (this.requireAuthorization(request, response)) sendJson(response, 200, result);
+        } else {
+          if (typeof body.token !== "string") throw new HostDiskError("删除确认无效，请重新选择文件。");
+          const result = await this.hostDisk.deleteFile(body.token, authorized);
+          // The file may already be gone even if the device was revoked during rm.
+          if (this.requireAuthorization(request, response)) sendJson(response, 200, result);
+        }
+      } catch (error) {
+        if (response.destroyed) return;
+        sendJson(response, error instanceof HostDiskError ? error.statusCode : 503, {
+          error: error instanceof HostDiskError ? error.message : "文件删除暂不可用，请刷新后重试。",
+        });
+      }
+      return;
+    }
+    const hostProcessTerminate = /^\/api\/system\/host-processes\/(\d+)\/terminate$/.exec(url.pathname);
+    if (request.method === "POST" && hostProcessTerminate) {
+      if (!this.requireActionAuthorization(request, response)) return;
+      response.setHeader("Cache-Control", "no-store");
+      let body: Record<string, unknown>;
+      try { body = await readJsonBody(request); }
+      catch { sendJson(response, 400, { error: "请求内容无效。" }); return; }
+      if (typeof body.identity !== "string") { sendJson(response, 400, { error: "进程标识无效，请刷新后重试。" }); return; }
+      if (!this.hostProcesses.terminate) { sendJson(response, 503, { error: "结束进程暂不可用。" }); return; }
+      try {
+        const result = await this.hostProcesses.terminate(Number(hostProcessTerminate[1]), body.identity, this.auth.connectionAuthorization(request));
+        sendJson(response, 200, result);
+      } catch (error) {
+        sendJson(response, error instanceof HostProcessError ? error.statusCode : 503, {
+          error: error instanceof HostProcessError ? error.message : "结束进程失败，请刷新后重试。",
+        });
+      }
+      return;
+    }
+    const hostProcessDetail = /^\/api\/system\/host-processes\/(\d+)$/.exec(url.pathname);
+    if (request.method === "GET" && (url.pathname === "/api/system/host-processes" || hostProcessDetail)) {
+      response.setHeader("Cache-Control", "no-store");
+      const controller = new AbortController();
+      const onClose = (): void => { if (!response.writableEnded) controller.abort(); };
+      response.once("close", onClose);
+      try {
+        const result = hostProcessDetail
+          ? await this.hostProcesses.detail(Number(hostProcessDetail[1]), url.searchParams.get("started") ?? "", controller.signal)
+          : await this.hostProcesses.snapshot(controller.signal);
+        if (controller.signal.aborted || response.destroyed) return;
+        if (!this.requireAuthorization(request, response)) return;
+        sendJson(response, 200, result);
+      } catch (error) {
+        if (controller.signal.aborted || response.destroyed) return;
+        if (!this.requireAuthorization(request, response)) return;
+        sendJson(response, error instanceof HostProcessError ? error.statusCode : 503, {
+          error: error instanceof HostProcessError ? error.message : "主机进程暂不可用，请检查主机权限。",
+        });
+      } finally {
+        response.removeListener("close", onClose);
+      }
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/system/health") {
@@ -1536,6 +1954,11 @@ export class DashboardServer {
     stream.pipe(response);
   }
 
+  private mobileWebReleaseDirectory(): string {
+    return resolve(this.options.mobileWebReleaseDirectory ?? process.env.BRIDGE_WEB_RELEASE_DIR
+      ?? join(resolveBridgeDataRoot(import.meta.url), "runtime/mobile-web-updates"));
+  }
+
   private managedMobileApkStore(app: StoredMobileApp): MobileApkStore {
     if (!app.android) throw new Error("该 App 未配置 Android APK。");
     return new MobileApkStore(app.android.apk_path, app.android.snapshot_directory, {
@@ -1571,7 +1994,7 @@ export class DashboardServer {
       }
       android = { config: app.android, build, latest: artifact.latest, error: artifact.error };
     }
-    return { app, ios, android };
+    return { app, ios, android, web: await this.mobileWebBuild.status(app) };
   }
 
   private async downloadManagedMobileApk(app: StoredMobileApp, revision: string, response: ServerResponse): Promise<void> {
@@ -1601,6 +2024,51 @@ export class DashboardServer {
     }
     sendJson(response, 401, { error: "pairing required" });
     return false;
+  }
+
+  private personalDesk(): PersonalService {
+    if (!this.personal) {
+      const path = this.options.databasePath;
+      if (!path && !this.options.personal) throw new DeskError("缺少工作台存储目录。", 503);
+      this.personal = this.options.personal ?? new PersonalService(personalPath(path!), mailConnector,
+        personalAgent(() => this.options.codexHistory?.listHomes() ?? [], this.options.linkToolProxy));
+      this.personal.start();
+    }
+    return this.personal;
+  }
+
+  private async handlePersonal(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+    response.setHeader("Cache-Control", "no-store");
+    try {
+      let device = this.auth.currentDeviceId(request);
+      const authorized = this.auth.connectionAuthorization(request);
+      // Local pairing bypass cannot give every browser on the Mac the same mail grant.
+      if (!device && this.auth.isLocalRequest(request) && authorized()) {
+        const saved = request.headers.cookie?.match(/(?:^|;\s*)bridge_personal=([a-f0-9-]{36})(?:;|$)/)?.[1];
+        const token = saved || randomUUID();
+        if (!saved) response.appendHeader("Set-Cookie", "bridge_personal=" + token + "; Path=/api/personal; HttpOnly; SameSite=Strict; Max-Age=31536000");
+        device = "local-" + createHash("sha256").update(token).digest("hex");
+      }
+      if (!device || !authorized()) throw new DeskError("请重新配对设备。", 401);
+      const ctx = { device, authorized, devices: (this.auth.listDevices(request) ?? []).filter(d => !d.current)
+        .map(d => ({ id: d.sessionId, label: d.deviceName })) };
+      const service = this.personalDesk();
+      if (url.pathname === "/api/personal/due") {
+        sendJson(response, 200, { due: service.reminders(ctx) });
+        return;
+      }
+      const result = request.method === "GET" ? service.view(ctx, url.searchParams.get("includeTasks") === "0" ? [] : this.options.db.queryTasks({
+        states: ["WAITING_REVIEW", "FAILED", "RUNNING", "BLOCKED_CONFIG"], limit: 6,
+      }).items.map(t => ({
+        id: t.task_guid, project: t.project_key, state: t.state, updated: t.updated_at,
+        title: (parseTaskInput(t.input_text)?.summary || t.project_key).slice(0, 160),
+      }))) : await service.request(ctx, await readJsonBody(request));
+      if (!authorized()) throw new DeskError("设备授权已失效。", 401);
+      sendJson(response, 200, result);
+    } catch (error) {
+      sendJson(response, error instanceof DeskError ? error.status : 400,
+        { error: error instanceof DeskError ? error.message : "工作台操作失败，请检查连接或授权。" });
+    }
   }
 
   private listTasks(url: URL, response: ServerResponse): void {
@@ -3167,6 +3635,28 @@ export class DashboardServer {
         sendJson(response, 200, { message });
         return;
       }
+      if (request.method === "PATCH" && messageMatch) {
+        const body = await readJsonBody(request, 512 * 1024);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (typeof body.text !== "string" || Buffer.byteLength(body.text, "utf8") > 64 * 1024
+          || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new SharedSpaceError(400, "消息内容或版本无效。");
+        const message = store.editMessage(deviceId, messageMatch[1]!, body.text, Number(body.revision));
+        if (!message) throw new SharedSpaceError(404, "消息不存在。");
+        hub.announceMessage(message);
+        sendJson(response, 200, { message });
+        return;
+      }
+      const visibilityMatch = /^\/api\/shared-space\/messages\/([0-9a-f-]+)\/visibility$/i.exec(url.pathname);
+      if (request.method === "PUT" && visibilityMatch) {
+        const body = await readJsonBody(request);
+        if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
+        if (typeof body.hidden !== "boolean") throw new SharedSpaceError(400, "消息显示状态无效。");
+        const message = store.setMessageHidden(deviceId, visibilityMatch[1]!, body.hidden);
+        if (!message) throw new SharedSpaceError(404, "消息不存在。");
+        hub.announceVisibility(message.id, deviceId);
+        sendJson(response, 200, { message });
+        return;
+      }
       if (request.method === "POST" && url.pathname === "/api/shared-space/messages") {
         const body = await readJsonBody(request, 512 * 1024);
         if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
@@ -3197,7 +3687,10 @@ export class DashboardServer {
           if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
           const message = store.getMessage(deviceId, id);
           if (!message?.attachment) throw new SharedSpaceError(404, "共享附件不存在或不可访问。");
-          const path = await hub.resolveAttachmentPath(message, authorized);
+          const source = await hub.resolveAttachmentPath(message, authorized);
+          const path = body.retainForSchedule === true
+            ? await dashboard.retainScheduledSharedAttachment(source, message.attachment.name, message.attachment.mime, authorized)
+            : source;
           assets.push({ messageId: id, path, name: message.attachment.name, contentType: message.attachment.mime, sizeBytes: message.attachment.size });
         }
         if (!authorized()) throw new SharedSpaceError(401, "设备授权已失效。");
@@ -3565,7 +4058,7 @@ export class DashboardServer {
       this.appendLocalDemoLog(id, `[launcher] ${startScript} ${target.startArgs.join(" ")}`);
       const child = spawn(startScript, target.startArgs, {
         cwd: workingDirectory,
-        env: { ...process.env, PYTHONUNBUFFERED: "1" },
+        env: { ...process.env, ...target.startEnv, PYTHONUNBUFFERED: "1" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -3630,7 +4123,7 @@ export class DashboardServer {
     request: IncomingMessage,
     response: ServerResponse,
     url: URL,
-    target: (typeof LOCAL_DEMO_PROXY_TARGETS)[number],
+    target: LocalDemoProxyTarget,
   ): Promise<void> {
     const mutating = request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS";
     const origin = request.headers.origin;
@@ -3641,9 +4134,19 @@ export class DashboardServer {
       return;
     }
     const suffix = url.pathname.slice(target.prefix.length) || "/";
-    const targetPath = `${suffix}${url.search}`;
+    const targetPath = `${target.preservePrefix ? url.pathname : suffix}${url.search}`;
+    const rewriteUrls = target.rewriteRootUrls && (request.method === "GET" || request.method === "HEAD")
+      && (suffix === "/" || /^\/static\/.+\.(?:html|js|css)$/.test(suffix));
     await new Promise<void>((resolve) => {
       const headers = { ...request.headers };
+      if (rewriteUrls) {
+        // Only transform complete, uncompressed page sources. API data and photos stay streamed.
+        headers["accept-encoding"] = "identity";
+        delete headers.range;
+        delete headers["if-range"];
+        delete headers["if-none-match"];
+        delete headers["if-modified-since"];
+      }
       delete headers.host;
       delete headers.connection;
       delete headers.cookie;
@@ -3675,7 +4178,21 @@ export class DashboardServer {
           ) continue;
           response.setHeader(name, value);
         }
-        upstreamResponse.pipe(response);
+        if (rewriteUrls && response.statusCode === 200 && !upstreamResponse.headers["content-encoding"]
+          && /^(?:text\/(?:html|javascript|css)|application\/javascript)(?:;|$)/i.test(upstreamResponse.headers["content-type"] ?? "")) {
+          for (const name of ["content-length", "etag", "last-modified", "accept-ranges"]) response.removeHeader(name);
+          let source = "";
+          upstreamResponse.setEncoding("utf8");
+          upstreamResponse.on("data", (chunk: string) => { source += chunk; });
+          upstreamResponse.once("end", () => {
+            const content = source.replace(/(["'`(])(?=\/(?:static|api)\/)(?!\/api\/local-demos\/)/g, `$1${target.prefix}`);
+            if (request.method !== "HEAD") response.setHeader("Content-Length", Buffer.byteLength(content));
+            response.end(content);
+          });
+          upstreamResponse.once("error", (error) => response.destroy(error));
+        } else {
+          upstreamResponse.pipe(response);
+        }
         upstreamResponse.once("end", resolve);
         upstreamResponse.once("error", resolve);
       });
@@ -4075,8 +4592,11 @@ function isSpaRoute(pathname: string): boolean {
     || pathname === "/system-management/shortcuts"
     || pathname === "/system-management/usage"
     || pathname === "/system-management/health"
+    || pathname === "/system-management/host-processes"
+    || pathname === "/system-management/host"
     || pathname === "/system-management/backups"
     || pathname === "/system-management/workspaces"
+    || pathname === "/system-management/sessions"
     || pathname === "/system-management/settings"
     || pathname === "/system-management/apps"
     || pathname === "/system-management/app-tools"
@@ -4086,7 +4606,9 @@ function isSpaRoute(pathname: string): boolean {
     || pathname === "/direct-tasks"
     || pathname === "/system-management/projects"
     || pathname === "/tasks"
+    || pathname === "/requirements"
     || pathname === "/composer-transfer"
+    || pathname === "/personal"
     || pathname === "/shared-space"
     || /^\/tasks\/(?:desk|direct|aamp)\/[^/]+$/.test(pathname)
     || pathname === "/codex-history"
@@ -4536,14 +5058,14 @@ function isSafeBackupId(value: string): boolean {
     && !/[\\/\u0000-\u001f\u007f]/u.test(value);
 }
 
-function setSecurityHeaders(response: ServerResponse): void {
+function setSecurityHeaders(response: ServerResponse, styleNonce?: string): void {
   response.setHeader("Cache-Control", "no-store");
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Frame-Options", "DENY");
   response.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'",
+    `default-src 'self'; script-src 'self'; style-src 'self'${styleNonce ? " 'nonce-" + styleNonce + "'" : ""}; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'`,
   );
 }
 
@@ -4569,11 +5091,13 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
 }
 
 function sendHtml(response: ServerResponse, value: string): void {
-  setSecurityHeaders(response);
+  // CodeMirror injects its theme as a stylesheet when a read-only view mounts.
+  const nonce = randomUUID().replaceAll("-", "");
+  setSecurityHeaders(response, nonce);
   response.statusCode = 200;
   response.setHeader("Content-Type", "text/html; charset=utf-8");
   response.setHeader("Cache-Control", "no-store");
-  response.end(value);
+  response.end(value.replace("<head>", `<head><meta name="bridge-style-nonce" nonce="${nonce}">`));
 }
 
 function contentTypeFor(filePath: string): string {

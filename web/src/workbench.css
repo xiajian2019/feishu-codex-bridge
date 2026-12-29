@@ -102,7 +102,7 @@
 .workbench-form-grid textarea { resize: vertical; }
 .workbench-template-editor-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 
-.workbench-page { width: min(1120px, 100%); padding-top: 18px; padding-bottom: 40px; }
+.workbench-page { padding-top: 18px; }
 .workbench-page-header { align-items: flex-end; margin-bottom: 14px; }
 .workbench-page-header h1 { font-size: clamp(22px, 3vw, 30px); }
 .workbench-page-card { margin-bottom: 12px; padding: 14px; }
@@ -152,10 +152,9 @@
 :root[data-theme="dark"] .workbench-status-note { border-color: #594c2b; color: #f1d69b; background: #292519; }
 :root[data-theme="dark"] .workbench-pending { color: #f1d69b; }
 :root[data-theme="dark"] .workbench-expired { color: #f0a7ad; }
-.system-settings-notifications { width: min(100%, 840px); margin-top: 18px; }
+.system-settings-notifications { margin-top: 18px; }
 .system-settings-notifications > .workbench-page-header { margin-bottom: 9px; }
 .system-settings-notifications > .workbench-page-header h2 { margin: 0; font-size: 18px; }
-.system-settings-notifications > .system-settings-panel { width: 100%; }
 
 .workbench-task-controls { display: grid; gap: 8px; margin-bottom: 10px; }
 .workbench-task-controls .task-detail-extra { margin: 0; }

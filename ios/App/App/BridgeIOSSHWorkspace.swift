@@ -90,7 +90,7 @@ enum BridgeIOSSHWorkspaceLaunch {
     }
 
     case manager(defaultHost: String, bridgeServerOrigin: String?, presentation: Presentation, mode: Bool, sessionSelection: BridgeIOSSHSessionSelection?)
-    case terminal(host: String, port: Int, username: String, password: String, startupCommand: String, bridgeServerOrigin: String?, keyId: String?)
+    case terminal(host: String, port: Int, username: String, password: String, startupCommand: String, bridgeServerOrigin: String?, keyId: String?, profileID: String?)
 
     var presentation: Presentation {
         switch self {
@@ -109,7 +109,7 @@ enum BridgeIOSSHWorkspaceLaunch {
     var bridgeServerOrigin: String? {
         switch self {
         case .manager(_, let origin, _, _, _): return origin
-        case .terminal(_, _, _, _, _, let origin, _): return origin
+        case .terminal(_, _, _, _, _, let origin, _, _): return origin
         }
     }
 }
@@ -132,66 +132,6 @@ struct BridgeIOSSHSessionContext: Equatable {
 
     var key: String {
         [bridgeOrigin, sshHost, String(sshPort), sshUsername, sessionId, String(createdAt)].joined(separator: "\u{0}")
-    }
-}
-
-struct BridgeIOSSHProfile: Codable, Identifiable {
-    let id: String
-    var label: String
-    var host: String
-    var port: Int
-    var username: String
-    var keyId: String
-    var startupCommand: String
-}
-
-final class BridgeIOSSHProfileStore {
-    static let shared = BridgeIOSSHProfileStore()
-
-    private let defaultsKey = "bridge.ios.ssh.profiles"
-    private let defaults: UserDefaults
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-    }
-
-    func list() -> [BridgeIOSSHProfile] {
-        guard let data = defaults.data(forKey: defaultsKey),
-              let values = try? JSONDecoder().decode([BridgeIOSSHProfile].self, from: data) else {
-            return []
-        }
-        return values
-    }
-
-    func save(host: String, port: Int, username: String, startupCommand: String, keyId: String) {
-        var profiles = list()
-        let normalized = "\(username)@\(host):\(port)"
-        if let index = profiles.firstIndex(where: { $0.host == host && $0.port == port && $0.username == username }) {
-            profiles[index].label = normalized
-            profiles[index].startupCommand = startupCommand
-            profiles[index].keyId = keyId
-        } else {
-            profiles.insert(BridgeIOSSHProfile(id: UUID().uuidString, label: normalized, host: host,
-                                               port: port, username: username, keyId: keyId,
-                                               startupCommand: startupCommand), at: 0)
-        }
-        persist(profiles)
-    }
-
-    func clearKeyReference(_ keyId: String) {
-        guard !keyId.isEmpty else { return }
-        var profiles = list()
-        var changed = false
-        for index in profiles.indices where profiles[index].keyId == keyId {
-            profiles[index].keyId = ""
-            changed = true
-        }
-        if changed { persist(profiles) }
-    }
-
-    private func persist(_ profiles: [BridgeIOSSHProfile]) {
-        guard let data = try? JSONEncoder().encode(Array(profiles.prefix(32))) else { return }
-        defaults.set(data, forKey: defaultsKey)
     }
 }
 
@@ -245,6 +185,7 @@ final class BridgeIOSSHWorkspaceViewController: UIViewController, UIAdaptivePres
     private let launch: BridgeIOSSHWorkspaceLaunch
     private let onClosed: (Bool) -> Void
     private var hostingController: UIHostingController<BridgeIOSSHWorkspaceView>?
+    private var workspace: BridgeIOSSHWorkspaceModel?
     private var closeNotified = false
     private var requestedReturnToWorkbench = false
 
@@ -262,10 +203,11 @@ final class BridgeIOSSHWorkspaceViewController: UIViewController, UIAdaptivePres
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        let root = BridgeIOSSHWorkspaceView(launch: launch) { [weak self] returnToWorkbench in
+        let model = BridgeIOSSHWorkspaceModel(launch: launch) { [weak self] returnToWorkbench in
             self?.requestClose(returnToWorkbench: returnToWorkbench)
         }
-        let hosting = UIHostingController(rootView: root)
+        workspace = model
+        let hosting = UIHostingController(rootView: BridgeIOSSHWorkspaceView(model: model))
         hosting.view.backgroundColor = .clear
         addChild(hosting)
         hosting.view.translatesAutoresizingMaskIntoConstraints = false
@@ -291,12 +233,12 @@ final class BridgeIOSSHWorkspaceViewController: UIViewController, UIAdaptivePres
         case (.manager(_, _, _, _, let current), .manager(_, _, _, _, let next)):
             return current == next
         case (.terminal(let currentHost, let currentPort, let currentUsername, let currentPassword,
-                        let currentStartupCommand, let currentOrigin, let currentKeyId),
+                        let currentStartupCommand, let currentOrigin, let currentKeyId, let currentID),
               .terminal(let nextHost, let nextPort, let nextUsername, let nextPassword,
-                        let nextStartupCommand, let nextOrigin, let nextKeyId)):
+                        let nextStartupCommand, let nextOrigin, let nextKeyId, let nextID)):
             return currentHost == nextHost && currentPort == nextPort && currentUsername == nextUsername
                 && currentPassword == nextPassword && currentStartupCommand == nextStartupCommand
-                && currentOrigin == nextOrigin && currentKeyId == nextKeyId
+                && currentOrigin == nextOrigin && currentKeyId == nextKeyId && currentID == nextID
         default:
             return false
         }
@@ -304,9 +246,7 @@ final class BridgeIOSSHWorkspaceViewController: UIViewController, UIAdaptivePres
 
     func requestClose(returnToWorkbench: Bool) {
         requestedReturnToWorkbench = returnToWorkbench
-        dismiss(animated: true) { [weak self] in
-            self?.notifyClosedIfNeeded()
-        }
+        dismiss(animated: true) { self.notifyClosedIfNeeded() }
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
@@ -316,6 +256,8 @@ final class BridgeIOSSHWorkspaceViewController: UIViewController, UIAdaptivePres
     private func notifyClosedIfNeeded() {
         guard !closeNotified else { return }
         closeNotified = true
+        workspace?.disconnect()
+        workspace = nil
         onClosed(requestedReturnToWorkbench)
     }
 }
@@ -419,7 +361,31 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
     private var sessionListTask: Task<Void, Never>?
     private var apiVerificationGeneration = 0
     private let keychainStore = BridgeIOSSHKeychainStore()
-    private var sftpClient: BridgeIOSSHSFTPClient?
+    private var fileRequestID = UUID()
+    private var connectionID = UUID()
+    private var tmuxTask: Task<Void, Never>?
+    private var detectTask: Task<Void, Never>?
+    private var drafts: [BridgeIOSSHTmuxID?: (String, [BridgeIOSSHLocalComposerAttachment], BridgeIOSSHComposerState)] = [:]
+    let history = BridgeIOSSHTerminalHistory()
+    @Published var showingTmux = false
+    @Published private(set) var tmuxSessions: [BridgeIOSSHTmuxSession] = []
+    @Published private(set) var tmuxClient: BridgeIOSSHTmuxClient?
+    @Published private(set) var tmuxBusy = false
+    @Published private(set) var tmuxUncertain = false
+    @Published var tmuxNotice: String?
+
+    var currentTmux: BridgeIOSSHTmuxSession? {
+        tmuxSessions.first { $0.id == tmuxClient?.target }
+    }
+
+    var inputEnabled: Bool {
+        state == .connected && !tmuxBusy && !tmuxUncertain && composerState != .sending
+    }
+
+    var sessionRoot: String? {
+        if tmuxUncertain || tmuxBusy { return nil }
+        return currentTmux?.cwd ?? selectedRemoteSession?.cwd
+    }
 
     init(launch: BridgeIOSSHWorkspaceLaunch, onClose: @escaping (Bool) -> Void) {
         self.onClose = onClose
@@ -430,14 +396,15 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
         profileSelectionMessage = nil
         keys = availableKeys
         switch launch {
-        case .terminal(let host, let port, let username, let password, let startupCommand, _, let keyId):
+        case .terminal(let host, let port, let username, let password, let startupCommand, let origin, let keyId, let profileID):
+            selectedProfileId = savedProfiles.first { $0.id == profileID }?.id
             self.host = host
             self.port = String(port)
             self.username = username
             self.password = password
             self.startupCommand = startupCommand
             selectedKeyId = keyId ?? ""
-            bridgeServerOrigin = nil
+            bridgeServerOrigin = origin
             sessionSelection = nil
             selectedSessionSelection = nil
             initialConnection = true
@@ -546,7 +513,7 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
             try keychainStore.delete(id: metadata.id)
             keys = (try? keychainStore.listMetadata()) ?? []
             if selectedKeyId == metadata.id { selectedKeyId = "" }
-            BridgeIOSSHProfileStore.shared.clearKeyReference(metadata.id)
+            try BridgeIOSSHProfileStore.shared.clearKeyReference(metadata.id)
             profiles = BridgeIOSSHProfileStore.shared.list()
         } catch {
             state = .failed(error.localizedDescription)
@@ -714,6 +681,10 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
         pendingHostKey = nil
         pendingHostKeyChanged = false
         hostKeyDecision = nil
+        connectionID = UUID()
+        let connection = connectionID
+        apiVerificationGeneration += 1
+        resetTmux()
         session?.disconnect()
         let next = BridgeIOSSHSession(host: trimmedHost, port: parsedPort, username: trimmedUser,
                                       authentication: authentication, startupCommand: startupCommand,
@@ -722,7 +693,7 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                                               "workspace received session state=\(String(describing: nextState))"
                                           )
                                           DispatchQueue.main.async {
-                                              guard let self else { return }
+                                              guard let self, self.connectionID == connection else { return }
                                               switch nextState {
                                               case .connecting: self.state = .connecting
                                               case .connected: self.state = .connected
@@ -736,7 +707,7 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                                               "workspace received host-key prompt fingerprint=\(fingerprint) changed=\(changed)"
                                           )
                                           DispatchQueue.main.async {
-                                              guard let self else { decision(false); return }
+                                              guard let self, self.connectionID == connection else { decision(false); return }
                                               self.pendingHostKey = fingerprint
                                               self.pendingHostKeyChanged = changed
                                               self.hostKeyDecision = decision
@@ -744,7 +715,26 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                                           }
                                       })
         session = next
+        history.bind(next.shell.terminal)
+        history.hasTmuxClient = { [weak self] in self?.tmuxClient != nil }
+        history.load = { [weak self] in
+            guard let self else { throw BridgeIOSSHTmuxError.disconnected }
+            return try await self.loadHistory()
+        }
+        next.onTmuxExit = { [weak self] in
+            guard let self, self.connectionID == connection, !self.tmuxBusy else { return }
+            self.adoptTmux(nil, sessions: self.tmuxSessions)
+            self.tmuxNotice = "已退出 tmux，返回原 SSH Shell。"
+        }
+        next.shell.terminal.bufferChanged = { [weak self] in
+            guard let self, self.connectionID == connection else { return }
+            self.detectTmux()
+        }
         next.connect()
+        verifyBinding()
+    }
+
+    private func verifyBinding() {
         if let context = boundContext {
             apiVerificationGeneration += 1
             let verificationGeneration = apiVerificationGeneration
@@ -806,11 +796,14 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
     }
 
     func sendComposer() {
-        guard composerState != .sending else { return }
+        guard inputEnabled else { return }
         guard let session, state == .connected else {
             composerState = .failed("SSH 尚未连接。")
             return
         }
+        history.returnToLive()
+        let destination = session.activePTY
+        let client = tmuxClient
         let text = composerText
         let attachments = composerAttachments
         let preview = BridgeIOSSHComposerEncoding.prompt(text: text, attachments: [])
@@ -829,16 +822,16 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
         composerState = .sending
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var client: SFTPClient?
+            var uploadClient: SFTPClient?
             var transfer: BridgeIOSSHComposerSFTP?
             var uploaded: [BridgeIOSSHComposerRemoteAttachment] = []
             var writeAttempted = false
-            defer { client?.channel.close(promise: nil) }
+            defer { uploadClient?.channel.close(promise: nil) }
             do {
                 if !attachments.isEmpty {
                     guard let future = session.openSFTPClient() else { throw BridgeIOSSHComposerError.sftpUnavailable }
                     let opened = try await future.get()
-                    client = opened
+                    uploadClient = opened
                     let uploader = BridgeIOSSHComposerSFTP(client: opened)
                     transfer = uploader
                     for attachment in attachments {
@@ -849,6 +842,16 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                     }
                 }
                 guard self.session === session, self.state == .connected else { throw BridgeIOSSHComposerError.disconnected }
+                guard session.activePTY === destination, self.tmuxClient == client else {
+                    throw BridgeIOSSHComposerError.disconnected
+                }
+                if let client {
+                    let actual = try await session.snapshot().client(on: client.tty)
+                    guard self.session === session, session.activePTY === destination, actual == client else {
+                        if self.session === session && session.activePTY === destination { self.pauseForConfirmation() }
+                        throw BridgeIOSSHTmuxError.changed
+                    }
+                }
                 let prompt = BridgeIOSSHComposerEncoding.prompt(text: text, attachments: uploaded)
                 let bracketed = session.bracketedPasteEnabled
                 guard bracketed || !prompt.contains("\n") else { throw BridgeIOSSHComposerError.pasteModeChanged }
@@ -861,7 +864,7 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                     writeAttempted = false
                     await transfer?.remove(uploaded)
                 }
-                guard self.session === session else { return }
+                guard self.session === session, session.activePTY === destination, self.tmuxClient == client else { return }
                 switch result {
                 case .written:
                     self.composerText = ""
@@ -874,14 +877,15 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                 }
             } catch {
                 if !writeAttempted { await transfer?.remove(uploaded) }
-                guard self.session === session else { return }
+                guard self.session === session, session.activePTY === destination, self.tmuxClient == client else { return }
                 self.composerState = .failed("\(error.localizedDescription) 草稿已保留。")
             }
         }
     }
 
     func sendTerminalKey(_ bytes: [UInt8]) {
-        guard state == .connected, let session else { return }
+        guard inputEnabled, let session else { return }
+        history.returnToLive()
         session.send(BridgeIOSSHComposerEncoding.terminalKey(bytes, applicationCursor: session.applicationCursorEnabled))
     }
 
@@ -893,11 +897,22 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
         }
     }
 
-    func importComposerAttachments(from urls: [URL]) {
+    struct AttachmentTarget: Equatable {
+        let connectionID: UUID
+        let tmux: BridgeIOSSHTmuxClient?
+    }
+
+    var attachmentTarget: AttachmentTarget { .init(connectionID: connectionID, tmux: tmuxClient) }
+
+    func importComposerAttachments(from urls: [URL], target: AttachmentTarget?) {
+        guard inputEnabled, attachmentTarget == target else {
+            tmuxNotice = "终端已变化，请在目标会话重新选择附件。"
+            return
+        }
+        var copied: [BridgeIOSSHLocalComposerAttachment] = []
         do {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-ios-composer", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            var imported = composerAttachments
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -905,11 +920,12 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
                 let destination = directory.appendingPathComponent(id, isDirectory: false)
                 try FileManager.default.copyItem(at: url, to: destination)
                 let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-                imported.append(BridgeIOSSHLocalComposerAttachment(id: id, name: url.lastPathComponent, fileURL: destination, contentType: type))
+                copied.append(BridgeIOSSHLocalComposerAttachment(id: id, name: url.lastPathComponent, fileURL: destination, contentType: type))
             }
-            composerAttachments = imported
+            composerAttachments += copied
             composerState = .idle
         } catch {
+            copied.forEach { try? FileManager.default.removeItem(at: $0.fileURL) }
             composerState = .failed("附件无法加入草稿：\(error.localizedDescription)")
         }
     }
@@ -925,68 +941,72 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
         composerAttachments = []
     }
 
-    func loadSessionFiles() {
-        guard let session, let root = selectedRemoteSession?.cwd, !root.isEmpty else {
-            filesState = .failed("需要先绑定一个 Bridge Session，才能读取它的工作目录。")
-            return
-        }
-        guard sftpClient == nil else {
-            listFilesWithCurrentClient()
-            return
-        }
-        guard let future = session.openSFTPClient() else {
-            filesState = .failed("SFTP 尚未准备好，请稍后重试。")
-            return
-        }
-        filesState = .loading
-        future.flatMap { rawClient in
-            do {
-                let client = try BridgeIOSSHSFTPClient(client: rawClient, canonicalRoot: root)
-                return try client.list(relativePath: "").map { (client, $0) }
-            } catch {
-                return rawClient.channel.eventLoop.makeFailedFuture((error as Error))
-            }
-        }
-            .whenComplete { [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    switch result {
-                    case .success(let (client, entries)):
-                        self.sftpClient = client
-                        self.fileEntries = entries.filter { $0.name != "." && $0.name != ".." }
-                        self.filesState = .loaded
-                    case .failure(let error): self.filesState = .failed(error.localizedDescription)
-                    }
-                }
-            }
+    private func resetFiles() {
+        fileRequestID = UUID()
+        filesState = .idle
+        fileEntries = []
     }
 
-    private func listFilesWithCurrentClient() {
-        guard let sftpClient else { return }
+    func loadSessionFiles() {
+        guard let session, let root = sessionRoot, !root.isEmpty else {
+            filesState = .failed("当前会话没有可访问的工作目录。")
+            return
+        }
+        resetFiles()
+        let request = fileRequestID
+        let client = tmuxClient
         filesState = .loading
-        do {
-            try sftpClient.list(relativePath: "").whenComplete { [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    switch result {
-                    case .success(let entries): self.fileEntries = entries.filter { $0.name != "." && $0.name != ".." }; self.filesState = .loaded
-                    case .failure(let error): self.filesState = .failed(error.localizedDescription)
+        Task { @MainActor [weak self] in
+            do {
+                if let client {
+                    let snapshot = try await session.snapshot()
+                    guard snapshot.client(on: client.tty) == client, snapshot.session(for: client)?.cwd == root else {
+                        throw BridgeIOSSHTmuxError.changed
                     }
                 }
+                guard self?.fileRequestID == request, let future = session.openSFTPClient() else {
+                    throw BridgeIOSSHComposerError.sftpUnavailable
+                }
+                let raw = try await future.get()
+                defer { raw.channel.close(promise: nil) }
+                let adapter = try BridgeIOSSHSFTPClient(client: raw, canonicalRoot: root)
+                let entries = try await adapter.list(relativePath: "").get()
+                guard let self, self.fileRequestID == request, self.session === session else { return }
+                self.fileEntries = entries.filter { $0.name != "." && $0.name != ".." }
+                self.filesState = .loaded
+            } catch {
+                guard let self, self.fileRequestID == request, self.session === session else { return }
+                self.filesState = .failed(error.localizedDescription)
             }
-        } catch { filesState = .failed(error.localizedDescription) }
+        }
     }
 
     func saveProfile() {
-        guard let parsedPort = Int(port), (1...65_535).contains(parsedPort), !host.isEmpty, !username.isEmpty else {
-            state = .failed("请先填写有效的主机、端口和用户名。")
-            return
+        let store = BridgeIOSSHProfileStore.shared
+        do {
+            let saved = try store.save(editing: selectedProfileId, host: host, port: Int(port) ?? 0,
+                                       username: username, startupCommand: startupCommand, keyId: selectedKeyId)
+            profiles = store.list()
+            selectedProfileId = saved.id
+            host = saved.host
+            username = saved.username
+            profileSelectionMessage = "已保存 \(saved.label)"
+            state = .setup
+        } catch {
+            state = .failed(error.localizedDescription)
         }
-        BridgeIOSSHProfileStore.shared.save(host: host, port: parsedPort, username: username,
-                                            startupCommand: startupCommand, keyId: selectedKeyId)
-        profiles = BridgeIOSSHProfileStore.shared.list()
-        selectedProfileId = profiles.first(where: { $0.host == host && $0.port == parsedPort && $0.username == username })?.id
-        profileSelectionMessage = "主机配置已保存"
+    }
+
+    func deleteProfile(_ profile: BridgeIOSSHProfile) {
+        let store = BridgeIOSSHProfileStore.shared
+        do {
+            try store.delete(id: profile.id)
+            profiles = store.list()
+            if selectedProfileId == profile.id { prepareNewProfile() }
+            profileSelectionMessage = "已删除 \(profile.label) 的连接配置"
+        } catch {
+            profileSelectionMessage = "主机删除失败：\(error.localizedDescription)"
+        }
     }
 
     func disconnect() {
@@ -994,13 +1014,19 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
             "workspace disconnect requested hasSession=\(session != nil) hasBoundContext=\(boundContext != nil)"
         )
         apiVerificationGeneration += 1
+        sessionListTask?.cancel()
         hostKeyDecision?(false)
         hostKeyDecision = nil
         pendingHostKey = nil
         pendingHostKeyChanged = false
+        connectionID = UUID()
+        resetTmux()
+        for draft in drafts.values {
+            draft.1.forEach { try? FileManager.default.removeItem(at: $0.fileURL) }
+        }
+        drafts.removeAll()
         session?.disconnect()
         session = nil
-        sftpClient = nil
         clearComposerAttachments()
         boundContext = nil
         apiBindingState = .none
@@ -1010,26 +1036,239 @@ private final class BridgeIOSSHWorkspaceModel: ObservableObject {
     }
 }
 
+private extension BridgeIOSSHWorkspaceModel {
+    func loadHistory() async throws -> Data {
+        guard let session, state == .connected, !tmuxBusy, !tmuxUncertain else {
+            throw BridgeIOSSHTmuxError.uncertain
+        }
+        let source = session.activePTY
+        guard let tty = source.tty else { throw BridgeIOSSHTmuxError.noHistory }
+        let snapshot = try await session.snapshot()
+        try Task.checkCancellation()
+        guard self.session === session, state == .connected, session.activePTY === source,
+              !tmuxBusy, !tmuxUncertain else { throw BridgeIOSSHTmuxError.changed }
+        guard let client = snapshot.client(on: tty) else { throw BridgeIOSSHTmuxError.noHistory }
+        if let previous = tmuxClient, previous.target != client.target {
+            pauseForConfirmation()
+            throw BridgeIOSSHTmuxError.changed
+        }
+        // The pending paste and its Enter still belong to the original pane.
+        // A history read must not change that binding or its completion handler.
+        if composerState == .sending {
+            guard tmuxClient == client else { throw BridgeIOSSHTmuxError.changed }
+        } else {
+            adoptTmux(client, sessions: snapshot.sessions, loadingHistory: true)
+        }
+        let bytes = try await session.execute(BridgeIOSSHTmuxCommand.history(client), limit: 4 * 1024 * 1024)
+        guard self.session === session, self.tmuxClient == client else { throw BridgeIOSSHTmuxError.changed }
+        return bytes
+    }
+
+    func resetTmux() {
+        history.reset()
+        tmuxTask?.cancel()
+        detectTask?.cancel()
+        showingTmux = false
+        tmuxNotice = nil
+        tmuxBusy = false
+        tmuxUncertain = false
+        tmuxSessions = []
+        if tmuxClient != nil { changeDraft(to: nil) }
+        tmuxClient = nil
+        resetFiles()
+    }
+
+    func changeDraft(to next: BridgeIOSSHTmuxID?) {
+        guard next != tmuxClient?.target else { return }
+        if !composerText.isEmpty || !composerAttachments.isEmpty {
+            let status: BridgeIOSSHComposerState = composerState == .sending
+                ? .unknown("会话已变化，发送结果待确认。") : composerState
+            drafts[tmuxClient?.target] = (composerText, composerAttachments, status)
+        }
+        let draft = drafts.removeValue(forKey: next)
+        composerText = draft?.0 ?? ""
+        composerAttachments = draft?.1 ?? []
+        composerState = draft?.2 ?? .idle
+    }
+
+    func adoptTmux(_ client: BridgeIOSSHTmuxClient?, sessions: [BridgeIOSSHTmuxSession], loadingHistory: Bool = false) {
+        if tmuxClient != client || currentTmux?.cwd != sessions.first(where: { $0.id == client?.target })?.cwd {
+            resetFiles()
+        }
+        if let terminal = session?.activePTY.terminal, terminal !== history.live {
+            history.bind(terminal)
+        } else if !loadingHistory && tmuxClient != client {
+            history.reset()
+        }
+        if tmuxClient?.target != client?.target {
+            changeDraft(to: client?.target)
+            // Never reuse the previous Bridge identity or SFTP root for a new terminal.
+            let previous = boundContext
+            clearSessionSelection()
+            boundContext = nil
+            apiVerificationGeneration += 1
+            if let previous, let target = client?.target {
+                boundContext = .init(bridgeOrigin: previous.bridgeOrigin, sshHost: previous.sshHost,
+                                     sshPort: previous.sshPort, sshUsername: previous.sshUsername,
+                                     sessionId: target.sessionID, createdAt: target.createdAt)
+                sessionSelection = .init(bridgeOrigin: previous.bridgeOrigin, sessionId: target.sessionID,
+                                         createdAt: target.createdAt, expectedSshHost: previous.sshHost,
+                                         expectedSshPort: previous.sshPort)
+                selectedSessionSelection = sessionSelection
+                apiBindingState = .checking
+                verifyBinding()
+            }
+        }
+        tmuxClient = client
+        tmuxSessions = sessions
+        tmuxUncertain = false
+        session?.activePTY.inputPaused = false
+    }
+
+    func pauseForConfirmation() {
+        tmuxUncertain = true
+        session?.activePTY.inputPaused = true
+        tmuxNotice = BridgeIOSSHTmuxError.uncertain.localizedDescription
+        resetFiles()
+    }
+
+    // A startup command or a manual attach can enter/leave the alternate buffer
+    // without using the picker. Inspect this PTY only, never the most recent client.
+    func detectTmux() {
+        detectTask?.cancel()
+        guard let session, session.managedPTY == nil else { return }
+        detectTask = Task { @MainActor [weak self, weak session] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self, let session, self.session === session,
+                  self.inputEnabled, !self.showingTmux, session.managedPTY == nil,
+                  session.shell.tty != nil else { return }
+            do {
+                let snapshot = try await session.snapshot()
+                guard !Task.isCancelled, self.session === session, self.inputEnabled,
+                      session.managedPTY == nil else { return }
+                self.adoptTmux(snapshot.client(on: session.shell.tty), sessions: snapshot.sessions)
+            } catch {
+                if !Task.isCancelled, self.session === session, self.tmuxClient != nil { self.pauseForConfirmation() }
+            }
+        }
+    }
+
+    func openTmux() {
+        showingTmux = true
+        refreshTmux()
+    }
+
+    func refreshTmux() {
+        guard !tmuxBusy, let session, state == .connected, composerState != .sending else { return }
+        detectTask?.cancel()
+        tmuxBusy = true
+        tmuxNotice = nil
+        tmuxTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.session === session { self.tmuxBusy = false } }
+            do {
+                let snapshot = try await session.snapshot()
+                guard !Task.isCancelled, self.session === session else { return }
+                let client = snapshot.client(on: session.activePTY.tty)
+                if session.managedPTY != nil && client == nil {
+                    self.pauseForConfirmation()
+                    return
+                }
+                self.adoptTmux(client, sessions: snapshot.sessions)
+            } catch {
+                guard !Task.isCancelled, self.session === session else { return }
+                if self.tmuxClient != nil { self.pauseForConfirmation() }
+                self.tmuxNotice = error.localizedDescription
+            }
+        }
+    }
+
+    func switchTmux(to requested: BridgeIOSSHTmuxSession?) {
+        guard let session, inputEnabled else { return }
+        let previous = tmuxClient
+        history.returnToLive()
+        let pty = session.activePTY
+        detectTask?.cancel()
+        tmuxBusy = true
+        tmuxNotice = nil
+        tmuxTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await pty.pauseAndDrain()
+            var sent = false
+            defer {
+                if self.session === session {
+                    self.tmuxBusy = false
+                    if !self.tmuxUncertain { session.activePTY.inputPaused = false }
+                }
+            }
+            do {
+                let before = try await session.snapshot()
+                try Task.checkCancellation()
+                guard self.session === session, session.activePTY === pty,
+                      before.client(on: pty.tty) == previous else {
+                    throw BridgeIOSSHTmuxError.changed
+                }
+                if let requested, !before.sessions.contains(where: { $0.id == requested.id }) {
+                    self.adoptTmux(previous, sessions: before.sessions)
+                    self.tmuxNotice = BridgeIOSSHTmuxError.changed.localizedDescription
+                    return
+                }
+                let after: BridgeIOSSHTmuxSnapshot
+                if requested?.id == previous?.target {
+                    after = before
+                } else if let previous {
+                    let command = try BridgeIOSSHTmuxCommand.select(requested?.id, for: previous)
+                    sent = true
+                    _ = try await session.execute(command)
+                    after = try await session.snapshot()
+                    guard after.client(on: previous.tty)?.target == requested?.id else {
+                        throw BridgeIOSSHTmuxError.uncertain
+                    }
+                    if requested == nil { session.releaseTmuxPTY() }
+                } else if let requested {
+                    after = try await session.attachTmux(requested.id)
+                } else {
+                    throw BridgeIOSSHTmuxError.changed
+                }
+                try Task.checkCancellation()
+                guard self.session === session else { return }
+                let active = after.client(on: session.activePTY.tty)
+                guard active?.target == requested?.id else { throw BridgeIOSSHTmuxError.uncertain }
+                self.adoptTmux(active, sessions: after.sessions)
+                self.showingTmux = false
+            } catch {
+                guard !Task.isCancelled, self.session === session else { return }
+                if sent || self.tmuxClient != nil || session.activePTY !== pty {
+                    self.pauseForConfirmation()
+                } else {
+                    self.tmuxNotice = error.localizedDescription
+                }
+            }
+        }
+    }
+}
+
 private struct BridgeIOSSHWorkspaceView: View {
-    @StateObject private var model: BridgeIOSSHWorkspaceModel
-    private let launch: BridgeIOSSHWorkspaceLaunch
+    @ObservedObject private var model: BridgeIOSSHWorkspaceModel
+    @State private var profileToDelete: BridgeIOSSHProfile?
+    @State private var keyToDelete: BridgeIOSSHKeyMetadata?
     @State private var isImportingKey = false
     @State private var isShowingRemoteSessions: Bool
     @State private var isShowingConfiguration: Bool
     @State private var isShowingSecurityDetails = false
     @State private var isPublicKeyCopied = false
     @State private var isImportingComposerAttachment = false
+    @State private var attachmentTarget: BridgeIOSSHWorkspaceModel.AttachmentTarget?
     @State private var isShowingFiles = false
     @State private var isDiagnosticsCopied = false
     @State private var composerHeight: CGFloat = 52
     @State private var isShowingTerminalKeys = false
     @Environment(\.colorScheme) private var colorScheme
 
-    init(launch: BridgeIOSSHWorkspaceLaunch, onClose: @escaping (Bool) -> Void) {
-        self.launch = launch
-        _isShowingRemoteSessions = State(initialValue: launch.sessionSelection != nil)
-        _isShowingConfiguration = State(initialValue: BridgeIOSSHProfileStore.shared.list().isEmpty)
-        _model = StateObject(wrappedValue: BridgeIOSSHWorkspaceModel(launch: launch, onClose: onClose))
+    init(model: BridgeIOSSHWorkspaceModel) {
+        self.model = model
+        _isShowingRemoteSessions = State(initialValue: model.selectedSessionSelection != nil)
+        _isShowingConfiguration = State(initialValue: model.profiles.isEmpty)
     }
 
     var body: some View {
@@ -1043,6 +1282,28 @@ private struct BridgeIOSSHWorkspaceView: View {
         }
         .preferredColorScheme(BridgeNativeThemePlugin.preferredColorScheme)
         .onAppear { model.startIfNeeded() }
+        .alert("删除私钥？", isPresented: Binding(
+            get: { keyToDelete != nil },
+            set: { if !$0 { keyToDelete = nil } }
+        ), presenting: keyToDelete) { key in
+            Button("删除私钥", role: .destructive) { model.deleteKey(key) }
+            Button("取消", role: .cancel) {}
+        } message: { key in
+            let count = model.profiles.filter { $0.keyId == key.id }.count
+            Text("从本机删除“\(key.label)”后无法恢复。引用它的 \(count) 台主机需要重新选择登录方式。")
+        }
+        .alert("删除主机？", isPresented: Binding(
+            get: { profileToDelete != nil },
+            set: { if !$0 { profileToDelete = nil } }
+        ), presenting: profileToDelete) { profile in
+            Button("删除主机", role: .destructive) {
+                model.deleteProfile(profile)
+                if model.profiles.isEmpty { isShowingConfiguration = true }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { profile in
+            Text("仅删除“\(profile.label)”的连接配置。已保存的私钥和远程服务器数据不受影响。")
+        }
         .alert(model.pendingHostKeyChanged ? "SSH 主机密钥已变化" : "确认 SSH 主机", isPresented: Binding(
             get: { model.pendingHostKey != nil },
             set: { if !$0 && model.pendingHostKey != nil { model.decideHostKey(false) } }
@@ -1071,7 +1332,12 @@ private struct BridgeIOSSHWorkspaceView: View {
             allowsMultipleSelection: true
         ) { result in
             guard case .success(let urls) = result else { return }
-            model.importComposerAttachments(from: urls)
+            model.importComposerAttachments(from: urls, target: attachmentTarget)
+        }
+        .sheet(isPresented: $model.showingTmux) {
+            BridgeIOSSHTmuxPicker(sessions: model.tmuxSessions, current: model.tmuxClient?.target,
+                                  busy: model.tmuxBusy, uncertain: model.tmuxUncertain, notice: model.tmuxNotice,
+                                  refresh: model.refreshTmux, select: model.switchTmux)
         }
         .sheet(isPresented: $isShowingFiles) {
             BridgeIOSSHFilesView(model: model)
@@ -1115,7 +1381,7 @@ private struct BridgeIOSSHWorkspaceView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let session = model.session {
-                BridgeIOSSHTerminalRepresentable(session: session)
+                BridgeIOSSHTerminalViewport(terminal: session.activePTY.terminal, history: model.history)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -1132,28 +1398,55 @@ private struct BridgeIOSSHWorkspaceView: View {
                     .font(.system(size: 18, weight: .semibold))
                     .frame(width: 34, height: 34)
             }
-            Text("\(model.username)@\(model.host)")
-                .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 4)
+            Button { model.openTmux() } label: {
+                HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(model.tmuxUncertain ? "核对 tmux 会话" : model.currentTmux?.name ?? "tmux")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("\(model.username)@\(model.host)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.74))
+                    }
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    Image(systemName: "chevron.down").font(.caption)
+                }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("切换 tmux 会话，\(model.currentTmux?.name ?? "SSH Shell")")
+            .disabled(model.state != .connected || model.composerState == .sending)
+            Spacer(minLength: 0)
             if model.boundContext != nil {
                 Text(apiBindingLabel)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(apiBindingColor)
+                    .lineLimit(1)
             }
-            if model.selectedRemoteSession != nil {
-                Button("文件") {
+            if model.tmuxClient != nil {
+                Button { model.history.show() } label: {
+                    Image(systemName: "clock.arrow.circlepath").frame(width: 32, height: 36)
+                }
+                .accessibilityLabel("查看 tmux 历史")
+                .disabled(model.tmuxUncertain || model.tmuxBusy)
+            }
+            if model.sessionRoot?.isEmpty == false {
+                Button {
                     model.loadSessionFiles()
                     isShowingFiles = true
+                } label: {
+                    Image(systemName: "folder").frame(width: 32, height: 36)
                 }
-                .font(.system(size: 12, weight: .semibold))
+                .accessibilityLabel("会话文件")
             }
             Text(stateLabel)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(stateColor)
-            Button("关闭") { model.onClose(false) }
-                .font(.system(size: 13, weight: .semibold))
+            Button { model.onClose(false) } label: {
+                Text("关闭").font(.system(size: 13, weight: .semibold))
+                    .frame(minWidth: 32, minHeight: 36).contentShape(Rectangle())
+            }
+            .fixedSize()
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 12)
@@ -1184,6 +1477,18 @@ private struct BridgeIOSSHWorkspaceView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background(.red.opacity(0.72))
+            }
+            if let notice = model.tmuxNotice, !model.showingTmux {
+                HStack {
+                    Text(notice).font(.footnote).foregroundStyle(.yellow)
+                    Spacer()
+                    if model.tmuxUncertain {
+                        Button("核对") { model.openTmux() }
+                    } else {
+                        Button { model.tmuxNotice = nil } label: { Image(systemName: "xmark.circle") }
+                            .accessibilityLabel("关闭提示")
+                    }
+                }.padding(.horizontal, 12)
             }
             composerView
         }
@@ -1224,18 +1529,24 @@ private struct BridgeIOSSHWorkspaceView: View {
                         .padding(.top, 8)
                         .allowsHitTesting(false)
                 }
-                BridgeIOSSHComposerTextView(text: $model.composerText, height: $composerHeight,
+                BridgeIOSSHComposerTextView(text: Binding(
+                    get: { model.composerText },
+                    set: { model.composerText = $0; model.composerEdited() }
+                ), height: $composerHeight,
                                             textColor: isLightComposer ? .black : .white,
-                                            editable: model.state == .connected && model.composerState != .sending)
+                                            editable: model.inputEnabled)
                     .frame(height: composerHeight)
             }
             HStack(spacing: 3) {
-                Button { isImportingComposerAttachment = true } label: {
+                Button {
+                    attachmentTarget = model.attachmentTarget
+                    isImportingComposerAttachment = true
+                } label: {
                     Image(systemName: "plus").font(.system(size: 18, weight: .medium))
                         .frame(width: 36, height: 36).contentShape(Rectangle())
                 }
                 .accessibilityLabel("添加附件")
-                .disabled(model.state != .connected || model.composerState == .sending)
+                .disabled(!model.inputEnabled)
                 Button { isShowingTerminalKeys.toggle() } label: {
                     Image(systemName: isShowingTerminalKeys ? "keyboard.chevron.compact.down" : "keyboard")
                         .font(.system(size: 16)).frame(width: 36, height: 36).contentShape(Rectangle())
@@ -1288,7 +1599,6 @@ private struct BridgeIOSSHWorkspaceView: View {
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(composerBorder, lineWidth: 1))
         .padding(.horizontal, 8)
         .padding(.bottom, 4)
-        .onChange(of: model.composerText) { _ in model.composerEdited() }
     }
 
     private func terminalKey(_ title: String, bytes: [UInt8]) -> some View {
@@ -1296,12 +1606,12 @@ private struct BridgeIOSSHWorkspaceView: View {
             Text(title).font(.system(size: 12, weight: .medium))
                 .frame(minWidth: 34, minHeight: 36).contentShape(Rectangle())
         }
-        .disabled(model.state != .connected || model.composerState == .sending)
+        .disabled(!model.inputEnabled)
         .accessibilityLabel("发送终端按键 \(title)")
     }
 
     private var composerSendDisabled: Bool {
-        model.state != .connected || model.composerState == .sending ||
+        !model.inputEnabled ||
             (model.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.composerAttachments.isEmpty)
     }
     private var isLightComposer: Bool { colorScheme == .light }
@@ -1311,6 +1621,10 @@ private struct BridgeIOSSHWorkspaceView: View {
     private var composerPlaceholder: SwiftUI.Color { isLightComposer ? SwiftUI.Color(red: 0.41, green: 0.45, blue: 0.42) : SwiftUI.Color(red: 0.47, green: 0.52, blue: 0.58) }
 
     private var setupView: some View {
+        ScrollViewReader { proxy in setupContent(proxy) }
+    }
+
+    private func setupContent(_ proxy: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .top) {
@@ -1347,11 +1661,15 @@ private struct BridgeIOSSHWorkspaceView: View {
                                         Image(systemName: "server.rack")
                                             .foregroundStyle(Color.accentColor)
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(profile.label)
+                                            Text(verbatim: "\(profile.username)@\(profile.host)")
                                                 .font(.system(size: 15, weight: .semibold))
                                                 .lineLimit(1)
-                                            Text("\(profile.username)@\(profile.host):\(profile.port)")
-                                                .font(.system(size: 12, design: .monospaced))
+                                                .minimumScaleFactor(0.85)
+                                                .truncationMode(.middle)
+                                            let login = profile.keyId.isEmpty ? "密码登录" :
+                                                model.keys.first(where: { $0.id == profile.keyId })?.label ?? "关联的私钥不可用"
+                                            Text(verbatim: "端口 \(profile.port) · \(login)")
+                                                .font(.system(size: 12))
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         }
@@ -1369,13 +1687,25 @@ private struct BridgeIOSSHWorkspaceView: View {
                                 Button {
                                     model.select(profile)
                                     isShowingConfiguration = true
+                                    DispatchQueue.main.async { proxy.scrollTo("ssh-editor", anchor: .top) }
                                 } label: {
                                     Image(systemName: "pencil")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .frame(width: 32, height: 32)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .frame(width: 44, height: 44)
+                                        .background(Color.accentColor.opacity(0.10), in: Circle())
                                 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(.borderless)
                                 .accessibilityLabel("编辑 \(profile.label)")
+
+                                Button(role: .destructive) {
+                                    profileToDelete = profile
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .frame(width: 44, height: 44)
+                                        .background(Color.red.opacity(0.09), in: Circle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("删除主机 \(profile.label)")
                             }
                             .padding(12)
                             .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1384,6 +1714,7 @@ private struct BridgeIOSSHWorkspaceView: View {
                         Button {
                             model.prepareNewProfile()
                             isShowingConfiguration = true
+                            DispatchQueue.main.async { proxy.scrollTo("ssh-editor", anchor: .top) }
                         } label: {
                             Label("添加另一台主机", systemImage: "plus")
                                 .font(.system(size: 13, weight: .semibold))
@@ -1394,6 +1725,10 @@ private struct BridgeIOSSHWorkspaceView: View {
                     Text("还没有保存的主机，请先配置一台 SSH 主机。")
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
+                }
+
+                if let message = model.profileSelectionMessage {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
 
                 DisclosureGroup(isExpanded: $isShowingConfiguration) {
@@ -1420,7 +1755,7 @@ private struct BridgeIOSSHWorkspaceView: View {
 
                         HStack(spacing: 12) {
                             Button { model.saveProfile() } label: {
-                                Label("保存主机", systemImage: "bookmark")
+                                Label(model.selectedProfileId == nil ? "保存主机" : "保存修改", systemImage: "bookmark")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
@@ -1435,11 +1770,12 @@ private struct BridgeIOSSHWorkspaceView: View {
                     }
                     .padding(.top, 12)
                 } label: {
-                    Label("连接设置", systemImage: "slider.horizontal.3")
+                    Label(model.selectedProfileId == nil ? "添加主机" : "编辑主机", systemImage: "slider.horizontal.3")
                         .font(.system(size: 15, weight: .semibold))
                 }
                 .padding(14)
                 .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .id("ssh-editor")
 
                 if model.bridgeServerOrigin != nil {
                     DisclosureGroup("绑定 Bridge Session（可选）", isExpanded: $isShowingRemoteSessions) {
@@ -1522,12 +1858,13 @@ private struct BridgeIOSSHWorkspaceView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .buttonStyle(.borderless)
                         Button(role: .destructive) {
-                            model.deleteKey(key)
+                            keyToDelete = key
                         } label: {
                             Image(systemName: "trash")
-                                .frame(width: 30, height: 30)
+                                .frame(width: 32, height: 32)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("删除私钥 \(key.label)")
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1829,75 +2166,6 @@ private struct BridgeIOSSHComposerTextView: UIViewRepresentable {
     }
 }
 
-private struct BridgeIOSSHTerminalRepresentable: UIViewRepresentable {
-    let session: BridgeIOSSHSession
-
-    func makeUIView(context: Context) -> BridgeIOSSHTerminalView {
-        let view = BridgeIOSSHTerminalView(frame: .zero)
-        view.session = session
-        session.attach(terminal: view)
-        return view
-    }
-
-    func updateUIView(_ view: BridgeIOSSHTerminalView, context: Context) {
-        view.session = session
-        session.attach(terminal: view)
-    }
-
-    static func dismantleUIView(_ view: BridgeIOSSHTerminalView, coordinator: ()) {
-        view.session?.detach(terminal: view)
-    }
-}
-
-private final class BridgeIOSSHTerminalView: TerminalView, TerminalViewDelegate {
-    weak var session: BridgeIOSSHSession?
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        terminalDelegate = self
-        nativeBackgroundColor = .black
-        backgroundColor = .black
-        isOpaque = true
-        contentInsetAdjustmentBehavior = .never
-        font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        session?.resize(cols: newCols, rows: newRows)
-    }
-
-    func setTerminalTitle(source: TerminalView, title: String) {}
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    func scrolled(source: TerminalView, position: Double) {}
-    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
-
-    func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        session?.send(Data(data))
-    }
-
-    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        guard let url = URL(string: link) else { return }
-        UIApplication.shared.open(url)
-    }
-
-    func bell(source: TerminalView) {}
-
-    func clipboardCopy(source: TerminalView, content: Data) {
-        UIPasteboard.general.setValue(content, forPasteboardType: "public.utf8-plain-text")
-    }
-
-    func clipboardRead(source: TerminalView) -> Data? {
-        UIPasteboard.general.string?.data(using: .utf8)
-    }
-
-    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
-}
-
 enum BridgeIOSSHSessionState {
     case connecting
     case connected
@@ -1989,68 +2257,7 @@ private final class BridgeIOSSHErrorHandler: ChannelInboundHandler {
     }
 }
 
-private final class BridgeIOSSHShellChannelHandler: ChannelInboundHandler {
-    typealias InboundIn = SSHChannelData
-    private let connectionID: String
-    private weak var terminal: BridgeIOSSHTerminalView?
-    private let term: String
-    private let initialWindowSize: (cols: Int, rows: Int)
-
-    init(connectionID: String, terminal: BridgeIOSSHTerminalView?, term: String, initialWindowSize: (cols: Int, rows: Int)) {
-        self.connectionID = connectionID
-        self.terminal = terminal
-        self.term = term
-        self.initialWindowSize = initialWindowSize
-    }
-
-    func handlerAdded(context: ChannelHandlerContext) {
-        BridgeIOSSHLog.debug("[\(connectionID)] shell handler added")
-        context.channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).whenFailure { error in
-            BridgeIOSSHLog.error(
-                "[\(self.connectionID)] failed to set allowRemoteHalfClosure \(bridgeIOSSHErrorDetails(error))"
-            )
-            context.fireErrorCaught(error)
-        }
-    }
-
-    func channelActive(context: ChannelHandlerContext) {
-        BridgeIOSSHLog.info(
-            "[\(connectionID)] shell channel active; requesting PTY term=\(term) cols=\(initialWindowSize.cols) rows=\(initialWindowSize.rows)"
-        )
-        context.triggerUserOutboundEvent(SSHChannelRequestEvent.PseudoTerminalRequest(
-            wantReply: false, term: term, terminalCharacterWidth: initialWindowSize.cols,
-            terminalRowHeight: initialWindowSize.rows, terminalPixelWidth: 0,
-            terminalPixelHeight: 0, terminalModes: SSHTerminalModes([:])), promise: nil)
-        context.triggerUserOutboundEvent(SSHChannelRequestEvent.EnvironmentRequest(
-            wantReply: false, name: "LANG", value: "en_US.UTF-8"), promise: nil)
-        context.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(wantReply: false), promise: nil)
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let payload = unwrapInboundIn(data)
-        guard case .byteBuffer(var buffer) = payload.data,
-              let bytes = buffer.readBytes(length: buffer.readableBytes), !bytes.isEmpty else { return }
-        let terminal = terminal
-        DispatchQueue.main.async {
-            terminal?.feed(byteArray: bytes[...])
-        }
-    }
-
-    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-        if let status = event as? SSHChannelRequestEvent.ExitStatus {
-            BridgeIOSSHLog.info("[\(connectionID)] remote shell exit status=\(status.exitStatus)")
-            let terminal = terminal
-            DispatchQueue.main.async { terminal?.feed(text: "\n[SSH] Session exited with status \(status.exitStatus)\n") }
-        } else if let signal = event as? SSHChannelRequestEvent.ExitSignal {
-            BridgeIOSSHLog.info("[\(connectionID)] remote shell exit signal=\(signal.signalName)")
-            let terminal = terminal
-            DispatchQueue.main.async { terminal?.feed(text: "\n[SSH] Session closed: \(signal.signalName)\n") }
-        } else {
-            context.fireUserInboundEventTriggered(event)
-        }
-    }
-}
-
+@MainActor
 final class BridgeIOSSHSession {
     private let connectionID = String(UUID().uuidString.prefix(8))
     private let host: String
@@ -2060,12 +2267,13 @@ final class BridgeIOSSHSession {
     private let startupCommand: String
     private let onState: (BridgeIOSSHSessionState) -> Void
     private let onHostKey: (String, Bool, @escaping (Bool) -> Void) -> Void
-    private weak var terminal: BridgeIOSSHTerminalView?
+    let shell = BridgeIOSSHPTY()
+    private(set) var managedPTY: BridgeIOSSHPTY?
+    var activePTY: BridgeIOSSHPTY { managedPTY ?? shell }
+    var onTmuxExit: (() -> Void)?
     private var group: MultiThreadedEventLoopGroup?
     private var channel: Channel?
-    private var sessionChannel: Channel?
-    private var inputQueue: BridgeIOSSHInputQueue?
-    private var sshHandler: NIOSSHHandler?
+    private var sshHandler: NIOLoopBound<NIOSSHHandler>?
     private var phase = "created"
 
     init(host: String, port: Int, username: String, authentication: BridgeIOSSHAuthentication, startupCommand: String,
@@ -2083,53 +2291,34 @@ final class BridgeIOSSHSession {
         )
     }
 
-    fileprivate func attach(terminal: BridgeIOSSHTerminalView) {
-        self.terminal = terminal
-        if case .connected = currentState { sendInitialResize() }
-    }
-
-    fileprivate func detach(terminal: BridgeIOSSHTerminalView) {
-        if self.terminal === terminal { self.terminal = nil }
-    }
-
     func connect() {
         phase = "starting"
         BridgeIOSSHLog.info("[\(connectionID)] connect started")
         onState(.connecting)
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         self.group = group
-        let userAuthDelegate: NIOSSHClientUserAuthenticationDelegate
-        switch authentication {
-        case .password(let password):
-            userAuthDelegate = SimplePasswordDelegate(username: username, password: password)
-        case .privateKey(let key):
-            userAuthDelegate = BridgeIOSSHPrivateKeyAuthDelegate(username: username, key: key)
-        }
-        BridgeIOSSHLog.debug("[\(connectionID)] authentication delegate prepared")
-        let serverAuthDelegate = BridgeIOSSHHostKeyDelegate(
-            connectionID: connectionID, host: host, port: port, onUnknownHostKey: onHostKey
-        )
+        let (username, authentication) = (self.username, self.authentication)
+        let (host, port, onHostKey) = (self.host, self.port, self.onHostKey)
+        let connectionID = self.connectionID
         let bootstrap = ClientBootstrap(group: group)
             .channelInitializer { [weak self] channel in
                 channel.eventLoop.makeCompletedFuture {
-                    self?.phase = "installing-ssh-handler"
-                    if let self {
-                        BridgeIOSSHLog.debug("[\(self.connectionID)] TCP channel initializer running")
+                    let userAuthDelegate: NIOSSHClientUserAuthenticationDelegate
+                    switch authentication {
+                    case .password(let password):
+                        userAuthDelegate = SimplePasswordDelegate(username: username, password: password)
+                    case .privateKey(let key):
+                        userAuthDelegate = BridgeIOSSHPrivateKeyAuthDelegate(username: username, key: key)
                     }
+                    let serverAuthDelegate = BridgeIOSSHHostKeyDelegate(connectionID: connectionID, host: host, port: port, onUnknownHostKey: onHostKey)
                     let ssh = NIOSSHHandler(
                         role: .client(.init(userAuthDelegate: userAuthDelegate, serverAuthDelegate: serverAuthDelegate)),
-                        allocator: channel.allocator,
-                        inboundChildChannelInitializer: nil
-                    )
+                        allocator: channel.allocator, inboundChildChannelInitializer: nil)
                     try channel.pipeline.syncOperations.addHandler(ssh)
-                    if let self {
-                        BridgeIOSSHLog.debug("[\(self.connectionID)] NIOSSH handler installed")
-                    }
                     try channel.pipeline.syncOperations.addHandler(BridgeIOSSHErrorHandler(
-                        connectionID: self?.connectionID ?? "unknown",
-                        stage: "transport",
+                        connectionID: connectionID, stage: "transport",
                         onError: { [weak self] error in
-                        self?.failed(error)
+                            DispatchQueue.main.async { self?.failed(error) }
                         }
                     ))
                 }
@@ -2137,99 +2326,144 @@ final class BridgeIOSSHSession {
             .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
             .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
         phase = "tcp-connect"
-        BridgeIOSSHLog.debug(
-            "[\(connectionID)] starting TCP connect hostHash=\(bridgeIOSSHLogHash(host)) port=\(port)"
-        )
-        bootstrap.connect(host: host, port: port).whenComplete { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure(let error):
-                self.phase = "tcp-connect-failed"
-                BridgeIOSSHLog.error("[\(self.connectionID)] TCP connect failed \(bridgeIOSSHErrorDetails(error))")
-                self.failed(error)
-            case .success(let channel):
-                self.phase = "tcp-connected"
-                BridgeIOSSHLog.info("[\(self.connectionID)] TCP connect succeeded; channel active=\(channel.isActive)")
-                self.channel = channel
-                self.createSessionChannel(on: channel)
+        BridgeIOSSHLog.debug("[\(connectionID)] starting TCP connect hostHash=\(bridgeIOSSHLogHash(host)) port=\(port)")
+        bootstrap.connect(host: host, port: port).flatMapThrowing { channel in
+            let handler = try channel.pipeline.syncOperations.handler(type: NIOSSHHandler.self)
+            return (channel, NIOLoopBound(handler, eventLoop: channel.eventLoop))
+        }.whenComplete { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.group != nil else {
+                    if case .success(let (channel, _)) = result { channel.close(promise: nil) }
+                    return
+                }
+                switch result {
+                case .failure(let error):
+                    self.failed(error)
+                case .success(let (channel, ssh)):
+                    self.channel = channel
+                    self.sshHandler = ssh
+                    self.phase = "creating-session-channel"
+                    BridgeIOSSHLog.info("[\(connectionID)] TCP connect succeeded; NIOSSH handler ready")
+                    self.shell.onReady = { [weak self] in self?.shellReady() }
+                    self.shell.onExit = { [weak self] in self?.failed(BridgeIOSSHTmuxError.disconnected) }
+                    do { try self.open(self.shell) } catch { self.failed(error) }
+                }
             }
         }
     }
 
-    /// Accessed on the UI thread, where SwiftTerm processes terminal output.
-    var bracketedPasteEnabled: Bool { terminal?.getTerminal().bracketedPasteMode ?? false }
-    var applicationCursorEnabled: Bool { terminal?.getTerminal().applicationCursor ?? false }
-
-    func send(_ data: Data) {
-        enqueueTerminalInput(data, composerCompletion: nil)
+    private func shellReady() {
+        phase = "connected"
+        BridgeIOSSHLog.info("[\(connectionID)] SSH session channel connected; PTY ready")
+        onState(.connected)
+        if !startupCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self, self.group != nil else { return }
+                BridgeIOSSHLog.debug("[\(self.connectionID)] sending startup command bytes=\(self.startupCommand.utf8.count)")
+                self.shell.send(Data((self.startupCommand + "\r").utf8))
+            }
+        }
     }
+
+    private func open(_ pty: BridgeIOSSHPTY) throws {
+        guard let channel, let sshHandler else { throw BridgeIOSSHTmuxError.disconnected }
+        let command = try BridgeIOSSHTmuxCommand.ptyCommand(nonce: pty.nonce, target: pty.target)
+        let terminal = pty.terminal.getTerminal()
+        let size = (max(terminal.cols, 1), max(terminal.rows, 1))
+        let isShell = pty.target == nil
+        let onError: @Sendable (Error) -> Void = { [weak pty] _ in
+            DispatchQueue.main.async { pty?.close() }
+        }
+        let connectionID = self.connectionID
+        let loop = channel.eventLoop
+        let promise = loop.makePromise(of: Channel.self)
+        loop.execute {
+            sshHandler.value.createChannel(promise, channelType: .session) { child, type in
+                guard type == .session else { return loop.makeFailedFuture(BridgeIOSSHSessionError.invalidChannelType) }
+                return child.eventLoop.makeCompletedFuture {
+                    try child.pipeline.syncOperations.addHandler(BridgeIOSSHShellChannelHandler(
+                        pty: pty, command: command, size: size, isShell: isShell))
+                    try child.pipeline.syncOperations.addHandler(BridgeIOSSHErrorHandler(
+                        connectionID: connectionID, stage: "session-channel",
+                        onError: onError
+                    ))
+                }
+            }
+        }
+        promise.futureResult.whenFailure { [weak pty] error in
+            BridgeIOSSHLog.error("[\(connectionID)] session channel failed \(bridgeIOSSHErrorDetails(error))")
+            DispatchQueue.main.async { pty?.close() }
+        }
+    }
+
+    func execute(_ command: String, limit: Int = 512 * 1024) async throws -> Data {
+        try Task.checkCancellation()
+        guard let channel, let sshHandler else { throw BridgeIOSSHTmuxError.disconnected }
+        return try await BridgeIOSSHExec.run(command, limit: limit, on: channel, ssh: sshHandler)
+    }
+
+    func snapshot() async throws -> BridgeIOSSHTmuxSnapshot {
+        try await BridgeIOSSHTmuxCommand.parse(execute(BridgeIOSSHTmuxCommand.list))
+    }
+
+    /// A dedicated PTY avoids typing a shell command into a running program. Only
+    /// expose it after tmux reports this exact SSH tty attached to the requested ID.
+    func attachTmux(_ target: BridgeIOSSHTmuxID) async throws -> BridgeIOSSHTmuxSnapshot {
+        guard managedPTY == nil else { throw BridgeIOSSHTmuxError.changed }
+        let pty = BridgeIOSSHPTY(frame: shell.terminal.bounds, target: target)
+        defer { if managedPTY !== pty { pty.close() } }
+        try open(pty)
+        for _ in 0..<80 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            guard !pty.exited, channel != nil else { throw BridgeIOSSHTmuxError.failed }
+            if pty.tty != nil { break }
+        }
+        guard let tty = pty.tty else { throw BridgeIOSSHTmuxError.timeout }
+        for attempt in 0..<5 {
+            try await Task.sleep(nanoseconds: UInt64(60 + 70 * attempt) * 1_000_000)
+            let snapshot = try await snapshot()
+            try Task.checkCancellation()
+            guard channel != nil, !pty.exited else { throw BridgeIOSSHTmuxError.failed }
+            if snapshot.client(on: tty)?.target == target {
+                managedPTY = pty
+                pty.onExit = { [weak self] in
+                    guard let self else { return }
+                    self.managedPTY = nil
+                    self.onTmuxExit?()
+                }
+                return snapshot
+            }
+        }
+        throw BridgeIOSSHTmuxError.uncertain
+    }
+
+    func releaseTmuxPTY() {
+        managedPTY?.onExit = nil
+        managedPTY?.close()
+        managedPTY = nil
+    }
+
+    var bracketedPasteEnabled: Bool { activePTY.terminal.getTerminal().bracketedPasteMode }
+    var applicationCursorEnabled: Bool { activePTY.terminal.getTerminal().applicationCursor }
+
+    func send(_ data: Data) { activePTY.send(data) }
 
     func sendComposer(_ data: Data, completion: @escaping (BridgeIOSSHInputResult) -> Void) {
-        enqueueTerminalInput(data, composerCompletion: completion)
-    }
-
-    private func enqueueTerminalInput(_ data: Data, composerCompletion: ((BridgeIOSSHInputResult) -> Void)?) {
-        guard let sessionChannel else {
-            BridgeIOSSHLog.error("[\(connectionID)] send ignored: no session channel bytes=\(data.count) phase=\(phase)")
-            composerCompletion?(.notSent)
-            return
-        }
-        sessionChannel.eventLoop.execute { [weak self] in
-            guard let self else { composerCompletion?(.notSent); return }
-            if self.inputQueue == nil {
-                self.inputQueue = BridgeIOSSHInputQueue(
-                    active: { sessionChannel.isActive },
-                    write: { data, done in
-                        var buffer = sessionChannel.allocator.buffer(capacity: data.count)
-                        buffer.writeBytes(data)
-                        sessionChannel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(buffer)))
-                            .whenComplete { result in
-                                switch result {
-                                case .success: done(true)
-                                case .failure: done(false)
-                                }
-                            }
-                    },
-                    schedule: { action in
-                        let scheduled = sessionChannel.eventLoop.scheduleTask(in: .milliseconds(180), action)
-                        // Closing the event loop can cancel the delay after paste was
-                        // written. Resolve that as unknown instead of leaving the
-                        // Composer permanently in its sending state.
-                        scheduled.futureResult.whenFailure { _ in action() }
-                    }
-                )
-            }
-            if let composerCompletion { self.inputQueue?.enqueueComposer(data, completion: composerCompletion) }
-            else { self.inputQueue?.enqueueRaw(data) }
-        }
-    }
-
-    func resize(cols: Int, rows: Int) {
-        guard cols > 0, rows > 0, let sessionChannel else {
-            BridgeIOSSHLog.debug("[\(connectionID)] resize ignored cols=\(cols) rows=\(rows) hasSessionChannel=\(sessionChannel != nil)")
-            return
-        }
-        BridgeIOSSHLog.debug("[\(connectionID)] resizing PTY cols=\(cols) rows=\(rows)")
-        sessionChannel.eventLoop.execute {
-            sessionChannel.triggerUserOutboundEvent(SSHChannelRequestEvent.WindowChangeRequest(
-                terminalCharacterWidth: cols, terminalRowHeight: rows,
-                terminalPixelWidth: 0, terminalPixelHeight: 0), promise: nil)
-        }
+        activePTY.send(data, completion: completion)
     }
 
     func disconnect() {
-        let channel = self.channel
-        let group = self.group
-        BridgeIOSSHLog.info(
-            "[\(connectionID)] disconnect requested phase=\(phase) hasTCPChannel=\(channel != nil) hasSessionChannel=\(sessionChannel != nil)"
-        )
+        guard let group else { return }
+        BridgeIOSSHLog.info("[\(connectionID)] disconnect requested phase=\(phase) hasTCPChannel=\(channel != nil)")
         phase = "disconnecting"
-        self.channel = nil
-        self.sessionChannel = nil
-        self.sshHandler = nil
         self.group = nil
+        shell.onExit = nil
+        shell.close()
+        releaseTmuxPTY()
         channel?.close(promise: nil)
-        if let group { group.shutdownGracefully { _ in } }
+        channel = nil
+        sshHandler = nil
+        group.shutdownGracefully { _ in }
     }
 
     fileprivate func openSFTPClient() -> EventLoopFuture<SFTPClient>? {
@@ -2238,91 +2472,17 @@ final class BridgeIOSSHSession {
             return nil
         }
         BridgeIOSSHLog.debug("[\(connectionID)] opening SFTP channel")
-        return SFTPClient.openChannel(with: sshHandler, on: channel)
-    }
-
-    private var currentState: BridgeIOSSHSessionState { sessionChannel == nil ? .connecting : .connected }
-
-    private func createSessionChannel(on channel: Channel) {
-        phase = "waiting-for-ssh-handler"
-        BridgeIOSSHLog.debug("[\(connectionID)] waiting for NIOSSH handler")
-        channel.pipeline.handler(type: NIOSSHHandler.self).whenComplete { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure(let error):
-                self.phase = "ssh-handler-failed"
-                BridgeIOSSHLog.error("[\(self.connectionID)] NIOSSH handler lookup failed \(bridgeIOSSHErrorDetails(error))")
-                self.failed(error)
-            case .success(let sshHandler):
-                self.phase = "creating-session-channel"
-                BridgeIOSSHLog.debug("[\(self.connectionID)] NIOSSH handler ready; creating session channel")
-                self.sshHandler = sshHandler
-                let promise = channel.eventLoop.makePromise(of: Channel.self)
-                sshHandler.createChannel(promise, channelType: .session) { [weak self] child, type in
-                    guard let self, type == .session else {
-                        BridgeIOSSHLog.error("[\(self?.connectionID ?? "unknown")] session channel creation returned unexpected channel type")
-                        return channel.eventLoop.makeFailedFuture(BridgeIOSSHSessionError.invalidChannelType)
-                    }
-                    BridgeIOSSHLog.debug("[\(self.connectionID)] configuring session channel pipeline")
-                    let terminal = self.terminal
-                    let size = terminal?.getTerminal()
-                    return child.eventLoop.makeCompletedFuture {
-                        try child.pipeline.syncOperations.addHandler(BridgeIOSSHShellChannelHandler(
-                            connectionID: self.connectionID, terminal: terminal, term: "xterm-256color",
-                            initialWindowSize: (cols: max(size?.cols ?? 80, 1), rows: max(size?.rows ?? 24, 1))))
-                        try child.pipeline.syncOperations.addHandler(BridgeIOSSHErrorHandler(
-                            connectionID: self.connectionID,
-                            stage: "session-channel",
-                            onError: { [weak self] error in
-                            self?.failed(error)
-                            }
-                        ))
-                    }
-                }
-                promise.futureResult.whenComplete { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .failure(let error):
-                        self.phase = "session-channel-failed"
-                        BridgeIOSSHLog.error("[\(self.connectionID)] session channel failed \(bridgeIOSSHErrorDetails(error))")
-                        self.failed(error)
-                    case .success(let child):
-                        self.phase = "connected"
-                        BridgeIOSSHLog.info("[\(self.connectionID)] SSH session channel connected active=\(child.isActive)")
-                        self.sessionChannel = child
-                        self.onState(.connected)
-                        self.sendInitialResize()
-                        if !self.startupCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                                guard let self else { return }
-                                BridgeIOSSHLog.debug("[\(self.connectionID)] sending startup command bytes=\(self.startupCommand.utf8.count)")
-                                self.send(Data((self.startupCommand + "\r").utf8))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func sendInitialResize() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let size = self.terminal?.getTerminal() else { return }
-            self.resize(cols: size.cols, rows: size.rows)
+        return channel.eventLoop.flatSubmit {
+            SFTPClient.openChannel(with: sshHandler.value, on: channel)
         }
     }
 
     private func failed(_ error: Error) {
-        let failurePhase = phase
-        BridgeIOSSHLog.error(
-            "[\(connectionID)] session failed phase=\(failurePhase) tcpActive=\(channel?.isActive ?? false) sessionActive=\(sessionChannel?.isActive ?? false) \(bridgeIOSSHErrorDetails(error))"
-        )
+        guard group != nil else { return }
+        BridgeIOSSHLog.error("[\(connectionID)] session failed phase=\(phase) tcpActive=\(channel?.isActive ?? false) \(bridgeIOSSHErrorDetails(error))")
         phase = "failed"
         onState(.failed)
-        let terminal = terminal
-        DispatchQueue.main.async {
-            terminal?.feed(text: "\n[SSH] 连接已关闭：\(Self.safeError(error))\n")
-        }
+        activePTY.terminal.feed(text: "\n[SSH] 连接已关闭：\(Self.safeError(error))\n")
         disconnect()
     }
 

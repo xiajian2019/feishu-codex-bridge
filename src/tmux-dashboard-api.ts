@@ -2,7 +2,7 @@ import { constants, createReadStream, createWriteStream, existsSync } from "node
 import { chmod, copyFile, link, lstat, mkdir, realpath, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Transform, type Duplex } from "node:stream";
@@ -10,6 +10,15 @@ import { pipeline } from "node:stream/promises";
 import { DownloadUploadError, DownloadUploadsService } from "./download-uploads.js";
 import { ComposerTransferError, ComposerTransferStore } from "./composer-transfer.js";
 import { ComposerAssetStore, type ComposerAssetContext } from "./composer-assets.js";
+import { CodexProcessError, CodexProcessManager } from "./codex-processes.js";
+import {
+  localPaneReader, PaneReadError, readSessionChat, readTerminalPreview, verifySessionBinding, type PaneReader, type SessionHistoryReader,
+} from "./tmux-conversation.js";
+import {
+  ensureLiveAuthorization, localLiveSession, pastedPromptMatches, readLiveSession, verifyLiveAction,
+  type LiveRequest, type LiveSessionSource,
+} from "./tmux-live-session.js";
+import type { SessionChatAction } from "./session-chat-types.js";
 import { SshFallbackSnapshots } from "./ssh-session-fallback-snapshots.js";
 import {
   tmuxResurrectController,
@@ -33,6 +42,8 @@ import {
   type TmuxReviewTarget,
 } from "./tmux-review.js";
 import * as tmux from "./tmux-dashboard.js";
+import { describePreview, FilePreviewError, isPathInside, openPreviewFile } from "./tmux-file-preview.js";
+import { createRequirementTmux } from "./tmux-requirements.js";
 
 const API_PREFIX = "/tmux-dashboard/api";
 const MAX_SESSION_FILE_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -247,12 +258,16 @@ export interface TmuxDashboardApiOptions {
     expectedBaseSha: string;
   }) => Promise<StoredTask>;
   operations?: Pick<typeof tmux, "createSession" | "findSession" | "killSession" | "listSessions">
-    & Partial<Pick<typeof tmux, "getCurrentPanePath" | "inspectCodexHome" | "setCodexHomeForSession" | "capturePane" | "inspectReviewPane" | "pasteTextToPane" | "sendEnterToPane" | "updateSession">>;
+    & Partial<Pick<typeof tmux, "getActivePaneId" | "getCurrentPanePath" | "inspectCodexHome" | "setCodexHomeForSession" | "capturePane" | "capturePaneView" | "inspectReviewPane" | "pasteTextToPane" | "sendEnterToPane" | "updateSession">>;
   terminalRuntime?: Pick<ReturnType<typeof getBunRuntime>, "spawn">;
+  /** Fake tmux fixtures never probe the host's terminals or processes. */
+  paneReader?: PaneReader;
+  liveSession?: LiveSessionSource;
   /** Internal interval override for bounded connection-liveness tests. */
   heartbeatIntervalMs?: number;
   /** Injectable for tests; production discovers the local Codex homes. */
   discoverCodexHomes?: () => CodexHistoryHome[];
+  codexProcesses?: Pick<CodexProcessManager, "list" | "inspectMemory" | "terminate">;
   /** Absolute path or executable name used for the optional initial Session task. */
   codexWorktreeExecutable?: string;
   /** Injectable for tests; production delegates explicit Session snapshots to tmux-resurrect. */
@@ -324,9 +339,20 @@ export class TmuxDashboardApi {
   private readonly heartbeatIntervalMs: number;
   private readonly createTaskFromSession?: TmuxDashboardApiOptions["createTaskFromSession"];
   private readonly discoverCodexHomes: () => CodexHistoryHome[];
+  private readonly codexProcesses: Pick<CodexProcessManager, "list" | "inspectMemory" | "terminate">;
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly clients = new Set<WebSocket>();
+  private readonly paneReader?: PaneReader;
+  private readonly paneReads = new Set<AbortController>();
+  private readonly liveSession?: LiveSessionSource;
+  private readonly liveActions = new Set<string>();
   private readonly clientAuthorizationChecks = new Map<WebSocket, () => boolean>();
+  // Native file transfer and browser downloads need a GET URL. Keep the
+  // absolute path server-side and bind it to one device, session and version.
+  private readonly filePreviews = new Map<string, {
+    deviceId: string | null; sessionId: string; createdAt: number; root: string;
+    path: string; version: string; pdf: boolean; expiresAt: number;
+  }>();
   private readonly skillRefreshes = new Map<string, Promise<void>>();
   private readonly skillRefreshAttempts = new Map<string, number>();
   private codexHomeOptionsCache: { at: number; homes: CodexHistoryHome[] } | null = null;
@@ -359,11 +385,14 @@ export class TmuxDashboardApi {
     this.composerTransfers = new ComposerTransferStore({ db: this.db, directory: join(this.attachmentDirectory, "composer-transfers") });
     this.composerAssets = new ComposerAssetStore({ db: this.db, transferDirectory: join(this.attachmentDirectory, "composer-transfers"), attachmentDirectory: this.attachmentDirectory, storageName: attachmentStorageName });
     this.terminalRuntime = options.terminalRuntime;
+    this.paneReader = options.paneReader ?? (options.operations ? undefined : localPaneReader);
+    this.liveSession = options.liveSession ?? (options.operations || options.paneReader ? undefined : localLiveSession);
     this.heartbeatIntervalMs = Number.isSafeInteger(options.heartbeatIntervalMs) && (options.heartbeatIntervalMs ?? 0) >= 10
       ? options.heartbeatIntervalMs!
       : TERMINAL_HEARTBEAT_INTERVAL_MS;
     this.createTaskFromSession = options.createTaskFromSession;
     this.discoverCodexHomes = options.discoverCodexHomes ?? (() => discoverCodexHistoryHomes());
+    this.codexProcesses = options.codexProcesses ?? new CodexProcessManager();
     this.codexWorktreeExecutable = resolveCodexWorktreeExecutable(options.codexWorktreeExecutable);
     this.resurrect = options.resurrect ?? tmuxResurrectController;
     // Tests supplying fake tmux operations must not inspect the user's real
@@ -413,6 +442,28 @@ export class TmuxDashboardApi {
       // Once paste-buffer succeeds, leave the file for the shell wrapper. If
       // paste itself failed, no shell command can consume it.
       if (!commandBuffered) await unlink(taskFile).catch(() => undefined);
+    }
+  }
+
+  /** Internal adapter for scheduled text; normal HTTP and WebSocket authorization remain unchanged. */
+  public requirementTmux() {
+    return createRequirementTmux({ db: this.db, operations: this.operations, attachmentDirectories: this.attachmentDirectories });
+  }
+
+  /** Keep a shared-space attachment available independently of the source message. */
+  public async retainScheduledSharedAttachment(source: string, name: string, contentType: string, authorized: () => boolean): Promise<string> {
+    await this.ensureAttachmentStorage();
+    if (!authorized()) throw new Error("设备授权已失效。");
+    const destination = join(this.attachmentDirectory, attachmentStorageName(name, contentType));
+    try {
+      await copyFile(source, destination, constants.COPYFILE_EXCL);
+      await chmod(destination, 0o600);
+      if (!authorized()) throw new Error("设备授权已失效。");
+      return destination;
+    } catch (error) {
+      // COPYFILE_EXCL never owns a destination that was already present.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") await unlink(destination).catch(() => undefined);
+      throw error;
     }
   }
 
@@ -500,9 +551,37 @@ export class TmuxDashboardApi {
     deviceId: string | null = null,
     isAuthorized: () => boolean = () => true,
     isConnectionAuthorized: () => boolean = isAuthorized,
+    sessionHistory?: SessionHistoryReader,
   ): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
     const apiPath = url.pathname.slice(API_PREFIX.length);
+    const codexProcessAction = /^\/codex-processes\/(\d+)\/(memory|terminate)$/.exec(apiPath);
+    if (request.method === "GET" && apiPath === "/codex-processes") {
+      try {
+        const result = await this.codexProcesses.list();
+        if (!isAuthorized()) throw new CodexProcessError("设备授权已失效。", 401);
+        sendJson(response, 200, result);
+      } catch (error) { if (!response.destroyed) sendDashboardError(response, error); }
+      return;
+    }
+    if (request.method === "POST" && codexProcessAction) {
+      try {
+        const body = await readJsonBody(request);
+        const identity = typeof body.identity === "string" ? body.identity : "";
+        const pid = Number(codexProcessAction[1]);
+        if (!isAuthorized()) throw new CodexProcessError("设备授权已失效。", 401);
+        if (codexProcessAction[2] === "memory") {
+          const result = await this.codexProcesses.inspectMemory(pid, identity);
+          if (!isAuthorized()) throw new CodexProcessError("设备授权已失效。", 401);
+          sendJson(response, 200, result);
+        } else {
+          const result = await this.codexProcesses.terminate(pid, identity, isAuthorized);
+          this.logger?.info("Codex process termination requested", { pid, deviceId, status: result.status });
+          sendJson(response, 200, result);
+        }
+      } catch (error) { if (!response.destroyed) sendDashboardError(response, error); }
+      return;
+    }
     const transferCreateMatch = /^\/sessions\/([^/]+)\/composer-transfer$/.exec(apiPath);
     const transferTargetMatch = /^\/sessions\/([^/]+)\/composer-transfer\/([^/]+)$/.exec(apiPath);
     const transferItemMatch = /^\/sessions\/([^/]+)\/composer-transfer\/([^/]+)\/([^/]+)\/items\/([^/]+)$/.exec(apiPath);
@@ -724,6 +803,18 @@ export class TmuxDashboardApi {
         });
       } catch (error) {
         sendDashboardError(response, error);
+      }
+      return;
+    }
+    const previewMatch = /^\/sessions\/([^/]+)\/file-preview(?:\/([a-f0-9-]{36}))?$/.exec(apiPath);
+    if (previewMatch && (previewMatch[2] ? request.method === "GET" : request.method === "POST")) {
+      try {
+        const sessionId = decodeURIComponent(previewMatch[1]!);
+        await this.previewSessionFile(request, response, sessionId, deviceId, isConnectionAuthorized, previewMatch[2]);
+      } catch (error) {
+        if (response.headersSent) response.destroy();
+        else if (error instanceof URIError) sendJson(response, 400, { error: "Session 标识无效。" });
+        else sendSessionFileError(response, error);
       }
       return;
     }
@@ -1003,6 +1094,190 @@ export class TmuxDashboardApi {
       } catch (error) {
         sendDashboardError(response, error);
       }
+      return;
+    }
+    const liveView = /^\/sessions\/([^/]+)\/live$/.exec(apiPath);
+    if (liveView && (request.method === "GET" || request.method === "POST")) {
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      response.once("close", cancel);
+      try {
+        if (!this.liveSession || this.stopped) throw new PaneReadError(503, "实时对话不可用，请在 Tmux 中打开。");
+        const id = decodeURIComponent(liveView[1]);
+        const createdAt = expectedSessionCreatedAt(request);
+        if (!tmux.isSessionId(id) || !createdAt) throw new PaneReadError(400, "请指定会话和创建时间。");
+        if (this.paneReads.size >= 6) throw new PaneReadError(429, "正在读取其他窗格，请稍后重试。");
+        this.paneReads.add(controller);
+        const context: LiveRequest = { id, createdAt, source: this.liveSession, signal: controller.signal,
+          authorized: () => !this.stopped && isConnectionAuthorized() };
+        if (request.method === "POST") {
+          const key = id + ":" + createdAt;
+          if (this.liveActions.has(key)) throw new PaneReadError(409, "上一项操作正在发送，请稍后核对。");
+          this.liveActions.add(key);
+          try {
+            await this.handleLiveAction(request, response, deviceId, context, sessionHistory);
+          } finally { this.liveActions.delete(key); }
+        } else {
+          const view = url.searchParams.get("view");
+          const { frame } = await readLiveSession(context, view === "terminal", view === "status");
+          ensureLiveAuthorization(context);
+          if (url.searchParams.get("since") === frame.revision) {
+            response.setHeader("Cache-Control", "no-store");
+            sendEmpty(response, 204);
+          } else sendJson(response, 200, frame);
+        }
+      } catch (error) {
+        if (response.destroyed || response.writableEnded) return;
+        if (error instanceof PaneReadError) sendJson(response, error.status, { error: error.message });
+        else if (error instanceof DashboardBodyError || error instanceof DownloadUploadError) sendDashboardError(response, error);
+        else if (error instanceof URIError) sendJson(response, 400, { error: "无效的会话参数。" });
+        else sendJson(response, 503, { error: "无法连接当前窗格，请检查终端后再试。" });
+      } finally {
+        response.off("close", cancel);
+        this.paneReads.delete(controller);
+      }
+      return;
+    }
+    const bindingView = /^\/sessions\/([^/]+)\/conversation-binding$/.exec(apiPath);
+    if (request.method === "GET" && bindingView) {
+      if (!this.paneReader || this.stopped || !sessionHistory) {
+        sendJson(response, 503, { error: "当前无法核对对话绑定。" });
+        return;
+      }
+      if (this.paneReads.size >= 4) {
+        sendJson(response, 429, { error: "正在读取其他会话，请稍后刷新。" });
+        return;
+      }
+      const controller = new AbortController();
+      this.paneReads.add(controller);
+      const cancel = () => controller.abort();
+      response.once("close", cancel);
+      try {
+        const id = decodeURIComponent(bindingView[1]!);
+        const createdAt = expectedSessionCreatedAt(request);
+        if (!tmux.isSessionId(id) || !createdAt) throw new PaneReadError(400, "请指定会话和创建时间。");
+        await verifySessionBinding({ id, createdAt, source: this.paneReader, signal: controller.signal,
+          authorized: isConnectionAuthorized }, sessionHistory, url.searchParams.get("context") ?? "");
+        if (!controller.signal.aborted) sendJson(response, 200, { valid: true });
+      } catch (error) {
+        if (!response.destroyed) {
+          if (error instanceof PaneReadError) sendJson(response, error.status, { error: error.message });
+          else if (error instanceof URIError) sendJson(response, 400, { error: "会话参数无效。" });
+          else sendJson(response, 503, { error: "当前无法核对对话绑定。" });
+        }
+      } finally {
+        response.off("close", cancel);
+        this.paneReads.delete(controller);
+      }
+      return;
+    }
+    const paneView = /^\/sessions\/([^/]+)\/(conversation|terminal-preview)$/.exec(apiPath);
+    if (request.method === "GET" && paneView) {
+      const chat = paneView[2] === "conversation";
+      if (!this.paneReader || this.stopped || (chat && !sessionHistory?.openSessionReader)) {
+        sendJson(response, 503, { error: chat ? "此 Bridge 未启用 Codex 对话读取。" : "当前无法读取终端快照。" });
+        return;
+      }
+      if (this.paneReads.size >= 4) {
+        sendJson(response, 429, { error: "正在读取其他会话，请稍后刷新。" });
+        return;
+      }
+      const controller = new AbortController();
+      this.paneReads.add(controller);
+      const cancel = () => controller.abort();
+      response.once("close", cancel);
+      try {
+        const id = decodeURIComponent(paneView[1]!);
+        const createdAt = expectedSessionCreatedAt(request);
+        if (!tmux.isSessionId(id) || !createdAt) throw new PaneReadError(400, "请指定会话和创建时间。");
+        const context = { id, createdAt, source: this.paneReader, signal: controller.signal, authorized: isConnectionAuthorized };
+        const view = chat
+          ? await readSessionChat(context, sessionHistory!, url.searchParams)
+          : await readTerminalPreview(context);
+        if (!isConnectionAuthorized()) throw new PaneReadError(401, "设备授权已失效。");
+        if (!controller.signal.aborted) sendJson(response, 200, view);
+      } catch (error) {
+        if (!response.destroyed) {
+          if (error instanceof PaneReadError) sendJson(response, error.status, { error: error.message });
+          else if (error instanceof URIError || error instanceof DashboardBodyError) sendJson(response, 400, { error: "会话参数无效。" });
+          else sendJson(response, 503, { error: chat ? "Codex 对话暂不可用，请检查账号或刷新重试。" : "终端快照读取失败，请刷新重试。" });
+        }
+      } finally {
+        response.off("close", cancel);
+        this.paneReads.delete(controller);
+      }
+      return;
+    }
+    const recentOperations = /^\/sessions\/([^/]+)\/operation-summary$/.exec(apiPath);
+    if (request.method === "GET" && recentOperations) {
+      try {
+        const id = decodeURIComponent(recentOperations[1]!);
+        const createdAt = expectedSessionCreatedAt(request);
+        if (!tmux.isSessionId(id) || createdAt === undefined) throw new DashboardBodyError("请指定会话和创建时间。", 400);
+        if (!await this.isLiveComposerSession(id, createdAt)) throw new DashboardBodyError("Session 已结束或重建，请刷新后重试。", 409);
+        if (!isConnectionAuthorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+        // The general history page reconciles tmux with SQLite. This preview
+        // must never run that synchronization or mix generations of an ID.
+        const record = this.db.getLatestTmuxSession(id);
+        const page = record && record.tmux_created_at === createdAt && !record.ended_at && !record.suspended_at
+          ? this.db.listTmuxSessionActions({ tmuxSessionId: record.record_id, limit: 20 })
+          : { total: 0, items: [] };
+        sendJson(response, 200, {
+          total: page.total,
+          items: page.items.map(item => ({
+            id: item.action_id, at: item.created_at, type: item.action_type, status: item.status,
+            text: item.action_type === "task_submit" ? submissionPreview(item.content) : null,
+          })),
+        });
+      } catch (error) { sendDashboardError(response, error); }
+      return;
+    }
+    if (request.method === "GET" && apiPath === "/session-activity") {
+      try {
+        const live = await this.listLiveSessions();
+        if (!isConnectionAuthorized()) {
+          sendJson(response, 401, { error: "设备授权已失效。" });
+          return;
+        }
+        const key = (item: { id: string; createdAt: number }) => item.id + ":" + item.createdAt;
+        const latest = new Map(this.db.latestTmuxSubmissions().map(row => [key(row), row]));
+        const scheduled = new Map(this.db.workbench.requirements.sessionAttention().map(row => [key(row), row]));
+        const reviews = new Map(this.db.tmuxSessionReviews().map(row => [key(row), row]));
+        const sessions = live.map(session => {
+          const id = key(session);
+          const last = latest.get(id);
+          const pending = scheduled.get(id);
+          const review = reviews.get(id);
+          return {
+            id: session.id, createdAt: session.createdAt,
+            submission: last ? {
+              text: submissionPreview(last.content), at: last.submittedAt, status: last.status, scheduled: !!last.scheduled,
+            } : null,
+            scheduled: pending ? { failed: pending.failed, unconfirmed: pending.unconfirmed } : null,
+            review: review ? { taskGuid: review.taskGuid, runId: review.runId, decision: review.decision } : null,
+          };
+        });
+        sendJson(response, 200, { sessions });
+      } catch (error) { sendDashboardError(response, error); }
+      return;
+    }
+    if (request.method === "GET" && apiPath === "/recent-sessions") {
+      try {
+        const live = await this.listLiveSessions();
+        if (!isConnectionAuthorized()) {
+          sendJson(response, 401, { error: "设备授权已失效。" });
+          return;
+        }
+        const latest = new Map(this.db.latestTmuxSubmissions().map(row => [row.id + ":" + row.createdAt, row]));
+        const sessions = live.map(({ id, name, createdAt }) => {
+          const last = latest.get(id + ":" + createdAt);
+          return { id, name, createdAt, submission: last ? {
+            text: submissionPreview(last.content), at: last.submittedAt, status: last.status,
+          } : null };
+        }).sort((a, b) => (b.submission?.at ?? "").localeCompare(a.submission?.at ?? "")
+          || b.createdAt - a.createdAt || a.name.localeCompare(b.name));
+        sendJson(response, 200, { total: sessions.length, sessions: sessions.slice(0, 4) });
+      } catch (error) { sendDashboardError(response, error); }
       return;
     }
     if (request.method === "GET" && apiPath === "/sessions/suspended") {
@@ -1828,6 +2103,98 @@ export class TmuxDashboardApi {
     }
   }
 
+  /** The trial page only addresses the verified foreground CLI. Do not change
+   * the SSH Composer contract or attach a terminal to deliver a prompt. */
+  private async handleLiveAction(
+    request: IncomingMessage, response: ServerResponse, deviceId: string | null, context: LiveRequest,
+    history?: SessionHistoryReader,
+  ): Promise<void> {
+    const body = await readJsonBody(request).catch(() => { throw new PaneReadError(400, "无效的对话操作。"); });
+    const { target, controlId, idempotencyKey } = body;
+    const keys = { interrupt: "Escape", previous: "Up", next: "Down", confirm: "Enter", cancel: "Escape" } as const;
+    const action = body.action as SessionChatAction;
+    if (typeof target !== "string" || !/^[\w-]{43}$/.test(target) || typeof controlId !== "string"
+        || !/^[\w-]{43}$/.test(controlId) || typeof action !== "string" || (action !== "send" && !Object.hasOwn(keys, action))) {
+      throw new PaneReadError(400, "缺少当前对话或操作无效。");
+    }
+    const { source, id, createdAt } = context;
+    const historyContext = body.historyContext;
+    if (historyContext !== undefined && (typeof historyContext !== "string" || !/^[\w-]{43}$/.test(historyContext))) {
+      throw new PaneReadError(400, "对话绑定参数无效。");
+    }
+    const verifyBinding = async () => {
+      if (historyContext === undefined) return;
+      if (!this.paneReader || !history) throw new PaneReadError(503, "当前无法核对对话绑定，请刷新后重试。");
+      await verifySessionBinding({ ...context, source: this.paneReader }, history, historyContext as string);
+    };
+    if (action !== "send") {
+      const frame = await verifyLiveAction(context, target, controlId, action);
+      ensureLiveAuthorization(context);
+      await source.sendSessionKey(frame.paneId, keys[action]);
+      ensureLiveAuthorization(context);
+      sendJson(response, 200, { ok: true, status: "sent" });
+      return;
+    }
+
+    if (typeof idempotencyKey !== "string" || !/^[\w-]{12,100}$/.test(idempotencyKey)) {
+      throw new PaneReadError(400, "缺少消息标识。");
+    }
+    const session = await this.operations.findSession(id);
+    if (!session || session.id !== id || session.createdAt !== createdAt) throw new PaneReadError(409, "会话已结束或重建。");
+    const text = typeof body.text === "string"
+      ? body.text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "") : "";
+    const files = await this.composerAttachments(body.attachments, deviceId, request, id, createdAt);
+    const prompt = buildComposerPrompt(text, files);
+    if (!prompt || Buffer.byteLength(prompt, "utf8") > MAX_SUBMISSION_BYTES) throw new PaneReadError(400, "请输入消息或添加附件，消息内容需在 32 KiB 以内。");
+    const fingerprint = await submissionFingerprint(prompt, this.attachmentDirectories);
+    const { frame } = await readLiveSession(context);
+    if (frame.target !== target) throw new PaneReadError(409, "已切换窗格或进程，请重新打开对话。");
+    ensureLiveAuthorization(context);
+    const claim = this.db.beginTmuxComposerAction({
+      sessionRecordId: this.db.observeTmuxSession(session).record_id, deviceId,
+      idempotencyKey: "live:" + (deviceId ?? "local") + ":" + idempotencyKey,
+      content: prompt, submissionFingerprint: fingerprint,
+    });
+    if (claim.kind === "conflict") throw new PaneReadError(409, "此消息标识已用于其他内容。");
+    if (claim.kind === "existing") {
+      const ok = claim.status === "sent" || claim.status === "confirmed";
+      const resultUnknown = claim.status === "sending" || claim.status === "unconfirmed";
+      sendJson(response, resultUnknown ? 202 : ok ? 200 : 409, { ok, duplicate: true, actionId: claim.actionId,
+        status: claim.status, resultUnknown, error: claim.error });
+      return;
+    }
+    let attempted = false;
+    try {
+      if (frame.state !== "ready" || frame.controlId !== controlId) {
+        throw new PaneReadError(409, "当前输入框不可用或内容已变化，请检查终端。");
+      }
+      const pasted = /(?:^|\s)\$[^\s$]+$/u.test(prompt) ? prompt + " " : prompt;
+      await source.pasteTextToPane(frame.paneId, pasted, async () => {
+        await verifyBinding();
+        await verifyLiveAction(context, target, controlId, "send");
+        ensureLiveAuthorization(context);
+        attempted = true;
+      });
+      await new Promise<void>(resolve => setTimeout(resolve, TERMINAL_PASTE_SETTLE_MS));
+      await source.sendEnterToPane(frame.paneId, async () => {
+        await verifyBinding();
+        const current = await readLiveSession(context);
+        if (current.frame.target !== target || current.frame.state !== "draft" || !pastedPromptMatches(current.draft, pasted)) {
+          throw new PaneReadError(409, "粘贴后窗格或输入内容发生变化，没有发送回车。");
+        }
+        ensureLiveAuthorization(context);
+      });
+      this.db.finishTmuxSessionAction(claim.actionId, "sent");
+      if (!response.destroyed) sendJson(response, 200, { ok: true, status: "sent", actionId: claim.actionId });
+    } catch (error) {
+      const message = attempted ? "可能已写入终端，请先检查输入和对话，避免重复发送。"
+        : error instanceof PaneReadError ? error.message : "未能粘贴消息，请检查当前终端。";
+      this.db.finishTmuxSessionAction(claim.actionId, attempted ? "unconfirmed" : "failed", message);
+      if (!attempted) throw new PaneReadError(error instanceof PaneReadError ? error.status : 503, message);
+      if (!response.destroyed) sendJson(response, 202, { ok: false, resultUnknown: true, status: "unconfirmed", error: message });
+    }
+  }
+
   private async handleComposerRequest(
     request: IncomingMessage,
     response: ServerResponse,
@@ -2071,9 +2438,14 @@ export class TmuxDashboardApi {
     });
   }
 
+  public get hasIncompleteUploads(): boolean { return this.attachmentUploads.hasIncompleteUploads; }
+  public get hasActiveDevelopmentOperations(): boolean { return this.liveActions.size > 0; }
+
   public async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.filePreviews.clear();
+    for (const controller of this.paneReads) controller.abort();
     this.sessionListController?.abort(new Error("Tmux Dashboard stopped"));
     for (const client of this.clients) client.close(1001, "Server shutting down");
     this.clients.clear();
@@ -2402,6 +2774,70 @@ export class TmuxDashboardApi {
     return { ...item, content, imageAttachments };
   }
 
+  private async previewSessionFile(
+    request: IncomingMessage, response: ServerResponse, sessionId: string,
+    deviceId: string | null, authorized: () => boolean, ticket?: string,
+  ): Promise<void> {
+    if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+    const now = Date.now();
+    for (const [key, entry] of this.filePreviews) {
+      if (entry.expiresAt <= now) this.filePreviews.delete(key);
+      else break;
+    }
+    const saved = ticket ? this.filePreviews.get(ticket) : undefined;
+    if (ticket && (!saved || saved.sessionId !== sessionId || saved.deviceId !== deviceId)) {
+      throw new DashboardBodyError("文件链接已失效，请刷新预览。", 404);
+    }
+    const createdAt = saved?.createdAt ?? expectedSessionCreatedAt(request);
+    if (createdAt === undefined) throw new DashboardBodyError("缺少 Session 标识，请刷新后重试。", 409);
+    const body: Record<string, unknown> = saved ? {} : await readJsonBody(request).catch(() => {
+      throw new DashboardBodyError("文件预览请求无效。", 400);
+    });
+    const input = saved?.path ?? body.path;
+    const root = saved?.root ?? body.expectedRoot;
+    if (typeof input !== "string" || (root !== undefined && typeof root !== "string")) {
+      throw new DashboardBodyError("文件路径无效。", 400);
+    }
+    const context = await this.getSessionFileContext(sessionId, "", createdAt, root);
+    const file = await openPreviewFile(context.rootPath, input);
+    try {
+      if (saved) {
+        if (file.version !== saved.version) throw new DashboardBodyError("文件已变化，请刷新预览。", 409);
+        if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+        const encoded = encodeURIComponent(file.name).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+        response.setHeader("Cache-Control", "private, no-store");
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        response.setHeader("Referrer-Policy", "no-referrer");
+        const inline = saved.pdf && new URL(request.url!, "http://localhost").searchParams.get("inline") === "pdf";
+        if (inline) {
+          response.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+          response.setHeader("X-Frame-Options", "SAMEORIGIN");
+        }
+        response.setHeader("Content-Type", inline ? "application/pdf" : "application/octet-stream");
+        response.setHeader("Content-Disposition", (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded);
+        response.setHeader("Content-Length", String(file.size));
+        if (file.size === 0) response.end();
+        else await pipeline(file.handle.createReadStream({ end: file.size - 1, autoClose: false }), response);
+        return;
+      }
+      const description = await describePreview(file, body.imageOnly === true);
+      if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+      const id = randomUUID();
+      if (this.filePreviews.size >= 512) this.filePreviews.delete(this.filePreviews.keys().next().value!);
+      this.filePreviews.set(id, {
+        sessionId, deviceId, createdAt, root: context.rootPath, path: file.path,
+        version: file.version, pdf: description.type === "pdf", expiresAt: Date.now() + 15 * 60_000,
+      });
+      sendJson(response, 200, {
+        ...description, root: context.rootPath, name: file.name, path: file.path, relativePath: file.relativePath,
+        size: file.size, modifiedAt: file.modifiedAt,
+        downloadUrl: API_PREFIX + "/sessions/" + encodeURIComponent(sessionId) + "/file-preview/" + id,
+      });
+    } finally {
+      await file.handle.close();
+    }
+  }
+
   private async getSessionFileContext(
     sessionId: string, requestedPath: string, expectedCreatedAt?: number, expectedRoot?: string,
   ): Promise<SessionFileContext> {
@@ -2436,7 +2872,7 @@ export class TmuxDashboardApi {
   }
 
   private async listSessionFiles(sessionId: string, requestedPath: string, expectedCreatedAt?: number, expectedRoot?: string): Promise<{
-    session: { id: string; name: string };
+    session: { id: string; name: string; createdAt: number };
     root: string;
     path: string;
     entries: Array<{ name: string; type: "directory" | "file"; size: number; modifiedAt: number }>;
@@ -2461,7 +2897,7 @@ export class TmuxDashboardApi {
     entries.sort((left, right) => Number(right.type === "directory") - Number(left.type === "directory")
       || left.name.localeCompare(right.name));
     return {
-      session: { id: context.session.id, name: context.session.name },
+      session: { id: context.session.id, name: context.session.name, createdAt: context.session.createdAt },
       root: context.rootPath,
       path: context.path,
       entries,
@@ -3363,6 +3799,15 @@ function normalizeComposerContentType(value: unknown): string {
     ? raw : "application/octet-stream";
 }
 
+/** Composer appends attachment instructions and local paths. Keep both out of the overview. */
+function submissionPreview(content: string): string {
+  const text = content.split(/(?:请打开并查看我附上的图片|请读取我附上的文件)，再结合上面的文字处理：|<(?:image|file) name=/, 1)[0]!
+    .replace(/\s+/g, " ").trim();
+  if (!text) return content.trim() ? "提交了附件" : "暂无文字";
+  const chars = Array.from(text);
+  return chars.length > 140 ? chars.slice(0, 140).join("") + "…" : text;
+}
+
 function buildComposerPrompt(
   text: string,
   attachments: Array<{ name: string; contentType: string; path: string; isImage: boolean }>,
@@ -3401,7 +3846,7 @@ function attachmentStorageName(fileName: string, contentType: string): string {
 }
 
 function sendDashboardError(response: ServerResponse, error: unknown): void {
-  const status = error instanceof tmux.TmuxQueryTimeoutError || error instanceof TmuxResurrectUnavailableError ? 503 : error instanceof DownloadUploadError ? error.statusCode : error instanceof ComposerTransferError ? error.statusCode : error instanceof DashboardBodyError
+  const status = error instanceof tmux.TmuxQueryTimeoutError || error instanceof TmuxResurrectUnavailableError ? 503 : error instanceof CodexProcessError ? error.statusCode : error instanceof DownloadUploadError ? error.statusCode : error instanceof ComposerTransferError ? error.statusCode : error instanceof DashboardBodyError
     ? error.statusCode
     : error instanceof GitWorkspaceError
       ? error.statusCode
@@ -3448,12 +3893,6 @@ function normalizeSessionRelativePath(value: string): string {
     throw new DashboardBodyError("Parent directory traversal is not allowed.", 400);
   }
   return parts.filter((part) => part && part !== ".").join(sep);
-}
-
-function isPathInside(rootPath: string, candidatePath: string): boolean {
-  const relativePath = relative(rootPath, candidatePath);
-  return relativePath === ""
-    || (relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
 }
 
 function sanitizeSessionFileName(value: string): string {
@@ -3511,7 +3950,7 @@ function imageExtensionForContentType(contentType: string): string | null {
 }
 
 function sendSessionFileError(response: ServerResponse, error: unknown): void {
-  if (error instanceof DashboardBodyError) {
+  if (error instanceof DashboardBodyError || error instanceof FilePreviewError) {
     sendJson(response, error.statusCode, { error: error.message });
     return;
   }

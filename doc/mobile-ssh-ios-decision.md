@@ -1,8 +1,33 @@
 # 移动端 SSH：iOS 技术决策记录
 
-状态：原始 iOS 原生直接 SSH 决策记录。2026-11-07 已按本记录的后续路线接入第一阶段实现；当前仍未完成正式发布和真实设备验收。现有 Web tmux 工作台不受此状态影响。
+状态：iOS App 采用 SwiftTerm 和 SwiftNIO SSH 原生直连。当前版本已接入主机管理、tmux 切换与历史回看，真机验收和发布独立进行。操作入口见 [手机 App 指南](mobile-app.md#ios-原生-ssh-工作区)。
 
 记录日期：2026-10-30
+
+## 2026-12-27 主机管理与终端会话
+
+- 主机配置沿用原有 UserDefaults 记录。编辑和删除只按配置 ID 定位，地址相同的两条记录可以绑定不同密钥。删除主机不访问 Keychain，也不清除 Host Key。只有在私钥管理区单独确认删除私钥时，才解除各主机对它的引用。
+- 登录时通过一次性的 OSC 标记获取该 PTY 的设备名，随后启动用户的登录 Shell。服务器拒绝 exec 请求时尝试原有 Shell 请求。tmux 管理需要 SSH 服务允许同一连接上创建额外的 session 通道，并能执行目标机上的 tmux 命令。
+- 从普通 Shell 选择会话时，另开 PTY 运行 attach，保留原 Shell 的前台程序和本地历史。启动命令已经进入 tmux 时用原 PTY。只在确认终端设备、客户端 PID、tmux 服务端 PID、Session ID、创建时间和窗格后，才指定客户端切换或脱离。切换前等输入队列完成，切换后读取实际客户端状态。未确认时暂停输入并保留草稿。
+- 列表和历史来自当前 SSH 主机的默认 tmux 服务。已绑定的 Bridge Session 仍通过独立的 API 校验。切换后重查新目标，丢弃旧的目录响应。文本和本地附件按会话分别保留在本次工作区内。
+- SSH 的非交互命令可能没有 UTF-8 环境。列出客户端和校验客户端时均使用 `tmux -u`，避免制表符被转成下划线。读取历史前后都要核对客户端和窗格，目标发生变化就丢弃快照。
+- 普通终端使用 SwiftTerm 的本地回滚。tmux 备用屏幕按需读取当前窗格的 `capture-pane` 输出，在独立的只读终端显示文本和 SGR 颜色。上滑进入后继续上滑向前翻行，下拉或点时钟进入时保留 SwiftTerm 的原生滚动。滚动只作用于本次快照，返回实时即释放快照。半屏中，终端内的手势优先于关闭工作区。
+
+可从仓库根目录运行下面两组独立测试。测试使用临时偏好域和模拟输入队列，无需登录主机。
+
+~~~sh
+check_dir=$(mktemp -d)
+swiftc ios/App/App/BridgeIOSSHProfileStore.swift ios/App/App/BridgeIOSSHTmuxClient.swift tests/ios-ssh-workspace.test.swift -o "$check_dir/workspace" && "$check_dir/workspace"
+swiftc ios/App/App/BridgeIOSSHComposerSupport.swift tests/ios-ssh-composer.test.swift -o "$check_dir/composer" && "$check_dir/composer"
+~~~
+
+真机检查包括全屏和半屏手势、软键盘、持续输出、两台主机共享密钥、两个客户端共用会话，以及外部切换后发送前的目标核对。用独立测试主机和会话验证，不向实际任务窗格发送验收文字。
+
+回看历史时可用连续输出的行号核对位置。
+
+1. 让 SSH 非交互命令分别使用 `LC_ALL=C` 和 UTF-8 环境，在两个客户端连接同一测试会话。分别通过登录后自动连接和会话列表进入 tmux。
+2. 在全屏和半屏内连续上滑，确认首行行号逐次减小。停手后新输出不应改变位置。下滑到底或点「返回实时」，确认看到了新的行号，未发送草稿仍在。
+3. 下拉或点时钟进入时检查原生滚动。普通 Shell 的滚动和其他全屏程序的上滑都不应打开 tmux 历史。真正切换客户端或窗格后，用旧目标发起的读取必须失败。
 
 ## 2026-11-07/08 实施更新
 

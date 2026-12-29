@@ -231,7 +231,8 @@ describe("Phase one HTTP contracts", () => {
     const page = await fetch(`${url}/direct-tasks?task=${direct.bridge_task_id}`, { headers });
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('id="root"');
-    for (const path of [`/tasks/direct/${direct.bridge_task_id}`, "/tasks/aamp/aamp-only", "/system-management/projects"]) {
+    expect((await fetch(url + "/system-management/sessions")).status).toBe(401);
+    for (const path of [`/tasks/direct/${direct.bridge_task_id}`, "/tasks/aamp/aamp-only", "/system-management/projects", "/system-management/sessions"]) {
       expect((await fetch(`${url}${path}`, { headers })).status).toBe(200);
     }
     const list = await (await fetch(`${url}/api/direct/tasks?limit=1`, { headers })).json() as any;

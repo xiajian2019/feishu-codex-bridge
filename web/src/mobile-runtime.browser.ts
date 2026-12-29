@@ -94,6 +94,7 @@ export const forgetMobileCredential = appOnly;
 export const disconnectMobileConnection = appOnly;
 export const switchMobileConnection = async (): Promise<boolean> => false;
 export const downloadBridgeFile = appOnly;
+export const shareBridgeFileToApps = appOnly;
 export const shareBridgeFile = appOnly;
 export const shareMobileBlob = appOnly;
 export const openBridgeExternal = appOnly;
@@ -107,6 +108,7 @@ export const getMobileNotificationPermission = appOnly;
 export const sendMobileNotification = appOnly;
 export async function scanMobilePairingQr(_instructions?: string): Promise<never> { return appOnly(); }
 export const setMobileShakeEnabled = appOnly;
+export const applyPendingMobileWebUpdate = async (): Promise<void> => appOnly();
 export const supportsMobileApkUpdates = async (): Promise<boolean> => false;
 export const checkMobileApkUpdate = async (): Promise<never> => appOnly();
 export const installMobileApkUpdate = async (): Promise<never> => appOnly();

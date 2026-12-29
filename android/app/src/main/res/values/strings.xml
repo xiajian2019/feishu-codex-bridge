@@ -4,4 +4,5 @@
     <string name="title_activity_main">Bridge</string>
     <string name="package_name">dev.feishu.codex.bridge</string>
     <string name="custom_url_scheme">dev.feishu.codex.bridge</string>
+    <string name="rollback_web">回退 Web 资源包</string>
 </resources>

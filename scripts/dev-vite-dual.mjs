@@ -31,7 +31,8 @@ export async function createDualProxy({ targetPort, cert, key, port = 5173, host
     request.pipe(upstream);
   };
   const forwardUpgrade = (secure) => (request, socket, head) => {
-    const upstreamRequest = httpRequest({ hostname: "127.0.0.1", port: targetPort, path: request.url, method: request.method,
+    // A reused Bun HTTP connection can delay the Vite WebSocket upgrade until socket close.
+    const upstreamRequest = httpRequest({ agent: false, hostname: "127.0.0.1", port: targetPort, path: request.url, method: request.method,
       headers: clientHeaders(request, secure) });
     upstreamRequest.on("upgrade", (response, upstream, upstreamHead) => {
       const lines = [`HTTP/${response.httpVersion} ${response.statusCode} ${response.statusMessage}`];

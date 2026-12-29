@@ -80,7 +80,63 @@ public final class BridgeMotionPlugin: CAPPlugin, CAPBridgedPlugin {
 class BridgeViewController: CAPBridgeViewController {
     private var bridgeMotionPlugin: BridgeMotionPlugin?
 
+    private var webUpdateWatchdog: Timer?
+    private let webUpdates = BridgeWebUpdates.shared
+
+    override func instanceDescriptor() -> InstanceDescriptor {
+        let descriptor = InstanceDescriptor()
+        descriptor.appLocation = webUpdates.queue.sync { webUpdates.store.launch() }
+        return descriptor
+    }
+
+    func applyPendingWebUpdate() -> Bool {
+        guard let path = webUpdates.queue.sync(execute: { () -> String? in
+            guard (webUpdates.store.status()["pending"] as? Int ?? 0) > 0 else { return nil }
+            return webUpdates.store.launch().path
+        }) else { return false }
+        setServerBasePath(path: path)
+        armWebUpdateWatchdog()
+        return true
+    }
+
+    func offerWebRollback() {
+        let target = webUpdates.queue.sync { webUpdates.store.status()["rollbackTarget"] as? Int ?? 0 }
+        let message = target > 0 ? "回退到手机上保存的页面版本 \(target) 并重新打开页面？" : "当前已使用安装包内置页面。"
+        let alert = UIAlertController(title: "回退 Web 资源包", message: message, preferredStyle: .alert)
+        if target > 0 {
+            alert.addAction(UIAlertAction(title: "回退", style: .default) { [weak self] _ in
+                guard let self else { return }
+                do {
+                    try self.webUpdates.queue.sync { try self.webUpdates.store.requestRollback() }
+                    _ = self.applyPendingWebUpdate()
+                } catch {
+                    let notice = UIAlertController(title: "无法回退", message: error.localizedDescription, preferredStyle: .alert)
+                    notice.addAction(UIAlertAction(title: "关闭", style: .cancel))
+                    self.present(notice, animated: true)
+                }
+            })
+        }
+        alert.addAction(UIAlertAction(title: target > 0 ? "取消" : "关闭", style: .cancel))
+        var presenter: UIViewController = self
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(alert, animated: true)
+    }
+
+    private func armWebUpdateWatchdog() {
+        webUpdateWatchdog?.invalidate()
+        guard UIApplication.shared.applicationState == .active, webUpdates.queue.sync(execute: { webUpdates.store.onTrial }) else { return }
+        webUpdateWatchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+            guard let self, let fallback = self.webUpdates.queue.sync(execute: {
+                self.webUpdates.store.onTrial ? self.webUpdates.store.launch().path : nil
+            }) else { return }
+            self.setServerBasePath(path: fallback)
+        }
+    }
+
     override func capacitorDidLoad() {
+        bridge?.registerPluginInstance(BridgeReadOnlyWebView(name: "WebView"))
+        bridge?.registerPluginInstance(BridgeReadOnlyWebView(name: "CAPWebViewPlugin"))
+        bridge?.registerPluginInstance(BridgeWebUpdatePlugin())
         let motionPlugin = BridgeMotionPlugin()
         bridgeMotionPlugin = motionPlugin
         bridge?.registerPluginInstance(motionPlugin)
@@ -137,15 +193,18 @@ class BridgeViewController: CAPBridgeViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        armWebUpdateWatchdog()
         BridgeConnectBotSSHPlugin.deliverPendingAppIntent()
     }
 
     @objc private func appDidBecomeActive() {
+        armWebUpdateWatchdog()
         bridgeMotionPlugin?.setAppActive(true)
         BridgeConnectBotSSHPlugin.deliverPendingAppIntent()
     }
 
     @objc private func appWillResignActive() {
+        webUpdateWatchdog?.invalidate()
         bridgeMotionPlugin?.setAppActive(false)
     }
 

@@ -10,73 +10,13 @@ type LocalDemo = {
   category: string;
   description: string;
   steps: readonly string[];
-  /** Pinned demos are shown before the regular sort order. */
+  /** Pinned demos are shown first in the catalog. */
   pinned?: boolean;
-  sortOrder: number;
   openPath: string;
   healthPath: string;
   startPath: string;
   logsPath: string;
 };
-
-const LOCAL_DEMOS: LocalDemo[] = [
-  {
-    id: "food-photo",
-    title: "食物拍照识别",
-    category: "视觉识别 · FAST PATH",
-    description: "YOLOE/Core ML 在本机分割一桌菜，按区域裁剪并输出可视化结果。",
-    steps: ["上传图片", "识别分区", "检索确认"],
-    pinned: true,
-    sortOrder: 20,
-    openPath: "/api/local-demos/food-photo/?scene=multidish",
-    healthPath: "/api/local-demos/food-photo/api/multidish/health",
-    startPath: "/api/local-demos/food-photo/start",
-    logsPath: "/api/local-demos/food-photo/logs",
-  },
-  {
-    id: "openai-clip",
-    title: "OpenAI CLIP 食物检索",
-    category: "视觉检索 · CLIP",
-    description: "本地 OpenAI CLIP 编码图片，使用 SQLite-vec 检索食物文本向量并返回 Top-K 候选。",
-    steps: ["上传图片", "SQLite 向量", "Top-K 候选"],
-    sortOrder: 30,
-    openPath: "/api/local-demos/openai-clip/",
-    healthPath: "/api/local-demos/openai-clip/api/health",
-    startPath: "/api/local-demos/openai-clip/start",
-    logsPath: "/api/local-demos/openai-clip/logs",
-  },
-  {
-    id: "sqlite-vec-admin",
-    title: "SQLite-vec 索引管理",
-    category: "数据管理 · DATASET",
-    description: "通过 Datasette 浏览同一个 SQLite-vec 数据库、vec0 表和 SQL 查询；图片关联样本仍可从 CLIP Demo 查看。",
-    steps: ["SQLite 表", "vec0 SQL", "关联图片"],
-    sortOrder: 40,
-    openPath: "/api/local-demos/sqlite-vec-admin/",
-    healthPath: "/api/local-demos/sqlite-vec-admin/.json",
-    startPath: "/api/local-demos/sqlite-vec-admin/start",
-    logsPath: "/api/local-demos/sqlite-vec-admin/logs",
-  },
-  {
-    id: "food-semantic-search",
-    title: "食物实体与语义搜索",
-    category: "文本检索 · QWEN EMBEDDING",
-    description: "本地规则和 DeepSeek 可选解析，结合 Meilisearch 中文文本检索、千问 Embedding 与 SQLite-vec。",
-    steps: ["输入食物描述", "Meilisearch 文本召回", "主体校验与混合检索"],
-    pinned: true,
-    sortOrder: 10,
-    openPath: "/api/local-demos/food-semantic-search/",
-    healthPath: "/api/local-demos/food-semantic-search/api/health",
-    startPath: "/api/local-demos/food-semantic-search/start",
-    logsPath: "/api/local-demos/food-semantic-search/logs",
-  },
-];
-
-const ORDERED_LOCAL_DEMOS = [...LOCAL_DEMOS].sort((left, right) =>
-  Number(right.pinned === true) - Number(left.pinned === true)
-  || left.sortOrder - right.sortOrder
-  || left.id.localeCompare(right.id),
-);
 
 const STATUS_LABELS: Record<DemoState, string> = {
   checking: "检查中",
@@ -86,12 +26,26 @@ const STATUS_LABELS: Record<DemoState, string> = {
 };
 
 export function DemoCatalog(): ReactElement {
-  const [states, setStates] = useState<Record<string, DemoState>>(() =>
-    Object.fromEntries(ORDERED_LOCAL_DEMOS.map((demo) => [demo.id, "checking"])),
-  );
+  const [demos, setDemos] = useState<LocalDemo[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [states, setStates] = useState<Record<string, DemoState>>({});
   const [logs, setLogs] = useState<Record<string, string[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [copyStates, setCopyStates] = useState<Record<string, "idle" | "copied" | "failed">>({});
+
+  const loadDemoCatalog = useCallback(async (): Promise<void> => {
+    setCatalogLoading(true);
+    try {
+      const result = await getJson<{ demos: LocalDemo[] }>("/api/local-demos");
+      setDemos(result.demos);
+      setCatalogError(null);
+    } catch (failure) {
+      setCatalogError(failure instanceof Error ? failure.message : "无法加载 Demo 列表。");
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
 
   const loadLog = useCallback(async (demo: LocalDemo): Promise<{
     processRunning: boolean;
@@ -160,8 +114,8 @@ export function DemoCatalog(): ReactElement {
   }, [loadLog]);
 
   const checkAll = useCallback((): void => {
-    void Promise.all(ORDERED_LOCAL_DEMOS.map((demo) => checkDemo(demo)));
-  }, [checkDemo]);
+    void Promise.all(demos.map((demo) => checkDemo(demo)));
+  }, [checkDemo, demos]);
 
   const openDemoTab = useCallback((demo: LocalDemo, target?: Window | null): boolean => {
     if (isMobileApp()) {
@@ -225,23 +179,26 @@ export function DemoCatalog(): ReactElement {
     }
   }, [loadLog, openDemoTab]);
 
-  useEffect(() => { checkAll(); }, [checkAll]);
+  useEffect(() => { void loadDemoCatalog(); }, [loadDemoCatalog]);
+  useEffect(() => { if (demos.length > 0) checkAll(); }, [checkAll, demos]);
 
   return <main className="page-main demo-catalog-page">
     <header className="demo-catalog-header">
       <div className="demo-catalog-title-row">
         <h1>Demo</h1>
         <div className="demo-catalog-header-actions">
-          <span className="demo-catalog-count"><strong>{LOCAL_DEMOS.length}</strong> 个实验</span>
-          <button type="button" onClick={checkAll}><span aria-hidden="true">↻</span>刷新状态</button>
+          <span className="demo-catalog-count"><strong>{demos.length}</strong> 个实验</span>
+          <button type="button" onClick={() => void loadDemoCatalog()} disabled={catalogLoading}><span aria-hidden="true">↻</span>刷新列表</button>
         </div>
       </div>
       <p>本机视觉与模型实验，选择卡片即可开始体验。</p>
       {isMobileApp() ? <p>Demo 在系统浏览器打开，本次授权仅用于所选 Demo。</p> : null}
     </header>
 
+    {catalogError ? <p className="demo-catalog-load-error" role="alert">Demo 列表加载失败：{catalogError}</p> : null}
     <section className="demo-catalog-grid" aria-label="Demo 列表">
-      {ORDERED_LOCAL_DEMOS.map((demo) => {
+      {catalogLoading && demos.length === 0 ? <p className="demo-catalog-loading" role="status">正在加载 Demo 列表…</p> : null}
+      {demos.map((demo) => {
         const state = states[demo.id] ?? "checking";
         const copyState = copyStates[demo.id] ?? "idle";
         const copyLabel = copyState === "copied" ? "日志已复制" : copyState === "failed" ? "复制日志失败" : "复制启动日志";

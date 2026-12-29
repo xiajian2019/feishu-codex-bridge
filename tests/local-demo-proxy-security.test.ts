@@ -10,12 +10,22 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function fixture(strict = false) {
+async function fixture(strict = false, preservePrefix = false) {
   const forwarded: Array<{ method: string | undefined; path: string | undefined; origin: string | undefined; body: string }> = [];
+  const files = new Map<string, { type: string; content: string }>();
   const upstream = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk.toString();
     forwarded.push({ method: request.method, path: request.url, origin: request.headers.origin, body });
+    const file = files.get(request.url ?? "");
+    if (file) {
+      response.setHeader("Content-Type", file.type);
+      response.setHeader("Content-Length", Buffer.byteLength(file.content));
+      response.setHeader("ETag", '"upstream"');
+      response.setHeader("Accept-Ranges", "bytes");
+      response.end(file.content);
+      return;
+    }
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify({ ok: true }));
   });
@@ -34,27 +44,77 @@ async function fixture(strict = false) {
   cleanups.push(() => bridge.stop());
   // Keep real routing, auth and proxy logic; redirect only the immutable Demo
   // target's network port to this fixture instead of contacting a real Demo.
-  type DemoTarget = { id: string; prefix: string; hostname: string; port: number; workingDirectory: string; startScript: string; startArgs: readonly string[] };
+  type DemoTarget = {
+    id: string;
+    prefix: string;
+    hostname: string;
+    port: number;
+    workingDirectory: string;
+    startScript: string;
+    startArgs: readonly string[];
+    preservePrefix?: boolean;
+  };
   const proxy = bridge as unknown as {
     proxyLocalDemo(request: IncomingMessage, response: ServerResponse, url: URL, target: DemoTarget): Promise<void>;
   };
   const forward = proxy.proxyLocalDemo.bind(bridge);
-  proxy.proxyLocalDemo = (request, response, url, target) => forward(request, response, url, { ...target, port: address.port });
+  proxy.proxyLocalDemo = (request, response, url, target) => forward(request, response, url, {
+    ...target,
+    port: address.port,
+    preservePrefix: preservePrefix || target.preservePrefix,
+  });
   const url = await bridge.start();
-  return { url, forwarded, auth, path: "/api/local-demos/food-photo/fixture" };
+  return { url, forwarded, files, auth, path: "/api/local-demos/food-photo/fixture" };
 }
 
 it("opens a Demo in a clean browser using a scoped cookie without granting Bridge management access", async () => {
   const f = await fixture(true);
+  const anonymousCatalog = await fetch(f.url + "/api/local-demos");
+  expect(anonymousCatalog.status).toBe(401);
+  await anonymousCatalog.text();
   const code = f.auth.startPairing().code;
   const pairing = await fetch(f.url + "/api/auth/mobile/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
   const { token } = await pairing.json() as { token: string };
   const bearer = { Authorization: "Bearer " + token };
+  const catalog = await fetch(f.url + "/api/local-demos", { headers: bearer });
+  expect(catalog.status).toBe(200);
+  expect(catalog.headers.get("cache-control")).toBe("no-store");
+  const { demos } = await catalog.json() as { demos: Array<Record<string, unknown>> };
+  expect(demos.some((demo) => demo.id === "food-photo")).toBe(true);
+  const lab = "/api/local-demos/food-photo-flywheel";
+  expect(demos.find((demo) => demo.id === "food-photo-flywheel")).toMatchObject({
+    title: "食量实验室",
+    openPath: lab + "/",
+    healthPath: lab + "/api/health",
+    startPath: lab + "/start",
+    logsPath: lab + "/logs",
+  });
+  expect(demos.some((demo) => demo.id === "foodex-admin")).toBe(false);
+  expect(demos.every((demo) => !("workingDirectory" in demo) && !("startArgs" in demo) && !("startEnv" in demo))).toBe(true);
+  const browserCode = f.auth.startPairing().code;
+  const browserPairing = await fetch(f.url + "/api/auth/pairing/claim", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: browserCode }),
+  });
+  expect(browserPairing.status).toBe(200);
+  const browserCookie = browserPairing.headers.get("set-cookie")!.split(";", 1)[0]!;
+  const browserCatalog = await fetch(f.url + "/api/local-demos", { headers: { Cookie: browserCookie } });
+  expect(browserCatalog.status).toBe(200);
+  await browserCatalog.text();
   const { actionToken } = await (await fetch(f.url + "/api/session", { headers: bearer })).json() as { actionToken: string };
   const headers = { ...bearer, "X-Bridge-Action-Token": actionToken, "Content-Type": "application/json" };
   const ticketPath = "/api/local-demos/food-photo/browser-ticket";
   expect((await fetch(f.url + ticketPath, { method: "POST", headers: bearer, body: "{}" })).status).toBe(403);
-  for (const path of ["/api/tasks", "https://evil.fixture/", "/api/local-demos/food-photo/logs", "/api/local-demos/food-photo/../openai-clip/"]) {
+  for (const path of [
+    "/api/tasks",
+    "https://evil.fixture/",
+    lab + "/",
+    "/api/local-demos/food-photo/start",
+    "/api/local-demos/food-photo/logs",
+    "/api/local-demos/food-photo/browser-open",
+    "/api/local-demos/food-photo/browser-ticket",
+    "/api/local-demos/food-photo/../openai-clip/",
+    "/api/local-demos/food-photo/%2e%2e/openai-clip/",
+  ]) {
     const rejected = await fetch(f.url + ticketPath, { method: "POST", headers, body: JSON.stringify({ path }) });
     expect(rejected.status).toBe(400); await rejected.text();
   }
@@ -69,10 +129,21 @@ it("opens a Demo in a clean browser using a scoped cookie without granting Bridg
   expect(cookieHeader).toContain("Path=/api/local-demos/food-photo/");
   expect(cookieHeader).toContain("HttpOnly");
   const cookie = { Cookie: cookieHeader.split(";", 1)[0]! };
+  const deepIssued = await fetch(f.url + ticketPath, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ path: "/api/local-demos/food-photo/admin/system-settings?tab=canal" }),
+  });
+  expect(deepIssued.status).toBe(200);
+  const deepUrl = (await deepIssued.json() as { url: string }).url;
+  const deepExchanged = await fetch(f.url + deepUrl, { redirect: "manual" });
+  expect(deepExchanged.status).toBe(303);
+  expect(deepExchanged.headers.get("location")).toBe("/api/local-demos/food-photo/admin/system-settings?tab=canal");
+  await deepExchanged.text();
   expect((await fetch(f.url + url, { redirect: "manual" })).status).toBe(401);
   const demo = await fetch(f.url + f.path, { headers: cookie });
   expect(demo.status).toBe(200); await demo.text();
-  for (const path of ["/api/session", "/api/local-demos/openai-clip/", "/api/local-demos/food-photo/logs"]) {
+  for (const path of ["/api/session", "/api/local-demos", "/api/local-demos/openai-clip/", "/api/local-demos/food-photo/logs", lab + "/api/health"]) {
     const response = await fetch(f.url + path, { headers: cookie });
     expect(response.status).toBe(401); await response.text();
   }
@@ -80,8 +151,46 @@ it("opens a Demo in a clean browser using a scoped cookie without granting Bridg
   expect(crossOrigin.status).toBe(403); await crossOrigin.text();
   const written = await fetch(f.url + f.path, { method: "POST", headers: { ...cookie, Origin: f.url }, body: "demo input" });
   expect(written.status).toBe(200); await written.text();
+  const labTicket = await fetch(f.url + lab + "/browser-ticket", {
+    method: "POST", headers, body: JSON.stringify({ path: lab + "/" }),
+  });
+  expect(labTicket.status).toBe(200);
+  const labGrant = await fetch(f.url + (await labTicket.json() as { url: string }).url, { redirect: "manual" });
+  expect(labGrant.headers.get("location")).toBe(lab + "/");
+  const labCookie = { Cookie: labGrant.headers.get("set-cookie")!.split(";", 1)[0]! };
+  expect((await fetch(f.url + lab + "/api/health", { headers: labCookie })).status).toBe(200);
+  expect((await fetch(f.url + f.path, { headers: labCookie })).status).toBe(401);
   f.auth.revokeAll();
+  expect((await fetch(f.url + lab + "/api/health", { headers: labCookie })).status).toBe(401);
   expect((await fetch(f.url + f.path, { headers: cookie })).status).toBe(401);
+});
+
+it("keeps the food lab's assets, sample images and API calls inside its own Demo path", async () => {
+  const f = await fixture();
+  const prefix = "/api/local-demos/food-photo-flywheel";
+  const html = '<title>食量实验室</title><script src="/static/app.js"></script>';
+  const js = `import './ui.js'; fetch('/api/'+path); const image='/api/samples/'+id; const plate='<img src="/static/plate.svg">';`;
+  f.files.set("/", { type: "text/html; charset=utf-8", content: html });
+  f.files.set("/static/ui.js?v=1", { type: "text/javascript; charset=utf-8", content: js });
+  const page = await fetch(f.url + prefix + "/");
+  const rendered = await page.text();
+  expect(rendered).toBe(html.replace("/static/", prefix + "/static/"));
+  expect(page.headers.get("etag")).toBeNull();
+  expect(page.headers.get("accept-ranges")).toBeNull();
+  expect(Number(page.headers.get("content-length"))).toBe(Buffer.byteLength(rendered));
+  const script = await fetch(f.url + prefix + "/static/ui.js?v=1");
+  expect(await script.text()).toBe(js.replaceAll("/api/", prefix + "/api/").replace("/static/", prefix + "/static/"));
+
+  const json = JSON.stringify({ route: "/api/samples", text: "/static/plate.svg" });
+  f.files.set("/api/logs", { type: "application/json", content: json });
+  const logs = await fetch(f.url + prefix + "/api/logs");
+  expect(await logs.text()).toBe(json);
+  expect(logs.headers.get("etag")).toBe('"upstream"');
+  const health = await fetch(f.url + prefix + "/api/health");
+  expect(await health.json()).toEqual({ ok: true });
+  const other = await fetch(f.url + "/api/local-demos/food-photo/");
+  expect(await other.text()).toBe(html);
+  expect(f.forwarded.map((req) => req.path)).toEqual(["/", "/static/ui.js?v=1", "/api/logs", "/api/health", "/"]);
 });
 
 describe("local Demo proxy origin protection", () => {
@@ -133,5 +242,13 @@ describe("local Demo proxy origin protection", () => {
     expect(response.status).toBe(200);
     await response.text();
     expect(f.forwarded).toEqual([{ method: "GET", path: "/fixture", origin: undefined, body: "" }]);
+  });
+
+  it("preserves the public demo prefix for base-mounted applications", async () => {
+    const f = await fixture(false, true);
+    const response = await fetch(f.url + f.path);
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(f.forwarded).toEqual([{ method: "GET", path: f.path, origin: undefined, body: "" }]);
   });
 });

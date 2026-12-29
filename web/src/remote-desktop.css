@@ -1,5 +1,6 @@
-.remote-desktop-page { width: min(1440px, 100%); margin: 0 auto; padding: 14px 20px 20px; }
+.remote-desktop-page { padding: 14px var(--page-gutter) 20px; }
 .remote-desktop-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.remote-desktop-header > button { flex-shrink: 0; }
 .remote-desktop-header h1 { font-size: 22px; }
 .remote-desktop-header p { margin: 2px 0 0; color: var(--muted); }
 .remote-desktop-stage { position: relative; width: 100%; height: min(calc(100dvh - 310px), 850px); min-height: 260px; overflow: hidden; background: #111820; border: 1px solid var(--line); border-radius: 10px; }
@@ -33,7 +34,7 @@
 .remote-desktop-player.is-landscape-fallback .remote-desktop-control-groups { grid-template-columns: minmax(0, 1.35fr) minmax(360px, 1fr); align-items: start; }
 .remote-desktop-player.is-landscape-fallback .remote-desktop-player-controls.is-fullscreen .remote-desktop-controls { max-height: min(58%, 230px); }
 .remote-desktop-control-groups { display: grid; gap: 8px; }
-.remote-desktop-control-group { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.remote-desktop-control-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
 .remote-desktop-group-heading { display: flex; align-items: baseline; gap: 7px; color: var(--ink); font-size: 12px; font-weight: 800; }
 .remote-desktop-group-heading small { color: var(--muted); font-size: 10px; font-weight: 500; }
 .remote-desktop-control-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
@@ -46,7 +47,7 @@
 .remote-desktop-display .remote-desktop-icon { flex: 0 0 18px; color: var(--muted); }
 .remote-desktop-display select { min-height: 36px; max-width: min(210px, 55vw); font-size: 16px; }
 .remote-desktop-zoom { gap: 4px; }
-.remote-desktop-zoom > span { min-width: 44px; color: var(--muted); text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+.remote-desktop-zoom > span:not(.remote-desktop-control-divider) { min-width: 44px; color: var(--muted); text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
 .remote-desktop-control-divider { width: 1px; height: 22px; margin: 0 2px; background: var(--line); }
 .remote-desktop-window-shortcut { color: var(--accent); }
 .remote-desktop-keys { gap: 5px; }

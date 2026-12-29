@@ -1,0 +1,73 @@
+body:has(.tmux-files-preview[open]) { overflow: hidden; }
+.tmux-files-search:has(.tmux-files-open-path) { padding-right: 3px; }
+:root .tmux-files-search .tmux-files-open-path {
+  flex-shrink: 0; min-height: 32px; padding: 0 9px; border: 0; border-radius: 6px;
+  color: var(--accent); background: var(--accent-soft); font-size: 12px;
+}
+.tmux-files-preview {
+  width: min(1000px, calc(100% - 32px)); height: min(900px, 90dvh); max-width: none; max-height: none;
+  margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 14px;
+  color: var(--ink); background: var(--card); box-shadow: 0 24px 80px #0006;
+}
+.tmux-files-preview::backdrop { background: #081111a8; backdrop-filter: blur(3px); }
+.tmux-preview-layout { display: flex; flex-direction: column; height: 100%; min-width: 0; }
+.tmux-preview-header, .tmux-preview-tools, .tmux-files-preview-actions, .tmux-preview-mode {
+  display: flex; align-items: center; gap: 5px; flex-shrink: 0;
+}
+.tmux-preview-header { padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.tmux-preview-title { display: grid; gap: 2px; flex: 1; min-width: 0; }
+.tmux-preview-title > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tmux-preview-title strong { font-size: 15px; }
+.tmux-preview-title small { color: var(--muted); font-size: 11px; direction: rtl; text-align: left; unicode-bidi: plaintext; }
+:root .tmux-preview-header button, :root .tmux-preview-header a, :root .tmux-preview-tools button {
+  display: inline-grid; place-items: center; min-width: 34px; height: 34px; min-height: 34px; padding: 0;
+  border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--card);
+  font-size: 17px; line-height: 1; touch-action: manipulation; text-decoration: none;
+}
+:root .tmux-files-preview-actions button:last-child { font-size: 20px; }
+.tmux-files-preview-actions svg, .tmux-preview-tools svg {
+  width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.tmux-preview-tools { padding: 5px 14px; gap: 4px; border-bottom: 1px solid var(--line); }
+.tmux-preview-tools span { flex: 1; min-width: 0; margin-left: 5px; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; }
+:root .tmux-files-preview .tmux-preview-tools button { min-width: 32px; height: 32px; min-height: 32px; padding: 0 8px; border: 0; color: var(--accent); font-size: 12px; }
+.tmux-preview-mode { gap: 0; padding: 2px; border-radius: 9px; background: var(--paper); box-shadow: inset 0 0 0 1px var(--line); }
+:root .tmux-files-preview .tmux-preview-mode button { color: var(--muted); background: transparent; }
+:root .tmux-preview-header :is(button, a):hover, :root .tmux-files-preview .tmux-preview-tools button:hover { background: var(--paper); color: var(--accent); }
+:root .tmux-files-preview .tmux-preview-mode button[aria-pressed="true"] { color: var(--accent); background: var(--card); box-shadow: 0 1px 4px #0002; }
+.tmux-files-preview-feedback { margin: 8px 12px; }
+.tmux-files-preview .tmux-code-editor, .tmux-preview-image, .tmux-files-markdown, .tmux-files-preview iframe {
+  min-width: 0; min-height: 0; flex: 1; height: auto; width: 100%; border: 0; overscroll-behavior: contain;
+}
+.tmux-preview-image { overflow: auto; background: var(--paper); }
+.tmux-preview-image img { display: block; margin: auto; max-width: none; }
+.tmux-preview-unavailable { margin: auto; padding: 20px; color: var(--muted); }
+.tmux-preview-pdf-hint { margin: 5px 14px; color: var(--muted); }
+.tmux-files-markdown.codex-assistant-markdown {
+  overflow: auto; padding: 24px max(22px, (100% - 800px) / 2) 60px; font-size: 16px; line-height: 1.75;
+  user-select: text; -webkit-user-select: text; outline-offset: -2px;
+}
+.tmux-files-markdown .codex-markdown-table-scroll { max-width: 100%; }
+.tmux-files-markdown img { max-width: 100%; }
+.tmux-files-markdown .contains-task-list { list-style: none; padding-left: 2px; }
+.tmux-files-markdown .task-list-item input { min-height: 0; margin-right: .4em; vertical-align: middle; }
+.tmux-files-markdown a { color: var(--accent); text-underline-offset: 3px; }
+.tmux-files-markdown.codex-assistant-markdown h1 { font-size: 1.55em; line-height: 1.35; }
+.tmux-files-markdown.codex-assistant-markdown h2 { margin-top: 1.25em; padding-bottom: .25em; border-bottom: 1px solid var(--line); font-size: 1.25em; }
+.tmux-files-markdown.codex-assistant-markdown pre { padding: 13px 16px; line-height: 1.5; }
+@media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) {
+  .tmux-files-preview {
+    width: 100%; height: 100dvh; border: 0; border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .tmux-preview-header { padding: 8px; }
+  .tmux-files-preview-actions, .tmux-preview-tools { gap: 2px; }
+  .tmux-preview-tools { padding: 4px 8px; }
+  :root .tmux-files-preview .tmux-preview-tools button { padding: 0 6px; }
+  .tmux-files-markdown.codex-assistant-markdown { padding: 16px 16px 50px; }
+  .tmux-files-preview .cm-search input { max-width: 46vw; font-size: 16px; }
+}
+@media (max-width: 375px) {
+  .tmux-preview-tools:has(.tmux-preview-mode) span { visibility: hidden; }
+}

@@ -160,7 +160,7 @@ function printHelp() {
   --archive-only                       只归档，不上传
   --upload-only                        使用已有 Archive 上传，不重新构建
   --skip-mobile-build                  不运行 mobile:build，使用已有 iOS 前端资源
-  --internal-only                      将构建限制为 TestFlight 内部测试
+  --internal-only                      限制为内部测试，有 API Key 时自动核对并关联内部群组
   --allow-provisioning-updates         允许 Xcode 更新 Apple 签名配置（默认）
   --no-provisioning-updates            只使用现有签名配置
   --authentication-key-path <path>     App Store Connect API 私钥 .p8 路径
@@ -171,7 +171,8 @@ function printHelp() {
   也可使用环境变量：
   APP_STORE_CONNECT_API_KEY_PATH
   APP_STORE_CONNECT_API_KEY_ID
-  APP_STORE_CONNECT_API_ISSUER_ID`);
+  APP_STORE_CONNECT_API_ISSUER_ID
+  FEISHU_CODEX_BRIDGE_IOS_TESTFLIGHT_BETA_GROUP_NAME  内部群组名称，默认“测试”`);
 }
 
 function command(file, args, options = {}) {
@@ -292,7 +293,7 @@ function exportArchive(options, archivePath, settings, authentication) {
     rmSync(temporary, { recursive: true, force: true });
   }
   console.log(`上传命令已完成，导出目录：${exportPath}`);
-  console.log("请在 App Store Connect 的 TestFlight 中等待 Processing 完成，并处理 Export Compliance（如有提示）。");
+  console.log("Apple 已接收上传，请以处理结果和群组关联状态为准。");
   return exportPath;
 }
 
@@ -313,7 +314,36 @@ function withSigningLock(args) {
   return true;
 }
 
-function main() {
+export function shouldCheckInternalGroup(options, env = process.env) {
+  return options.internalOnly && !options.archiveOnly && !options.check && !options.help
+    && env.BRIDGE_IOS_TESTFLIGHT_MANAGED !== "1";
+}
+
+async function checkInternalGroup(archivePath, authentication, settings, options) {
+  if (!authentication) {
+    console.warn("未配置 App Store Connect API Key，请在 TestFlight 手动确认处理结果和内部群组。");
+    return;
+  }
+  try {
+    // Use the uploaded archive, including when --upload-only targets an older version.
+    const { version, build } = validateArchive(archivePath, settings, options.buildNumber);
+    const clientPath = existsSync(join(defaultRoot, "src/app-store-connect-testflight.ts"))
+      ? "../src/app-store-connect-testflight.ts" : "../dist/app-store-connect-testflight.js";
+    const { AppStoreConnectTestflightClient, testflightGroupName } = await import(clientPath);
+    const client = new AppStoreConnectTestflightClient({
+      keyPath: authentication.path, keyId: authentication.id, issuerId: authentication.issuer,
+    });
+    const group = testflightGroupName();
+    console.log("正在等待 Apple 处理并核对内部测试群组“" + group + "”。");
+    await client.attachBuildToInternalGroup(bundleId, positiveInteger(build, "CFBundleVersion"), group, version);
+    console.log("已在内部测试群组“" + group + "”中查到构建 " + version + " (" + build + ")。");
+  } catch (error) {
+    console.error("上传已成功，尚未确认内测分发。" + (error instanceof Error ? error.message : String(error)));
+    process.exitCode = 2;
+  }
+}
+
+async function main() {
   const options = parseOptions(process.argv.slice(2));
   if (options.help) { printHelp(); return; }
   const settings = assertProject();
@@ -329,9 +359,14 @@ function main() {
     console.log("检查完成；未构建、未签名、未上传。");
     return;
   }
-  if (withSigningLock(process.argv.slice(2))) return;
-
   const archivePath = resolvePath(options.archivePath) ?? defaultArchivePath();
+  const args = process.argv.slice(2);
+  if (!options.archivePath) args.push("--archive-path", archivePath);
+  if (withSigningLock(args)) {
+    // The child held the signing lock for Xcode. Do not hold it while Apple processes the upload.
+    if (!process.exitCode && shouldCheckInternalGroup(options)) await checkInternalGroup(archivePath, authentication, settings, options);
+    return;
+  }
   if (options.uploadOnly) {
     if (!existsSync(archivePath)) throw new Error(`找不到已有 Archive：${archivePath}`);
     validateArchive(archivePath, settings, options.buildNumber);
@@ -349,7 +384,7 @@ function main() {
 }
 
 if (import.meta.main) {
-  try { main(); }
+  try { await main(); }
   catch (error) {
     console.error(`TestFlight 构建/上传未完成：${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;

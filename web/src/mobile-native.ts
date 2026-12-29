@@ -802,9 +802,10 @@ export async function openExternal(url: string): Promise<void> {
 // Progress events identify a URL rather than an individual transfer. Serializing
 // transfers prevents two downloads of the same URL from sharing progress.
 let transferQueue: Promise<void> = Promise.resolve();
-async function transferWithProgress(url: string, path: string, token: string, task: string): Promise<void> {
+async function transferWithProgress(url: string, path: string, token: string, task: string, assertCurrent?: () => void): Promise<void> {
   updateMobileDownload(task, { state: "queued", message: "等待下载" });
   const transfer = transferQueue.then(async () => {
+    assertCurrent?.();
     updateMobileDownload(task, { state: "downloading", message: undefined });
     const listener = await FileTransfer.addListener("progress", (progress: TransferProgress) => {
       if (progress.type !== "download" || progress.url !== url) return;
@@ -875,6 +876,43 @@ export async function shareFile(url: string, suppliedName: string, token: string
   } finally {
     // Keep shared files until bounded cache cleanup; recipients may read later.
     if (native && !downloaded) await Filesystem.rmdir({ path: parent, directory: Directory.Cache, recursive: true }).catch(() => {});
+  }
+}
+
+/** Download directly to the private share cache, then expose its file URI to the OS. */
+export async function shareBridgeFileToApps(url: string, suppliedName: string, token: string, assertCurrent: () => void = () => {}): Promise<void> {
+  if (!Capacitor.isNativePlatform()) throw new Error("系统文件分享仅支持手机 App。");
+  if (!token) throw new Error("请先配对 Bridge。");
+  // This is a real Session file name; keep its extension even for long names.
+  const name = suppliedName.replace(/[/\\\u0000-\u001f\u007f]/g, "_") || "bridge-file";
+  const task = startMobileDownload(name, "share");
+  const parent = "bridge-downloads/" + Date.now() + "-" + crypto.randomUUID();
+  let handedToSystem = false;
+  try {
+    assertCurrent();
+    await cleanDownloadCache().catch(() => {});
+    await Filesystem.mkdir({ path: parent, directory: Directory.Cache, recursive: true });
+    const { uri } = await Filesystem.getUri({ path: parent + "/" + name, directory: Directory.Cache });
+    assertCurrent();
+    await transferWithProgress(url, uri, token, task, assertCurrent);
+    assertCurrent();
+    updateMobileDownload(task, { state: "sharing", message: "请选择接收文件的 App。" });
+    // The receiving app may open the URI after the chooser returns.
+    handedToSystem = true;
+    try {
+      await Share.share({ title: name, files: [uri], dialogTitle: "转发文件到其他 App" });
+      updateMobileDownload(task, { state: "done", message: "文件已交给系统分享；接收结果请在所选 App 中查看。" });
+    } catch (cause) {
+      if (!isShareCancelled(cause)) throw cause;
+      updateMobileDownload(task, { state: "cancelled", message: "已取消分享。" });
+    }
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") {
+      updateMobileDownload(task, { state: "cancelled", message: "已取消分享。" });
+    } else failMobileDownload(task, cause);
+    throw cause;
+  } finally {
+    if (!handedToSystem) await Filesystem.rmdir({ path: parent, directory: Directory.Cache, recursive: true }).catch(() => {});
   }
 }
 

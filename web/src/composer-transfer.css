@@ -61,12 +61,12 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  place-items: start center;
-  padding: 20px 16px 28px;
+  align-items: start;
+  padding-block: 20px 28px;
 }
 
 .composer-transfer-upload-card {
-  width: min(100%, 620px);
+  width: 100%;
   min-width: 0;
   box-sizing: border-box;
   margin: 0;

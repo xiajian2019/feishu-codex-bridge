@@ -20,7 +20,8 @@ const SERVICES = [
     port: 17310,
     probeUrl: "http://127.0.0.1:17310/healthz",
     args: [
-      "--watch",
+      join(PROJECT_ROOT, "scripts", "dev-api-supervisor.mjs"),
+      "--",
       join(PROJECT_ROOT, "src", "main.ts"),
       "--web-only",
       "--web-port",

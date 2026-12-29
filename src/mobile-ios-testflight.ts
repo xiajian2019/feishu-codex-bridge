@@ -2,11 +2,11 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppStoreConnectTestflightClient } from "./app-store-connect-testflight.js";
+import { AppStoreConnectTestflightClient, TestflightComplianceError, testflightGroupName } from "./app-store-connect-testflight.js";
 import type { StoredIosTestflightApp } from "./types.js";
 
 export type MobileIosTestflightState = "idle" | "running" | "succeeded" | "failed";
-export type MobileIosTestflightBetaGroupState = "pending" | "added" | "failed";
+export type MobileIosTestflightBetaGroupState = "pending" | "added" | "failed" | "compliance";
 
 export interface MobileIosTestflightStatus {
   available: boolean;
@@ -16,6 +16,7 @@ export interface MobileIosTestflightStatus {
   state: MobileIosTestflightState;
   buildNumber: number | null;
   nextBuildNumber: number;
+  nextBetaGroupName?: string;
   betaGroupName: string;
   betaGroupState: MobileIosTestflightBetaGroupState | null;
   betaGroupMessage?: string;
@@ -24,13 +25,9 @@ export interface MobileIosTestflightStatus {
   finishedAt?: string;
 }
 
-const DEFAULT_BETA_GROUP_NAME = "测试";
-
-function betaGroupName(): string {
-  return process.env.FEISHU_CODEX_BRIDGE_IOS_TESTFLIGHT_BETA_GROUP_NAME?.trim() || DEFAULT_BETA_GROUP_NAME;
-}
-
 interface PersistedStatus {
+  bundleId?: string;
+  marketingVersion?: string;
   state: MobileIosTestflightState;
   buildNumber: number | null;
   betaGroupName?: string;
@@ -52,7 +49,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function projectBuildNumber(app: StoredIosTestflightApp): number {
+function projectVersion(app: StoredIosTestflightApp): { number: number; version?: string } {
   try {
     const project = readFileSync(join(app.project_path, "project.pbxproj"), "utf8");
     const configuration = escapeRegExp(app.configuration);
@@ -63,9 +60,10 @@ function projectBuildNumber(app: StoredIosTestflightApp): number {
         && (productName === app.target_name || productName === "$(TARGET_NAME)" || productName === "$(PRODUCT_NAME)");
     });
     const match = block?.match(/CURRENT_PROJECT_VERSION\s*=\s*(\d+);/);
-    return match ? Number(match[1]) : 0;
+    const version = block?.match(/^\s*MARKETING_VERSION\s*=\s*"?([\d.]+)"?;/m)?.[1];
+    return { number: match ? Number(match[1]) : 0, version };
   } catch {
-    return 0;
+    return { number: 0 };
   }
 }
 
@@ -123,6 +121,8 @@ function readPersisted(path: string): PersistedStatus {
     }
     return {
       state: value.state as MobileIosTestflightState,
+      bundleId: value.bundleId,
+      marketingVersion: value.marketingVersion,
       buildNumber: value.buildNumber ?? null,
       message: value.message,
       startedAt: value.startedAt,
@@ -140,6 +140,11 @@ export class MobileIosTestflight {
   private readonly children = new Map<string, ChildProcess>();
   private readonly statuses = new Map<string, PersistedStatus>();
   private readonly betaGroupAssignments = new Map<string, Promise<void>>();
+  private readonly retryAfter = new Map<string, number>();
+
+  constructor(private readonly client?: Pick<AppStoreConnectTestflightClient, "attachBuildToInternalGroup">) {}
+
+  get hasActiveOperations(): boolean { return this.children.size > 0 || this.betaGroupAssignments.size > 0; }
 
   private statusPath(app: StoredIosTestflightApp): string {
     return join(app.build_directory, `.bridge-web-upload-${app.id}.json`);
@@ -173,7 +178,7 @@ export class MobileIosTestflight {
     return (process.env.PATH ?? "").split(delimiter).map((part) => join(part, "bun")).find((path) => existsSync(path)) ?? null;
   }
 
-  status(app: StoredIosTestflightApp): MobileIosTestflightStatus {
+  status(app: StoredIosTestflightApp, reconcile = true): MobileIosTestflightStatus {
     const script = testflightScriptPath();
     const sourceAvailable = process.platform === "darwin"
       && Boolean(script)
@@ -183,20 +188,16 @@ export class MobileIosTestflight {
       && process.env.APP_STORE_CONNECT_API_KEY_ID?.trim()
       && process.env.APP_STORE_CONNECT_API_ISSUER_ID?.trim());
     const current = this.readStatus(app);
-    const currentBetaGroupName = current.betaGroupName ?? betaGroupName();
-    if (current.state === "succeeded" && current.buildNumber
-      && (current.betaGroupState === "pending" || current.betaGroupState === "failed")) {
-      if (current.betaGroupState === "failed") {
-        this.persist(app, {
-          ...current,
-          betaGroupState: "pending",
-          betaGroupMessage: undefined,
-          message: "上传已成功，正在重试加入内部测试群组。",
-        });
-      }
-      this.scheduleBetaGroupAssignment(app, current.buildNumber);
+    const currentBetaGroupName = current.betaGroupName ?? testflightGroupName();
+    // Keep the last failure visible while a status refresh checks for recovery.
+    // Use the originally selected group, even if the server default changed.
+    if (reconcile && app.enabled && (apiKeyConfigured || this.client) && current.state === "succeeded"
+        && current.buildNumber && (!current.bundleId || current.bundleId === app.bundle_id)
+        && (current.betaGroupState === "pending" || current.betaGroupState === "failed" || current.betaGroupState === "compliance")
+        && Date.now() >= (this.retryAfter.get(app.id) ?? 0)) {
+      this.scheduleBetaGroupAssignment(app, current.buildNumber, currentBetaGroupName, current.marketingVersion);
     }
-    const projectBuild = projectBuildNumber(app);
+    const projectBuild = projectVersion(app).number;
     const archivedBuild = highestArchivedBuild(app.build_directory, app.target_name);
     const completedBuild = current.state === "failed" ? 0 : current.buildNumber ?? 0;
     const completedOrArchivedBuild = Math.max(archivedBuild, completedBuild);
@@ -208,8 +209,9 @@ export class MobileIosTestflight {
       state: current.state,
       buildNumber: current.buildNumber,
       nextBuildNumber: Math.max(projectBuild, completedOrArchivedBuild > 0 ? completedOrArchivedBuild + 1 : 0, 1),
+      nextBetaGroupName: testflightGroupName(),
       betaGroupName: currentBetaGroupName,
-      betaGroupState: current.betaGroupState ?? null,
+      betaGroupState: this.betaGroupAssignments.has(app.id) ? "pending" : current.betaGroupState ?? null,
       betaGroupMessage: current.betaGroupMessage,
       message: current.message,
       startedAt: current.startedAt,
@@ -220,8 +222,8 @@ export class MobileIosTestflight {
   startUpload(app: StoredIosTestflightApp, value?: unknown): MobileIosTestflightStatus {
     if (!app.enabled) throw new Error("该 TestFlight App 已停用。");
     if (this.children.has(app.id)) throw new Error("该 TestFlight App 上传正在进行中，请稍后查看状态。");
-    const current = this.status(app);
-    if (current.betaGroupState === "pending" && current.buildNumber) {
+    const current = this.status(app, false);
+    if (this.betaGroupAssignments.has(app.id) || (current.state === "succeeded" && current.betaGroupState === "pending")) {
       throw new Error("该 TestFlight App 上一个构建正在进行中，等待内部群组关联，请稍后再提交。");
     }
     const buildNumber = value === undefined || value === null
@@ -238,6 +240,8 @@ export class MobileIosTestflight {
       throw new Error("请先在 Bridge 进程环境中配置完整的 App Store Connect API Key。");
     }
     mkdirSync(app.build_directory, { recursive: true, mode: 0o700 });
+    const group = testflightGroupName();
+    const marketingVersion = projectVersion(app).version;
     const fd = openSync(this.logPath(app), "a", 0o600);
     const scriptArgs = [script, "--build-number", String(buildNumber), ...(app.internal_only ? ["--internal-only"] : [])];
     if (!needsMobileAssetBuild(app)) scriptArgs.push("--skip-mobile-build");
@@ -246,6 +250,8 @@ export class MobileIosTestflight {
       env: {
         ...process.env,
         BRIDGE_IOS_DEVELOPMENT_TEAM: app.team_id,
+        // The manager owns post-upload polling and its persisted result.
+        BRIDGE_IOS_TESTFLIGHT_MANAGED: "1",
         BRIDGE_IOS_TESTFLIGHT_SOURCE: app.source_path,
         BRIDGE_IOS_TESTFLIGHT_PROJECT: app.project_path,
         BRIDGE_IOS_TESTFLIGHT_BUILD_DIR: app.build_directory,
@@ -261,7 +267,7 @@ export class MobileIosTestflight {
     closeSync(fd);
     this.children.set(app.id, child);
     const startedAt = new Date().toISOString();
-    this.persist(app, { state: "running", buildNumber, startedAt, betaGroupName: betaGroupName(), betaGroupState: "pending" });
+    this.persist(app, { state: "running", buildNumber, startedAt, betaGroupName: group, betaGroupState: "pending" });
     child.once("error", (error) => {
       if (this.children.get(app.id) !== child) return;
       this.children.delete(app.id);
@@ -276,11 +282,13 @@ export class MobileIosTestflight {
           buildNumber,
           startedAt,
           finishedAt: new Date().toISOString(),
-          betaGroupName: betaGroupName(),
+          bundleId: app.bundle_id,
+          marketingVersion,
+          betaGroupName: group,
           betaGroupState: "pending",
           message: "上传命令已完成，正在等待 App Store Connect Processing 后加入内部测试群组。",
         });
-        this.scheduleBetaGroupAssignment(app, buildNumber);
+        this.scheduleBetaGroupAssignment(app, buildNumber, group, marketingVersion);
       } else {
         this.persist(app, { state: "failed", buildNumber, startedAt, finishedAt: new Date().toISOString(), message: `TestFlight 上传失败（${signal ?? code ?? "unknown"}），请查看 Mac 上的上传日志。` });
       }
@@ -288,22 +296,26 @@ export class MobileIosTestflight {
     return this.status(app);
   }
 
-  private scheduleBetaGroupAssignment(app: StoredIosTestflightApp, buildNumber: number): void {
+  private scheduleBetaGroupAssignment(
+    app: StoredIosTestflightApp, buildNumber: number, groupName: string, version?: string,
+  ): void {
     if (this.betaGroupAssignments.has(app.id)) return;
-    const task = this.attachBetaGroup(app, buildNumber).finally(() => this.betaGroupAssignments.delete(app.id));
+    const task = this.attachBetaGroup(app, buildNumber, groupName, version).finally(() => this.betaGroupAssignments.delete(app.id));
     this.betaGroupAssignments.set(app.id, task);
     void task;
   }
 
-  private async attachBetaGroup(app: StoredIosTestflightApp, buildNumber: number): Promise<void> {
-    const groupName = betaGroupName();
+  private async attachBetaGroup(
+    app: StoredIosTestflightApp, buildNumber: number, groupName: string, version?: string,
+  ): Promise<void> {
     try {
-      const client = new AppStoreConnectTestflightClient({
+      const client = this.client ?? new AppStoreConnectTestflightClient({
         keyPath: process.env.APP_STORE_CONNECT_API_KEY_PATH?.trim() ?? "",
         keyId: process.env.APP_STORE_CONNECT_API_KEY_ID?.trim() ?? "",
         issuerId: process.env.APP_STORE_CONNECT_API_ISSUER_ID?.trim() ?? "",
       });
-      await client.attachBuildToInternalGroup(app.bundle_id, buildNumber, groupName);
+      await client.attachBuildToInternalGroup(app.bundle_id, buildNumber, groupName, version);
+      this.retryAfter.delete(app.id);
       const current = this.readStatus(app);
       if (current.state !== "succeeded" || current.buildNumber !== buildNumber) return;
       this.persist(app, {
@@ -317,12 +329,14 @@ export class MobileIosTestflight {
       const current = this.readStatus(app);
       if (current.state !== "succeeded" || current.buildNumber !== buildNumber) return;
       const message = error instanceof Error ? error.message : String(error);
+      const compliance = error instanceof TestflightComplianceError;
+      this.retryAfter.set(app.id, Date.now() + 30_000);
       this.persist(app, {
         ...current,
         betaGroupName: groupName,
-        betaGroupState: "failed",
+        betaGroupState: compliance ? "compliance" : "failed",
         betaGroupMessage: message,
-        message: `上传成功，但加入内部测试群组“${groupName}”失败：${message}`,
+        message: compliance ? message : `上传成功，但加入内部测试群组“${groupName}”失败：${message}`,
       });
     }
   }

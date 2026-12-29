@@ -36,19 +36,102 @@ it("imports multiple messages in order as persistent Bridge references without d
   expect(serializeComposerDraftAttachments(attachments).map((item) => item.shared?.messageId)).toEqual([id, id2]);
 });
 
-it("keeps the existing file import path when connected to an older Bridge", async () => {
+it("uses the existing file when capability metadata is missing but the Bridge supports references", async () => {
+  setLocalDraftScope(scopeA);
+  const paths: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const path = String(input); paths.push(path);
+    if (path.endsWith(`/messages/${id}`)) return response({ message });
+    if (path.startsWith("/tmux-dashboard/api/sessions")) return response({ sessions: [{ id: "$41", createdAt: 41, windows: 1 }] });
+    if (path === "/api/session") return response({ actionToken: "fixture-token" });
+    if (path === "/api/shared-space/composer/resolve") return response({ assets: [{ messageId: id, path: "/fixture/shared.blob", name: "image.png", contentType: "image/png", sizeBytes: 3 }] });
+    throw new Error("attachment must not be downloaded");
+  }) as typeof fetch;
+  const result = await prepareSharedSpaceComposerImport(scopeA, [id], "$41", 41);
+  expect(result.attachments.map((item) => item.messageId)).toEqual([id]);
+  expect(result.needsUpgrade).toBe(false);
+  expect(paths).toContain("/api/shared-space/composer/resolve");
+  expect(paths.some((path) => path.endsWith("/content"))).toBe(false);
+});
+
+it("keeps mixed-message text but requires an upgrade for attachments on an older Bridge", async () => {
+  setLocalDraftScope(scopeA);
+  const paths: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const path = String(input); paths.push(path);
+    if (path.endsWith(`/messages/${id}`)) return response({ message });
+    if (path.endsWith(`/messages/${id2}`)) return response({ message: { ...message2, attachment: null } });
+    if (path === "/api/session") return response({ actionToken: "fixture-token" });
+    if (path === "/api/shared-space/composer/resolve") return new Response(JSON.stringify({ error: "共享空间接口不存在。" }), { status: 404, headers: { "Content-Type": "application/json" } });
+    if (path.startsWith("/tmux-dashboard/api/sessions")) return response({ sessions: [{ id: "$41", createdAt: 41, windows: 1 }] });
+    throw new Error("attachment must not be downloaded or uploaded");
+  }) as typeof fetch;
+  const result = await prepareSharedSpaceComposerImport(scopeA, [id, id2], "$41", 41);
+  expect(result.text).toBe("first context\n\nsecond context");
+  expect(result.attachments).toEqual([]);
+  expect(result.needsUpgrade).toBe(true);
+  expect(paths.some((path) => path.endsWith("/content") || path.includes("/attachments/uploads"))).toBe(false);
+});
+
+it("prompts for an upgrade when an old proxy returns an empty 404 for the reference endpoint", async () => {
   setLocalDraftScope(scopeA);
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const path = String(input);
     if (path.endsWith(`/messages/${id}`)) return response({ message });
-    if (path.endsWith("/content")) return new Response(new Uint8Array([1, 2, 3]));
+    if (path === "/api/session") return response({ actionToken: "fixture-token" });
+    if (path === "/api/shared-space/composer/resolve") return new Response(null, { status: 404 });
     if (path.startsWith("/tmux-dashboard/api/sessions")) return response({ sessions: [{ id: "$41", createdAt: 41, windows: 1 }] });
-    throw new Error("unexpected request");
+    throw new Error("attachment must not be downloaded or uploaded");
   }) as typeof fetch;
   const result = await prepareSharedSpaceComposerImport(scopeA, [id], "$41", 41);
+  expect(result.text).toBe("first context");
   expect(result.attachments).toEqual([]);
-  expect(result.legacyFiles[0]?.name).toBe("image.png");
-  expect(result.legacyFiles[0]?.size).toBe(3);
+  expect(result.needsUpgrade).toBe(true);
+});
+
+it("imports text-only messages on an older Bridge without requiring the attachment endpoint", async () => {
+  setLocalDraftScope(scopeA);
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const path = String(input);
+    if (path.endsWith(`/messages/${id}`)) return response({ message: { ...message, attachment: null } });
+    if (path.startsWith("/tmux-dashboard/api/sessions")) return response({ sessions: [{ id: "$41", createdAt: 41, windows: 1 }] });
+    throw new Error("text-only imports must not probe or download attachments");
+  }) as typeof fetch;
+  const result = await prepareSharedSpaceComposerImport(scopeA, [id], "$41", 41);
+  expect(result.text).toBe("first context");
+  expect(result.attachments).toEqual([]);
+  expect(result.needsUpgrade).toBe(false);
+});
+
+it("requires an upgrade for an attachment-only message without adding file data", async () => {
+  setLocalDraftScope(scopeA);
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const path = String(input);
+    if (path.endsWith(`/messages/${id}`)) return response({ message: { ...message, text: "" } });
+    if (path === "/api/session") return response({ actionToken: "fixture-token" });
+    if (path === "/api/shared-space/composer/resolve") return new Response(JSON.stringify({ error: "共享空间接口不存在。" }), { status: 404, headers: { "Content-Type": "application/json" } });
+    if (path.startsWith("/tmux-dashboard/api/sessions")) return response({ sessions: [{ id: "$41", createdAt: 41, windows: 1 }] });
+    throw new Error("attachment must not be downloaded or uploaded");
+  }) as typeof fetch;
+  const result = await prepareSharedSpaceComposerImport(scopeA, [id], "$41", 41);
+  expect(result.text).toBe("");
+  expect(result.attachments).toEqual([]);
+  expect(result.needsUpgrade).toBe(true);
+});
+
+it("does not fall back to uploading when the reference endpoint fails or the attachment is unavailable", async () => {
+  setLocalDraftScope(scopeA);
+  for (const [status, messageText] of [[403, "设备授权已失效。"], [404, "共享附件不存在或不可访问。"], [409, "目标 Session 已结束或重建。"], [503, "暂时不可用。"]] as const) {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith(`/messages/${id}`)) return response({ message });
+      if (path === "/api/session") return response({ actionToken: "fixture-token" });
+      if (path === "/api/shared-space/composer/resolve") return new Response(JSON.stringify({ error: messageText }), { status, headers: { "Content-Type": "application/json" } });
+      if (path.startsWith("/tmux-dashboard/api/sessions")) return response({ sessions: [{ id: "$41", createdAt: 41, windows: 1 }] });
+      throw new Error("attachment must not be downloaded");
+    }) as typeof fetch;
+    await expect(prepareSharedSpaceComposerImport(scopeA, [id], "$41", 41)).rejects.toThrow(messageText);
+  }
 });
 
 it("rejects recreated Sessions and scope changes before importing shared content", async () => {

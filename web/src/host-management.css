@@ -1,0 +1,62 @@
+.host-management-heading, .host-disk-page { max-width: 1400px; margin: 0 auto; }
+.host-management-heading { padding-top: 6px; padding-bottom: 0; }
+.host-management-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); }
+.host-management-tabs a { display: inline-flex; align-items: center; min-height: 38px; padding: 5px 12px; border-bottom: 2px solid transparent; color: var(--muted); font-size: 14px; text-decoration: none; }
+.host-management-tabs a[aria-current="page"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 700; }
+.host-disk-page { padding-top: 8px; padding-bottom: 36px; }
+.host-disk-header, .host-disk-toolbar, .host-disk-results-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.host-disk-header { margin-bottom: 10px; }
+.host-disk-header p, .host-disk-toolbar p, .host-disk-results-header p, .host-disk-muted { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.host-disk-header p { margin: 0; }
+.host-disk-capacity { text-align: right; }
+.host-disk-capacity strong { color: var(--ink); font-size: 16px; }
+.host-disk-panel { padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.host-disk-toolbar { justify-content: flex-start; flex-wrap: wrap; }
+.host-disk-toolbar > div { flex: 1 1 220px; }
+.host-disk-toolbar h3 { margin: 0; font-size: 15px; }
+.host-disk-toolbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.host-disk-toolbar select, .host-disk-toolbar button { min-height: 36px; }
+.host-disk-results-header { margin: 18px 0 8px; }
+.host-disk-results-header p { margin: 0; }
+.host-disk-results-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.host-disk-history-toggle { min-height: 32px; padding: 3px 8px; font-size: 12px; }
+.host-disk-results-header input { width: min(280px, 40%); min-width: 0; }
+.host-disk-files { overflow: hidden; border: 1px solid var(--line); border-radius: 9px; }
+.host-disk-file { display: grid; grid-template-columns: 3ch minmax(0, 1fr) 160px auto; align-items: center; gap: 12px; padding: 9px 10px; border-top: 1px solid var(--line); font-size: 13px; }
+.host-disk-file:first-child { border-top: 0; }
+.host-disk-rank { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+.host-disk-file-path, .host-disk-file-size { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.host-disk-file-path strong, .host-disk-file-path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-disk-file-path span, .host-disk-file-size span { color: var(--muted); font-size: 12px; }
+.host-disk-file-size { text-align: right; font-variant-numeric: tabular-nums; }
+.host-disk-file-actions { display: flex; align-items: center; gap: 4px; }
+.host-disk-file-actions button { display: grid; place-items: center; width: 34px; min-height: 34px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
+.host-disk-file-actions button:hover, .host-disk-file-actions button:focus-visible { background: var(--accent-soft); }
+.host-disk-file-actions button.host-disk-delete-button { color: var(--danger); }
+.host-disk-file-actions button.host-disk-delete-button:hover, .host-disk-file-actions button.host-disk-delete-button:focus-visible { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.host-disk-empty { padding: 18px 10px; color: var(--muted); font-size: 13px; }
+.host-disk-progress { margin: 12px 0 0; color: var(--accent); font-size: 13px; }
+.host-disk-error { padding: 10px; border: 1px solid var(--danger); border-radius: 8px; color: var(--danger); overflow-wrap: anywhere; }
+.host-disk-notice { color: var(--accent); font-size: 12px; }
+.host-disk-dialog[open] { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 16px; border: 0; background: transparent; }
+.host-disk-dialog::backdrop { background: #0008; }
+.host-disk-confirm { width: min(480px, 100%); max-height: 85dvh; overflow-y: auto; padding: 18px; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); background: var(--card); box-shadow: 0 18px 55px #0005; }
+.host-disk-confirm h2 { margin: 0; font-size: 18px; }
+.host-disk-confirm p { line-height: 1.6; overflow-wrap: anywhere; }
+.host-disk-confirm-path { margin-bottom: 4px; font-weight: 600; }
+.host-disk-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.host-disk-confirm-actions button { min-height: 38px; }
+@media (max-width: 760px) {
+  .host-management-heading { padding-top: 4px; }
+  .host-disk-page { padding-top: 6px; }
+  .host-disk-panel { padding: 12px 10px; }
+  .host-disk-toolbar { gap: 8px; }
+  .host-disk-toolbar > div { flex-basis: 100%; }
+  .host-disk-results-header { align-items: stretch; flex-direction: column; }
+  .host-disk-results-header input { width: 100%; font-size: 16px; }
+  .host-disk-file { grid-template-columns: 2ch minmax(0, 1fr) auto; gap: 7px; padding: 9px 6px; }
+  .host-disk-file-size { grid-column: 2; grid-row: 2; flex-direction: row; text-align: left; }
+  .host-disk-file-actions { grid-column: 3; grid-row: 1 / 3; }
+  .host-disk-dialog[open] { align-items: end; padding: 0; }
+  .host-disk-confirm { width: 100%; border-radius: 14px 14px 0 0; padding: 16px 16px max(16px, env(safe-area-inset-bottom)); }
+}

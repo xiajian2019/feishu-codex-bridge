@@ -43,6 +43,8 @@ struct BridgeIOSSHComposerTests {
         var results: [BridgeIOSSHInputResult] = []
         transport.queue.enqueueComposer(Data("hello".utf8)) { results.append($0) }
         transport.queue.enqueueRaw(Data("X".utf8))
+        var switchAllowed = false
+        transport.queue.whenDrained { switchAllowed = true }
         expect(transport.writes == [Data("hello".utf8)], "composer starts with paste only")
         transport.complete()
         expect(transport.writes.count == 1 && transport.scheduled.count == 1, "enter waits for paste and delay")
@@ -50,7 +52,9 @@ struct BridgeIOSSHComposerTests {
         expect(transport.writes == [Data("hello".utf8), Data([13])], "enter follows paste")
         transport.complete()
         expect(results == [.written] && transport.writes.last == Data("X".utf8), "raw terminal input waits for composer")
+        expect(!switchAllowed, "a tmux switch cannot pass queued raw input")
         transport.complete()
+        expect(switchAllowed, "a tmux switch follows all pending input")
 
         let disconnected = FakeTransport()
         disconnected.connected = false

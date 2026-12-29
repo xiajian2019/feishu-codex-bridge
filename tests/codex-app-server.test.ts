@@ -107,6 +107,8 @@ rl.on("line", (line) => {
     output({ id: request.id, result: {
       thread: { id: request.params.threadId, preview: "Read-only detail", turns: [] },
     } });
+  } else if (request.method === "account/read" && request.params.refreshToken === false) {
+    output({ id: request.id, result: { account: { type: "chatgpt", email: "fixture@example.test" } } });
   }
 });
 `);
@@ -121,6 +123,7 @@ rl.on("line", (line) => {
       await expect(client.readThread("thr_fake")).resolves.toMatchObject({
         thread: { id: "thr_fake", preview: "Read-only detail" },
       });
+      await expect(client.readAccountIdentity()).resolves.toEqual({ type: "chatgpt", email: "fixture@example.test" });
       await client.close();
     } finally {
       await rm(directory, { recursive: true, force: true });

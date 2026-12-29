@@ -1,5 +1,6 @@
-import { useEffect, useRef, type ReactElement } from "react";
+import { useEffect, useImperativeHandle, useRef, type ReactElement, type Ref } from "react";
 
+import { openSearchPanel } from "@codemirror/search";
 import { basicSetup, EditorView } from "codemirror";
 import { EditorState, type Extension } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -27,6 +28,13 @@ async function loadLanguage(fileName: string): Promise<Extension | null> {
     return javascript({ typescript: true, jsx: extension === "tsx" });
   }
   switch (extension) {
+    case "go":
+    case "rb": {
+      const { StreamLanguage } = await import("@codemirror/language");
+      return StreamLanguage.define(extension === "go"
+        ? (await import("@codemirror/legacy-modes/mode/go")).go
+        : (await import("@codemirror/legacy-modes/mode/ruby")).ruby);
+    }
     case "json": return (await import("@codemirror/lang-json")).json();
     case "md":
     case "markdown": return (await import("@codemirror/lang-markdown")).markdown();
@@ -36,12 +44,19 @@ async function loadLanguage(fileName: string): Promise<Extension | null> {
     case "html":
     case "htm": return (await import("@codemirror/lang-html")).html();
     case "css": return (await import("@codemirror/lang-css")).css();
+    case "svg":
     case "xml": return (await import("@codemirror/lang-xml")).xml();
     default: return null;
   }
 }
 
-export function CodeTextViewer({ fileName, text, lineNumber }: { fileName: string; text: string; lineNumber?: number }): ReactElement {
+export function CodeTextViewer({ fileName, text, lineNumber, searchRef }: {
+  fileName: string; text: string; lineNumber?: number; searchRef?: Ref<() => void>;
+}): ReactElement {
+  const active = useRef<EditorView | null>(null);
+  useImperativeHandle(searchRef, () => () => {
+    if (active.current) openSearchPanel(active.current);
+  }, []);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -56,6 +71,7 @@ export function CodeTextViewer({ fileName, text, lineNumber }: { fileName: strin
           doc: text,
           extensions: [
             basicSetup,
+            EditorView.cspNonce.of(document.querySelector<HTMLMetaElement>('meta[name="bridge-style-nonce"]')?.nonce ?? ""),
             oneDark,
             ...(language ? [language] : []),
             EditorState.readOnly.of(true),
@@ -66,14 +82,16 @@ export function CodeTextViewer({ fileName, text, lineNumber }: { fileName: strin
           ],
         }),
       });
+      active.current = editor;
       if (lineNumber && editor.state.doc.lines > 0) {
         const line = editor.state.doc.line(Math.min(editor.state.doc.lines, Math.max(1, Math.floor(lineNumber))));
-        editor.dispatch({ effects: EditorView.scrollIntoView(line.from, { y: "start" }) });
+        editor.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: "center" }) });
       }
     };
     void loadLanguage(fileName).then(mount).catch(() => mount(null));
     return () => {
       disposed = true;
+      active.current = null;
       editor?.destroy();
     };
   }, [fileName, lineNumber, text]);

@@ -21,13 +21,10 @@ import {
   logDebugDiagnostic,
   subscribeDebugLogCapture,
 } from "./debug-log-capture.js";
-import { fetchShortcutConfig, recordShortcutUse } from "./api.js";
-import { readShortcutConfigCache, subscribeShortcutConfigInvalidation } from "./shortcut-config-cache.js";
+import { useCompactComposerActions, useComposerShortcuts } from "./use-composer-shortcuts.js";
 import {
   type ShortcutCategory,
-  DEFAULT_COMPOSER_SHORTCUTS,
   type ShortcutDefinition,
-  type ShortcutStore,
   type TerminalShortcut,
 } from "./tmux-shortcuts.js";
 import {
@@ -39,25 +36,31 @@ import {
   saveDraftMetadata,
   type DraftAttachment,
 } from "./tmux-draft-store.js";
-import { readCodexSkillCache, writeCodexSkillCache } from "./skill-cache.js";
+import { useComposerCommands } from "./ComposerCommandPicker.js";
+import { useComposerSkills } from "./ComposerSkillPicker.js";
 import { getLocalDraftScope, LOCAL_DRAFT_SCOPE_EVENT, LOCAL_DRAFT_SCOPE_WILL_CHANGE_EVENT } from "./local-draft-scope.js";
 import { isMobileApp, shareMobileBlob } from "./mobile-runtime.js";
 import { useMobileBack } from "./use-mobile-back.js";
 import { uploadFileInChunks, type DownloadUploadPhase, type UploadMetric } from "./download-upload.js";
-import { imageSwipeDirection } from "./composer-image-swipe.js";
+import { ImageLightbox, ImagePreview, RemoteImagePreview, type ComposerPreviewItem } from "./ComposerImagePreview.js";
 import { ComposerTransferReceiver } from "./ComposerTransferReceiver.js";
 import { appendComposerTransferText } from "./composer-transfer-text.js";
-import { prepareSharedSpaceComposerImport, sharedSpaceComposerAttachment, sharedSpaceComposerFromAttachment, type SharedSpaceComposerReference } from "./shared-space-composer.js";
-import { readSharedAttachment, resolveSharedComposerAttachments } from "./shared-space-api.js";
+import { prepareSharedSpaceComposerImport, sharedSpaceComposerAttachment, sharedSpaceComposerFromAttachment } from "./shared-space-composer.js";
+import { resolveSharedComposerAttachments } from "./shared-space-api.js";
 import { TmuxDirectionPad } from "./TmuxDirectionPad.js";
-import { ComposerAssetRequestError, acknowledgeComposerAdoption, adoptComposerTransfer, composerAssetAttachment, composerAssetFromAttachment, pendingComposerAdoptions, readComposerAsset, releaseComposerAsset, resolveComposerAssets, supportsComposerAssets, touchComposerAssets, type ComposerAssetAdoption, type ComposerAssetReference } from "./composer-asset-client.js";
+import { ComposerAssetRequestError, acknowledgeComposerAdoption, adoptComposerTransfer, composerAssetAttachment, composerAssetFromAttachment, pendingComposerAdoptions, releaseComposerAsset, resolveComposerAssets, supportsComposerAssets, touchComposerAssets, type ComposerAssetAdoption } from "./composer-asset-client.js";
 import { applyComposerAssetAdoption, serializeComposerDraftAttachments } from "./composer-asset-draft.js";
 import { shouldAcceptComposerDraftSnapshot } from "./tmux-draft-snapshot-guard.js";
 import { createComposerImeGuard } from "./composer-ime.js";
+import { createPasteAttachmentQueue } from "./composer-paste-attachments.js";
+import type { RequirementAttachment } from "./workbench-api.js";
+import { ScheduleTimePicker } from "./ScheduleTimePicker.js";
+import { delayedScheduleTime, resolveScheduleTime, type ScheduleTime } from "./schedule-time.js";
 
 const TmuxShortcutPalette = lazy(() => import("./TmuxShortcutPalette.js").then((module) => ({ default: module.TmuxShortcutPalette })));
 
 const API_ROOT = "/tmux-dashboard/api";
+
 type HotDraftRecovery = { callbacks: Set<() => void>; timer: number };
 const hotDraftRecovery: HotDraftRecovery = import.meta.hot?.data.hotDraftRecovery ?? { callbacks: new Set(), timer: 0 };
 if (import.meta.hot) {
@@ -69,58 +72,6 @@ if (import.meta.hot) {
   };
   hot.on("vite:afterUpdate", afterUpdate);
   hot.dispose(() => hot.off("vite:afterUpdate", afterUpdate));
-}
-
-function isCodexSkillTrigger(event: KeyboardEvent): boolean {
-  if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return false;
-  return event.key === "$" || (event.key === "4" && event.shiftKey);
-}
-
-type CodexSkillOption = {
-  skillName: string;
-  descriptionZh: string;
-};
-
-function isCodexSkillList(value: unknown): value is CodexSkillOption[] {
-  return Array.isArray(value) && value.every((item) => (
-    typeof item === "object"
-    && item !== null
-    && typeof (item as { skillName?: unknown }).skillName === "string"
-    && typeof (item as { descriptionZh?: unknown }).descriptionZh === "string"
-  ));
-}
-
-function filterCodexSkills(skills: CodexSkillOption[], query: string): CodexSkillOption[] {
-  const normalized = query.trim().toLocaleLowerCase("en-US");
-  if (!normalized) return skills;
-  return skills.filter((skill) => skill.skillName.toLocaleLowerCase("en-US").includes(normalized));
-}
-
-async function fetchSessionCodexSkills(
-  sessionId: string,
-  signal: AbortSignal,
-): Promise<{ skills: CodexSkillOption[]; refreshing: boolean; fresh: boolean }> {
-  const response = await fetch(
-    API_ROOT + "/sessions/" + encodeURIComponent(sessionId) + "/skills?all=1",
-    {
-      headers: { Accept: "application/json" },
-      signal,
-    },
-  );
-  const payload = await response.json() as {
-    skills?: unknown;
-    error?: string;
-    refreshing?: unknown;
-    fresh?: unknown;
-  };
-  if (!response.ok || !isCodexSkillList(payload.skills)) {
-    throw new Error(payload.error || "Could not load Codex skills.");
-  }
-  return {
-    skills: payload.skills,
-    refreshing: payload.refreshing === true,
-    fresh: payload.fresh === true,
-  };
 }
 
 export type ComposerSubmissionResult = { ok: boolean; message?: string };
@@ -137,8 +88,10 @@ type TmuxMessageComposerProps = {
   disabled: boolean;
   sendDisabled: boolean;
   sending: boolean;
+  codexCommandsEnabled: boolean;
   placeholder: string;
   onSubmit: (text: string) => Promise<ComposerSubmissionResult>;
+  onSchedule: (id: string, text: string, attachments: RequirementAttachment[], scheduledAt: number) => Promise<ComposerSubmissionResult>;
   onSubmitCommand: (text: string) => Promise<ComposerSubmissionResult>;
   onAttachmentError: (message: string) => void;
   onOpenFiles: () => void;
@@ -207,227 +160,6 @@ async function fetchForwardImage(image: SessionFileForwardImage, signal: AbortSi
   return new File([blob], image.name.trim() || "转发图片", { type: blob.type });
 }
 
-function useFileObjectUrl(file: File | null): string {
-  const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
-
-  useEffect(() => {
-    if (!file) {
-      setPreview(null);
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    logDebugDiagnostic("tmux-image-preview", "object-url-created", {
-      contentType: file.type || "unknown",
-      sizeBytes: file.size,
-      sourceScheme: "blob",
-    });
-    setPreview({ file, url });
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
-
-  return preview?.file === file ? preview.url : "";
-}
-
-function logImagePreviewResult(
-  stage: "thumbnail-loaded" | "thumbnail-failed" | "lightbox-loaded" | "lightbox-failed",
-  file: File,
-  image: HTMLImageElement,
-): void {
-  logDebugDiagnostic("tmux-image-preview", stage, {
-    contentType: file.type || "unknown",
-    sizeBytes: file.size,
-    sourceScheme: image.currentSrc.startsWith("blob:") ? "blob" : image.currentSrc.startsWith("data:") ? "data" : "other",
-    naturalWidth: image.naturalWidth,
-    naturalHeight: image.naturalHeight,
-    complete: image.complete,
-  });
-}
-
-function ImagePreview({ file, onOpen }: { file: File; onOpen: () => void }): ReactElement {
-  const previewUrl = useFileObjectUrl(file);
-  return (
-    <button
-      className="dashboard-composer-image-preview"
-      type="button"
-      aria-label={"Preview " + file.name}
-      title="点击放大预览"
-      onClick={onOpen}
-    >
-      {previewUrl ? (
-        <img
-          src={previewUrl}
-          alt={file.name}
-          onLoad={(event) => logImagePreviewResult("thumbnail-loaded", file, event.currentTarget)}
-          onError={(event) => logImagePreviewResult("thumbnail-failed", file, event.currentTarget)}
-        />
-      ) : <span>IMG</span>}
-    </button>
-  );
-}
-
-type ComposerPreviewAsset = ComposerAssetReference | SharedSpaceComposerReference;
-type ComposerPreviewItem = { id: string; name: string; file?: File; asset?: ComposerPreviewAsset };
-function previewAssetId(asset: ComposerPreviewAsset): string { return "messageId" in asset ? asset.messageId : asset.assetId; }
-async function readPreviewAsset(asset: ComposerPreviewAsset, sessionId: string, signal: AbortSignal, thumbnail = false): Promise<Blob | null> {
-  if ("messageId" in asset) {
-    const scope = getLocalDraftScope();
-    if (!scope) throw new Error("设备授权已变化。");
-    const blob = await readSharedAttachment(scope, asset.messageId, signal);
-    return new Blob([blob], { type: asset.contentType });
-  }
-  return readComposerAsset(sessionId, asset.sessionCreatedAt, asset.assetId, signal, thumbnail);
-}
-
-function RemoteImagePreview({ asset, sessionId, onOpen }: { asset: ComposerPreviewAsset; sessionId: string; onOpen: () => void }): ReactElement {
-  const [preview, setPreview] = useState<{ id: string; url: string } | null>(null);
-  const [unavailable, setUnavailable] = useState(false);
-  const assetId = previewAssetId(asset);
-  useEffect(() => {
-    const controller = new AbortController();
-    let url = "";
-    setPreview(null);
-    setUnavailable(false);
-    const timer = window.setTimeout(() => {
-      void readPreviewAsset(asset, sessionId, controller.signal, true).then((blob) => {
-        if (controller.signal.aborted || !blob) return;
-        url = URL.createObjectURL(blob);
-        setPreview({ id: assetId, url });
-      }).catch(() => { if (!controller.signal.aborted) setUnavailable(true); });
-    }, 0);
-    return () => { window.clearTimeout(timer); controller.abort(); if (url) URL.revokeObjectURL(url); };
-  }, [assetId, asset.sessionCreatedAt, sessionId]);
-  return <button className="dashboard-composer-image-preview" type="button" aria-label={"Preview " + asset.name} title={unavailable ? "图片暂不可用，点击重试" : "点击放大预览"} onClick={onOpen}>
-    {preview?.id === assetId ? <img src={preview.url} alt={asset.name} /> : <span>{unavailable ? "不可用" : "IMG"}</span>}
-  </button>;
-}
-
-function ImageLightbox({ source, sessionId, position, total, onNavigate, onClose }: {
-  source: ComposerPreviewItem;
-  sessionId: string | null;
-  position: number;
-  total: number;
-  onNavigate: (direction: -1 | 1) => void;
-  onClose: () => void;
-}): ReactElement {
-  useMobileBack(true, onClose, 500);
-  const [remoteFile, setRemoteFile] = useState<{ id: string; file: File } | null>(null);
-  const [remoteError, setRemoteError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    setRemoteFile(null);
-    setRemoteError("");
-    const timer = window.setTimeout(() => {
-      if (source.asset && sessionId) {
-        const asset = source.asset;
-        void readPreviewAsset(asset, sessionId, controller.signal).then((blob) => {
-          if (!controller.signal.aborted && blob) setRemoteFile({ id: previewAssetId(asset), file: new File([blob], asset.name, { type: asset.contentType || blob.type }) });
-        }).catch((error: unknown) => { if (!controller.signal.aborted) setRemoteError(error instanceof Error ? `图片暂不可用：${error.message}` : "图片暂不可用。"); });
-      }
-    }, 0);
-    return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [source.id, source.asset && previewAssetId(source.asset), source.asset?.sessionCreatedAt, sessionId]);
-  const file = source.file ?? (remoteFile && source.asset && remoteFile.id === previewAssetId(source.asset) ? remoteFile.file : null);
-  const previewUrl = useFileObjectUrl(file);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
-  const touchStartRef = useRef<{ id: number; x: number; y: number } | null>(null);
-  const onCloseRef = useRef(onClose);
-  const onNavigateRef = useRef(onNavigate);
-  onCloseRef.current = onClose;
-  onNavigateRef.current = onNavigate;
-
-  useEffect(() => {
-    if (contentRef.current) contentRef.current.scrollTop = 0;
-  }, [source.id]);
-
-  useEffect(() => {
-    const previousFocus = document.activeElement;
-    closeButtonRef.current?.focus({ preventScroll: true });
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseRef.current();
-      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        event.preventDefault();
-        event.stopPropagation();
-        onNavigateRef.current(event.key === "ArrowLeft" ? -1 : 1);
-      } else if (event.key === "Tab") {
-        const buttons = [...(dialogRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
-        const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-        if (index < 0 || (event.shiftKey && index === 0) || (!event.shiftKey && index === buttons.length - 1)) {
-          event.preventDefault();
-          (event.shiftKey ? buttons[buttons.length - 1] : buttons[0])?.focus({ preventScroll: true });
-        }
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus({ preventScroll: true });
-    };
-  }, []);
-
-  return createPortal(
-    <div
-      ref={dialogRef}
-      className="dashboard-image-lightbox"
-      role="dialog"
-      aria-modal="true"
-      aria-label={"Preview " + source.name}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      {total > 1 ? <div className="dashboard-image-lightbox-navigation">
-        <button type="button" aria-label="上一张图片" disabled={position === 0} onClick={() => onNavigate(-1)}>‹</button>
-        <span aria-live="polite">{position + 1} / {total}</span>
-        <button type="button" aria-label="下一张图片" disabled={position === total - 1} onClick={() => onNavigate(1)}>›</button>
-      </div> : null}
-      <button ref={closeButtonRef} className="dashboard-image-lightbox-close" type="button" aria-label="关闭图片预览" onClick={onClose}>×</button>
-      <div
-        ref={contentRef}
-        className="dashboard-image-lightbox-content"
-        onMouseDown={(event) => {
-          if (event.target === event.currentTarget) onClose();
-        }}
-        onTouchStart={(event) => {
-          const touch = event.touches[0];
-          touchStartRef.current = event.touches.length === 1 && touch && (window.visualViewport?.scale ?? 1) <= 1.01
-            ? { id: touch.identifier, x: touch.clientX, y: touch.clientY }
-            : null;
-        }}
-        onTouchMove={(event) => {
-          if (event.touches.length !== 1) touchStartRef.current = null;
-        }}
-        onTouchCancel={() => { touchStartRef.current = null; }}
-        onTouchEnd={(event) => {
-          const start = touchStartRef.current;
-          touchStartRef.current = null;
-          if (!start || event.touches.length !== 0 || (window.visualViewport?.scale ?? 1) > 1.01) return;
-          const touch = Array.from(event.changedTouches).find((item) => item.identifier === start.id);
-          if (!touch) return;
-          const direction = imageSwipeDirection(touch.clientX - start.x, touch.clientY - start.y);
-          if (direction === null) return;
-          if (event.cancelable) event.preventDefault();
-          onNavigate(direction);
-        }}
-      >
-        {previewUrl ? (
-          <img
-            src={previewUrl}
-            alt={source.name}
-            onLoad={(event) => { if (file) logImagePreviewResult("lightbox-loaded", file, event.currentTarget); }}
-            onError={(event) => { if (file) logImagePreviewResult("lightbox-failed", file, event.currentTarget); }}
-          />
-        ) : <span>{remoteError || "图片加载中…"}</span>}
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
 function downloadDebugLog(file: File): void | Promise<void> {
   if (isMobileApp()) return shareMobileBlob(file, file.name);
   const url = URL.createObjectURL(file);
@@ -446,278 +178,82 @@ type ComposerFieldsProps = TmuxMessageComposerProps & {
   assetResolving: boolean;
   attachmentProgress: Readonly<Record<string, AttachmentUploadProgress>>;
   onSendStart: () => void;
+  onScheduleStart: (at: number) => void;
   onImportAssets: (adoption: ComposerAssetAdoption) => Promise<void>;
   onDraftUserAction: () => void;
 };
 
-function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, disabled, sendDisabled, sending, placeholder, preparing, assetResolving, attachmentProgress, onSendStart, onSubmit, onSubmitCommand, onAttachmentError, onOpenFiles, onTerminalShortcut, onTerminalSequence, onScrollToTop, onScrollToBottom, onExportScrollDiagnostics, onImportAssets, onDraftUserAction }: ComposerFieldsProps): ReactElement {
+function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, disabled, sendDisabled, sending, codexCommandsEnabled, placeholder, preparing, assetResolving, attachmentProgress, onSendStart, onSubmit, onSubmitCommand, onAttachmentError, onOpenFiles, onTerminalShortcut, onTerminalSequence, onScrollToTop, onScrollToBottom, onExportScrollDiagnostics, onImportAssets, onDraftUserAction, onScheduleStart }: ComposerFieldsProps): ReactElement {
   const aui = useAui();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [directionPadOpen, setDirectionPadOpen] = useState(false);
+  const [directionPadShortcutMode, setDirectionPadShortcutMode] = useState<"closed" | "expanded">("closed");
   const [shortcutCategory, setShortcutCategory] = useState<ShortcutCategory>("favorites");
-  const [shortcutStore, setShortcutStore] = useState<ShortcutStore>(() => readShortcutConfigCache() ?? { groups: [], shortcuts: [] });
+  const { shortcutStore, composerShortcuts, handleShortcutUse } = useComposerShortcuts();
   const [preview, setPreview] = useState<{ items: ComposerPreviewItem[]; position: number } | null>(null);
   const [phoneTransferOpen, setPhoneTransferOpen] = useState(false);
+  const [editorExpanded, setEditorExpanded] = useState(false);
+  const compactComposerActions = useCompactComposerActions();
+  const [reservedComposerSize, setReservedComposerSize] = useState<{ height: number; marginTop: number; marginBottom: number } | null>(null);
+  useMobileBack(editorExpanded, () => setEditorExpanded(false), 40, { restoreFocus: false });
+  const [scheduleTime, setScheduleTime] = useState<ScheduleTime | null>(null);
+  const [scheduleError, setScheduleError] = useState("");
+  useMobileBack(scheduleTime !== null, () => setScheduleTime(null), 90);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [addingDroppedFiles, setAddingDroppedFiles] = useState(false);
+  const [pendingPastes, setPendingPastes] = useState(0);
+  const [pasteNotice, setPasteNotice] = useState(false);
+  const pasteActiveRef = useRef(true);
+  const pasteNoticeTimerRef = useRef(0);
+  const pasteQueueRef = useRef<ReturnType<typeof createPasteAttachmentQueue> | null>(null);
+  if (!pasteQueueRef.current) pasteQueueRef.current = createPasteAttachmentQueue(aui.composer, () => pasteActiveRef.current);
+  useEffect(() => {
+    pasteActiveRef.current = true;
+    return () => {
+      pasteActiveRef.current = false;
+      window.clearTimeout(pasteNoticeTimerRef.current);
+    };
+  }, []);
   useEffect(() => setPreview(null), [sessionId]);
-  const [codexSkills, setCodexSkills] = useState<CodexSkillOption[]>([]);
-  const [skillsLoading, setSkillsLoading] = useState(false);
-  const [skillsLoadError, setSkillsLoadError] = useState<string | null>(null);
-  const [skillsPickerOpen, setSkillsPickerOpen] = useState(false);
-  useMobileBack(skillsPickerOpen, () => setSkillsPickerOpen(false), 45);
   useMobileBack(shortcutsOpen, () => setShortcutsOpen(false), 61);
   useMobileBack(directionPadOpen, () => setDirectionPadOpen(false), 60, { escape: false, restoreFocus: false });
-  const [skillSearchQuery, setSkillSearchQuery] = useState("");
-  const [activeSkillIndex, setActiveSkillIndex] = useState(0);
-  const skillsRequestRef = useRef<AbortController | null>(null);
-  const skillsRequestSequenceRef = useRef(0);
-  const skillsRefreshTimerRef = useRef<number | null>(null);
-  const skillsSearchTimerRef = useRef<number | null>(null);
   const [debugLogActive, setDebugLogActive] = useState(() => isDebugLogCaptureActive());
   const [debugLogBusy, setDebugLogBusy] = useState(false);
   const inputDisabled = disabled || sending || preparing || debugLogBusy;
-  const controlsDisabled = disabled || sendDisabled || sending || preparing || debugLogBusy || addingDroppedFiles;
+  const addingAttachments = addingDroppedFiles || pendingPastes > 0;
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const commands = useComposerCommands({
+    input: inputRef,
+    enabled: codexCommandsEnabled && !!sessionId && !inputDisabled && !sendDisabled && !addingAttachments,
+    store: shortcutStore,
+    send: shortcut => {
+      void handleShortcutUse(shortcut.id);
+      return onSubmitCommand(shortcut.value);
+    },
+    clearQuery: text => {
+      if (aui.composer.getState().text !== text) return;
+      onDraftUserAction();
+      aui.composer.setText("");
+    },
+  });
+  const controlsDisabled = inputDisabled || sendDisabled || addingAttachments || commands.sending;
   const debugLogControlsDisabled = sending || preparing || debugLogBusy || (disabled && !debugLogActive);
   useEffect(() => {
     if (controlsDisabled) setDraggingFiles(false);
   }, [controlsDisabled]);
   const composerFormRef = useRef<HTMLFormElement | null>(null);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuard = useRef(createComposerImeGuard()).current;
-  const skillButtonRef = useRef<HTMLButtonElement | null>(null);
-  const skillSearchRef = useRef<HTMLInputElement | null>(null);
-  const skillPickerRef = useRef<HTMLDivElement | null>(null);
-  const inputSelectionRef = useRef<{ start: number; end: number } | null>(null);
-  const skillTriggerRangeRef = useRef<{ start: number; end: number } | null>(null);
+  const skills = useComposerSkills({
+    input: inputRef, sessionId, sessionCreatedAt,
+    getText: () => aui.composer.getState().text,
+    setText: text => aui.composer.setText(text),
+    onOpen: () => setDirectionPadOpen(false),
+  });
   const diagnosticActiveRef = useRef(diagnosticSessionActive);
   diagnosticActiveRef.current = diagnosticSessionActive;
-  const composerShortcuts = useMemo(() => {
-    const hasComposerGroup = shortcutStore.groups.some((group) => group.surface === "composer");
-    const composerGroupIds = new Set(shortcutStore.groups
-      .filter((group) => group.surface === "composer" && group.enabled)
-      .map((group) => group.id));
-    const hasServerConfig = hasComposerGroup;
-    const source = hasServerConfig
-      ? shortcutStore.shortcuts.filter((shortcut) => composerGroupIds.has(shortcut.groupId))
-      : [...DEFAULT_COMPOSER_SHORTCUTS];
-    return source.filter((shortcut) => shortcut.enabled).sort((left, right) => left.sortOrder - right.sortOrder);
-  }, [shortcutStore]);
-
-  const filteredCodexSkills = useMemo(
-    () => filterCodexSkills(codexSkills, skillSearchQuery),
-    [codexSkills, skillSearchQuery],
-  );
-
-  const loadCodexSkills = (targetSessionId: string): void => {
-    if (skillsRefreshTimerRef.current !== null) {
-      window.clearTimeout(skillsRefreshTimerRef.current);
-      skillsRefreshTimerRef.current = null;
-    }
-    if (skillsSearchTimerRef.current !== null) {
-      window.clearTimeout(skillsSearchTimerRef.current);
-      skillsSearchTimerRef.current = null;
-    }
-    skillsRequestRef.current?.abort();
-    const controller = new AbortController();
-    skillsRequestRef.current = controller;
-    const requestSequence = ++skillsRequestSequenceRef.current;
-    const cacheKey = "tmux-session:" + targetSessionId + ":" + (sessionCreatedAt ?? "unknown");
-    const cacheScope = getLocalDraftScope();
-    const saveNativeSkills = (skills: CodexSkillOption[]): void => {
-      if (import.meta.env.VITE_BRIDGE_MOBILE !== "true" || sessionCreatedAt === null) return;
-      void import("./composer-native-data.js")
-        .then((module) => module.saveNativeComposerSessionSkills(cacheScope, targetSessionId, sessionCreatedAt, skills))
-        .catch(() => {});
-    };
-    const cached = readCodexSkillCache(cacheKey, isCodexSkillList);
-    if (cached) {
-      saveNativeSkills(cached);
-      setCodexSkills(cached);
-      setSkillsLoading(false);
-      setSkillsLoadError(null);
-      skillsRequestRef.current = null;
-      return;
-    }
-    setSkillsLoading(true);
-    setSkillsLoadError(null);
-    const fetchLatest = (refreshAttempt: number): void => {
-      void fetchSessionCodexSkills(targetSessionId, controller.signal)
-        .then(({ skills, refreshing, fresh }) => {
-          if (controller.signal.aborted || requestSequence !== skillsRequestSequenceRef.current) return;
-          setCodexSkills(skills);
-          if (fresh) {
-            writeCodexSkillCache(cacheKey, skills, cacheScope);
-            saveNativeSkills(skills);
-          }
-          setSkillsLoading(false);
-          if (refreshing && refreshAttempt < 8) {
-            skillsRefreshTimerRef.current = window.setTimeout(() => {
-              skillsRefreshTimerRef.current = null;
-              fetchLatest(refreshAttempt + 1);
-            }, 750);
-          } else {
-            skillsRequestRef.current = null;
-          }
-        })
-        .catch((error: unknown) => {
-          if (controller.signal.aborted || requestSequence !== skillsRequestSequenceRef.current) return;
-          setSkillsLoadError(error instanceof Error ? error.message : "Could not load Codex skills.");
-          setSkillsLoading(false);
-          skillsRequestRef.current = null;
-        });
-    };
-    fetchLatest(0);
-  };
-
-  useEffect(() => {
-    skillsRequestSequenceRef.current += 1;
-    if (skillsRefreshTimerRef.current !== null) {
-      window.clearTimeout(skillsRefreshTimerRef.current);
-      skillsRefreshTimerRef.current = null;
-    }
-    if (skillsSearchTimerRef.current !== null) {
-      window.clearTimeout(skillsSearchTimerRef.current);
-      skillsSearchTimerRef.current = null;
-    }
-    skillsRequestRef.current?.abort();
-    skillsRequestRef.current = null;
-    setSkillsPickerOpen(false);
-    setSkillSearchQuery("");
-    setActiveSkillIndex(0);
-    inputSelectionRef.current = null;
-    skillTriggerRangeRef.current = null;
-    setCodexSkills([]);
-    setSkillsLoading(false);
-    setSkillsLoadError(null);
-    return () => {
-      skillsRequestSequenceRef.current += 1;
-      if (skillsRefreshTimerRef.current !== null) {
-        window.clearTimeout(skillsRefreshTimerRef.current);
-        skillsRefreshTimerRef.current = null;
-      }
-      if (skillsSearchTimerRef.current !== null) {
-        window.clearTimeout(skillsSearchTimerRef.current);
-        skillsSearchTimerRef.current = null;
-      }
-      skillsRequestRef.current?.abort();
-      skillsRequestRef.current = null;
-    };
-  }, [sessionId, sessionCreatedAt]);
-
-  const rememberComposerSelection = (): void => {
-    const input = inputRef.current;
-    if (!input) return;
-    inputSelectionRef.current = { start: input.selectionStart, end: input.selectionEnd };
-  };
-
-  const insertCodexSkill = (skill: CodexSkillOption): void => {
-    const text = aui.composer.getState().text;
-    const input = inputRef.current;
-    const savedSelection = inputSelectionRef.current;
-    const triggerRange = skillTriggerRangeRef.current;
-    const triggerIsCurrent = triggerRange !== null
-      && triggerRange.start >= 0
-      && triggerRange.end === triggerRange.start + 1
-      && text.slice(triggerRange.start, triggerRange.end) === "$";
-    const selection = triggerIsCurrent ? triggerRange : savedSelection;
-    const start = Math.max(0, Math.min(text.length, selection?.start ?? input?.selectionStart ?? text.length));
-    const end = Math.max(start, Math.min(text.length, selection?.end ?? input?.selectionEnd ?? start));
-    const before = text.slice(0, start);
-    const after = text.slice(end);
-    const token = "$" + skill.skillName;
-    const separator = /^\s/u.test(after) ? "" : " ";
-    const nextText = before + token + separator + after;
-    const nextCursor = before.length + token.length + separator.length;
-    aui.composer.setText(nextText);
-    setSkillsPickerOpen(false);
-    setSkillSearchQuery("");
-    inputSelectionRef.current = null;
-    skillTriggerRangeRef.current = null;
-    window.requestAnimationFrame(() => {
-      const currentInput = inputRef.current;
-      if (!currentInput) return;
-      currentInput.focus();
-      currentInput.setSelectionRange(nextCursor, nextCursor);
-    });
-  };
-
-  const closeSkillPicker = (returnFocus = true): void => {
-    setSkillsPickerOpen(false);
-    skillTriggerRangeRef.current = null;
-    if (returnFocus) window.requestAnimationFrame(() => skillButtonRef.current?.focus());
-  };
-
-  useEffect(() => {
-    if (!skillsPickerOpen) return;
-    const frame = window.requestAnimationFrame(() => {
-      if (!window.matchMedia("(pointer: coarse)").matches) skillSearchRef.current?.focus();
-    });
-    const closeOnEscape = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      event.preventDefault();
-      setSkillsPickerOpen(false);
-      skillTriggerRangeRef.current = null;
-      window.requestAnimationFrame(() => skillButtonRef.current?.focus());
-    };
-    const closeOnOutsidePointer = (event: PointerEvent): void => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (skillPickerRef.current?.contains(target) || skillButtonRef.current?.contains(target)) return;
-      setSkillsPickerOpen(false);
-      skillTriggerRangeRef.current = null;
-    };
-    document.addEventListener("keydown", closeOnEscape);
-    document.addEventListener("pointerdown", closeOnOutsidePointer);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      document.removeEventListener("keydown", closeOnEscape);
-      document.removeEventListener("pointerdown", closeOnOutsidePointer);
-    };
-  }, [skillsPickerOpen]);
-
-  useEffect(() => {
-    if (skillsPickerOpen) return;
-    skillsRequestSequenceRef.current += 1;
-    if (skillsRefreshTimerRef.current !== null) {
-      window.clearTimeout(skillsRefreshTimerRef.current);
-      skillsRefreshTimerRef.current = null;
-    }
-    if (skillsSearchTimerRef.current !== null) {
-      window.clearTimeout(skillsSearchTimerRef.current);
-      skillsSearchTimerRef.current = null;
-    }
-    skillsRequestRef.current?.abort();
-    skillsRequestRef.current = null;
-  }, [skillsPickerOpen]);
-
   useEffect(() => subscribeDebugLogCapture((active) => setDebugLogActive(active)), []);
 
   useEffect(() => () => cancelDebugLogCapture(), []);
-
-  useEffect(() => {
-    let cancelled = false;
-    let requestId = 0;
-    const refresh = (): void => {
-      const currentRequest = ++requestId;
-      void fetchShortcutConfig()
-        .then((nextStore) => {
-          if (!cancelled && currentRequest === requestId) setShortcutStore(nextStore);
-        })
-        .catch(() => {
-          // Keep a valid cached configuration; an empty store selects built-in defaults.
-        });
-    };
-    const unsubscribe = subscribeShortcutConfigInvalidation(() => {
-      setShortcutStore(readShortcutConfigCache() ?? { groups: [], shortcuts: [] });
-      refresh();
-    });
-    refresh();
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, []);
 
   useEffect(() => {
     const form = composerFormRef.current;
@@ -862,8 +398,11 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
       const viewport = window.visualViewport;
       const dialog = document.querySelector<HTMLElement>(".dashboard-shortcut-dialog");
       const dialogRect = dialog?.getBoundingClientRect();
-      const bottom = Math.max(0, workspaceRect.bottom - rect.top + 8);
-      const maxHeight = Math.max(0, rect.top - workspaceRect.top - 16);
+      const anchorTop = editorExpanded
+        ? form.querySelector<HTMLElement>(".dashboard-composer-actions")?.getBoundingClientRect().top ?? rect.top
+        : rect.top;
+      const bottom = Math.max(0, workspaceRect.bottom - anchorTop + 8);
+      const maxHeight = Math.max(0, anchorTop - workspaceRect.top - 16);
       document.documentElement.style.setProperty(
         "--dashboard-shortcut-bottom",
         bottom + "px",
@@ -906,7 +445,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
       document.documentElement.style.removeProperty("--dashboard-shortcut-bottom");
       document.documentElement.style.removeProperty("--dashboard-shortcut-max-height");
     };
-  }, [shortcutsOpen]);
+  }, [shortcutsOpen, editorExpanded]);
 
   const openShortcutPalette = (category: ShortcutCategory): void => {
     setDirectionPadOpen(false);
@@ -942,28 +481,23 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     }
   };
 
-  const handleShortcutUse = async (id: string): Promise<void> => {
-    setShortcutStore((current) => ({
-      ...current,
-      shortcuts: current.shortcuts.map((shortcut) => shortcut.id === id
-        ? { ...shortcut, operationCount: shortcut.operationCount + 1 }
-        : shortcut),
-    }));
-    try {
-      const updated = await recordShortcutUse(id);
-      setShortcutStore((current) => ({
-        ...current,
-        shortcuts: current.shortcuts.map((shortcut) => shortcut.id === id ? updated : shortcut),
-      }));
-    } catch {
-      // Keep the optimistic count; the next config refresh reconciles it.
-    }
-  };
-
   const composerShortcutsFor = (mode: "closed" | "expanded"): ShortcutDefinition[] =>
     composerShortcuts.filter((shortcut) => shortcut.displayMode === mode || shortcut.displayMode === "both");
 
-  const renderComposerAction = (shortcut: ShortcutDefinition): ReactElement | null => {
+  const activeComposerShortcuts = composerShortcutsFor(shortcutsOpen ? "expanded" : "closed");
+  const scrollShortcuts = composerShortcutsFor(directionPadShortcutMode).filter((shortcut) => shortcut.actionKey === "scroll-top" || shortcut.actionKey === "scroll-bottom");
+  const toolbarShortcuts = compactComposerActions
+    ? activeComposerShortcuts.filter((shortcut) => shortcut.actionKey !== "scroll-top" && shortcut.actionKey !== "scroll-bottom")
+    : [...activeComposerShortcuts];
+  if (!compactComposerActions) {
+    const firstScrollIndex = toolbarShortcuts.findIndex((shortcut) => shortcut.actionKey === "scroll-top" || shortcut.actionKey === "scroll-bottom");
+    const fileIndex = toolbarShortcuts.findIndex((shortcut) => shortcut.actionKey === "session-files");
+    if (firstScrollIndex !== -1 && fileIndex > firstScrollIndex) {
+      toolbarShortcuts.splice(firstScrollIndex, 0, toolbarShortcuts.splice(fileIndex, 1)[0]!);
+    }
+  }
+
+  const renderComposerAction = (shortcut: ShortcutDefinition, inDirectionPad = false): ReactElement | null => {
     const track = (): void => { void handleShortcutUse(shortcut.id); };
     const terminalAction = (value: string, closePalette = false): ReactElement => (
       <button key={shortcut.id} className={`dashboard-keybar-button is-icon${shortcut.actionKey === "terminal-enter" ? " is-enter" : ""}`} type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={controlsDisabled} onClick={() => { track(); if (closePalette) setShortcutsOpen(false); void onTerminalShortcut(value as TerminalShortcut); }}>
@@ -974,15 +508,17 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     );
     switch (shortcut.actionKey) {
       case "attachment":
-        return <ComposerPrimitive.AddAttachment key={shortcut.id} className="dashboard-keybar-button is-attachment" type="button" multiple disabled={controlsDisabled} onClick={track}>{shortcut.title === "附件" ? "＋" : shortcut.title}</ComposerPrimitive.AddAttachment>;
+        return <ComposerPrimitive.AddAttachment key={shortcut.id} className="dashboard-keybar-button is-attachment" type="button" multiple disabled={controlsDisabled} onClick={() => { releaseComposerSize(); track(); }}>{shortcut.title === "附件" ? "＋" : shortcut.title}</ComposerPrimitive.AddAttachment>;
       case "phone-transfer":
         return <button key={shortcut.id} className="dashboard-keybar-button is-phone-transfer" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={!sessionId || controlsDisabled} onClick={() => { track(); setShortcutsOpen(false); setDirectionPadOpen(false); setPhoneTransferOpen(true); }}>{shortcut.title || "手机"}</button>;
       case "skill-picker":
-        return <button key={shortcut.id} ref={skillButtonRef} className="dashboard-keybar-button is-skill-picker" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} aria-haspopup="dialog" aria-expanded={skillsPickerOpen} disabled={!sessionId || controlsDisabled} onPointerDown={rememberComposerSelection} onClick={() => { track(); openSkillsPicker(); }}>{shortcut.title || "$"}</button>;
+        return <button key={shortcut.id} ref={skills.button} className="dashboard-keybar-button is-skill-picker" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} aria-haspopup="dialog" aria-expanded={skills.isOpen} disabled={!sessionId || controlsDisabled} onPointerDown={skills.rememberSelection} onClick={() => { track(); skills.toggle(); }}>{shortcut.title || "$"}</button>;
       case "scroll-top":
-        return <button key={shortcut.id} className="dashboard-keybar-button is-icon is-scroll-jump" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.title} disabled={controlsDisabled} onClick={() => { track(); onScrollToTop(); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M12 19V8m0 0-5 5m5-5 5 5" /></svg></button>;
-      case "scroll-bottom":
-        return <button key={shortcut.id} className="dashboard-keybar-button is-icon is-scroll-jump" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.title} disabled={controlsDisabled} onClick={() => { track(); onScrollToBottom(); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19h14M12 5v11m0 0 5-5m-5 5-5-5" /></svg></button>;
+      case "scroll-bottom": {
+        const isTop = shortcut.actionKey === "scroll-top";
+        const label = isTop ? "滚动到顶部" : "滚动到底部";
+        return <button key={shortcut.id} className={inDirectionPad ? "dashboard-direction-pad-action" : "dashboard-keybar-button is-icon is-scroll-jump"} type="button" title={shortcut.detail || shortcut.title} aria-label={label} disabled={controlsDisabled} onPointerDown={inDirectionPad ? (event) => event.preventDefault() : undefined} onClick={() => { track(); if (inDirectionPad) setDirectionPadOpen(false); if (isTop) onScrollToTop(); else onScrollToBottom(); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d={isTop ? "M5 5h14M12 19V8m0 0-5 5m5-5 5 5" : "M5 19h14M12 5v11m0 0 5-5m-5 5-5-5"} /></svg></button>;
+      }
       case "session-files":
         return <button key={shortcut.id} className="dashboard-keybar-button is-files" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.title} disabled={!sessionId || controlsDisabled} onClick={() => { track(); onOpenFiles(); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9.5a1.5 1.5 0 0 1-1.5 1.5h-14a1.5 1.5 0 0 1-1.5-1.5z" /><path d="M3.5 8.5h17" /></svg></button>;
       case "debug-log":
@@ -1013,28 +549,6 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     }
   };
 
-  const skillPickerId = "tmux-skill-picker-" + (sessionId ?? "none").replace(/[^A-Za-z0-9_-]/g, "-");
-  const skillPickerListId = skillPickerId + "-list";
-  const openSkillsPicker = (triggerRange?: { start: number; end: number }): void => {
-    setDirectionPadOpen(false);
-    if (skillsPickerOpen) {
-      closeSkillPicker(false);
-      return;
-    }
-    if (triggerRange) {
-      skillTriggerRangeRef.current = triggerRange;
-      inputSelectionRef.current = { start: triggerRange.end, end: triggerRange.end };
-    } else {
-      skillTriggerRangeRef.current = null;
-      if (document.activeElement === inputRef.current) rememberComposerSelection();
-    }
-    inputRef.current?.blur();
-    setSkillSearchQuery("");
-    setActiveSkillIndex(0);
-    if (sessionId) loadCodexSkills(sessionId);
-    setSkillsPickerOpen(true);
-  };
-
   const handleFileDrag = (event: DragEvent<HTMLFormElement>): void => {
     if (!Array.from(event.dataTransfer.types).includes("Files")) return;
     event.preventDefault();
@@ -1042,10 +556,58 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     if (!controlsDisabled) setDraggingFiles(true);
   };
 
+  // Keep the terminal's flex allocation unchanged while the same form floats above it.
+  const releaseComposerSize = (): void => {
+    if (!editorExpanded) setReservedComposerSize(null);
+  };
+
+  const toggleEditorExpanded = (): void => {
+    if (editorExpanded) {
+      setEditorExpanded(false);
+      return;
+    }
+    const form = composerFormRef.current;
+    if (!form) return;
+    const style = getComputedStyle(form);
+    setReservedComposerSize({
+      height: form.getBoundingClientRect().height,
+      marginTop: parseFloat(style.marginTop) || 0,
+      marginBottom: parseFloat(style.marginBottom) || 0,
+    });
+    setEditorExpanded(true);
+  };
+
+  const renderEditorExpandAction = (inDirectionPad = false): ReactElement => (
+    <button
+      className={inDirectionPad ? "dashboard-direction-pad-action" : "dashboard-composer-expand dashboard-keybar-button"}
+      type="button"
+      aria-label={editorExpanded ? "收起编辑区域" : "全屏编辑"}
+      aria-pressed={inDirectionPad ? undefined : editorExpanded}
+      title={editorExpanded ? "收起编辑区域" : "在 Session 详情中全屏编辑"}
+      disabled={!sessionId}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => { if (inDirectionPad) setDirectionPadOpen(false); toggleEditorExpanded(); }}
+    ><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">{editorExpanded
+      ? <path d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5" />
+      : <path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5" />}
+    </svg></button>
+  );
+
   return (
     <>
+      {editorExpanded && reservedComposerSize ? <div
+        className="dashboard-composer-spacer"
+        aria-hidden="true"
+        style={{ height: reservedComposerSize.height, marginTop: reservedComposerSize.marginTop, marginBottom: reservedComposerSize.marginBottom }}
+      /> : null}
       <ComposerPrimitive.Root
-        className={"dashboard-composer" + (draggingFiles && !controlsDisabled ? " is-file-dragging" : "")}
+        className={"dashboard-composer" + (editorExpanded ? " is-editor-expanded" : reservedComposerSize ? " is-size-locked" : "") + (draggingFiles && !controlsDisabled ? " is-file-dragging" : "")}
+        style={!editorExpanded && reservedComposerSize ? {
+          height: reservedComposerSize.height,
+          marginTop: reservedComposerSize.marginTop,
+          marginBottom: reservedComposerSize.marginBottom,
+          boxSizing: "border-box",
+        } : undefined}
         ref={composerFormRef}
         onDragEnter={handleFileDrag}
         onDragOver={handleFileDrag}
@@ -1059,6 +621,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
           event.preventDefault();
           setDraggingFiles(false);
           if (controlsDisabled || files.length === 0) return;
+          releaseComposerSize();
           setAddingDroppedFiles(true);
           void Promise.all(files.map(async (file) => {
             try {
@@ -1073,8 +636,8 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             event.preventDefault();
             return;
           }
-          setSkillsPickerOpen(false);
-          skillTriggerRangeRef.current = null;
+          releaseComposerSize();
+          skills.close();
           if (aui.composer.getState().isEmpty) return;
           setShortcutsOpen(false);
           onSendStart();
@@ -1118,17 +681,20 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
                   type="button"
                   aria-label={"Remove " + attachment.name}
                   disabled={controlsDisabled}
-                  onClick={() => { onDraftUserAction(); if (remote && sessionId) void releaseComposerAsset(sessionId, remote.sessionCreatedAt, remote.assetId).catch(() => {}); }}
+                  onClick={() => { releaseComposerSize(); onDraftUserAction(); if (remote && sessionId) void releaseComposerAsset(sessionId, remote.sessionCreatedAt, remote.assetId).catch(() => {}); }}
                 >×</AttachmentPrimitive.Remove>
               </AttachmentPrimitive.Root>;
             }}
           </ComposerPrimitive.Attachments>
+          {pasteNotice ? <span className="dashboard-composer-paste-notice" role="status">图片已在附件中，无需重复粘贴</span> : null}
         </div>
         <div className="dashboard-composer-input-slot">
           <ComposerPrimitive.Input
             className="dashboard-composer-input"
             ref={inputRef}
             aria-label="Message the Codex session"
+            {...commands.aria}
+            title={codexCommandsEnabled ? "输入 / 选择命令，输入 $ 选择技能" : undefined}
             placeholder={placeholder}
             maxLength={8_000}
             minRows={2}
@@ -1139,36 +705,48 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             unstable_focusOnRunStart={false}
             unstable_focusOnScrollToBottom={false}
             unstable_focusOnThreadSwitched={false}
-            onInputCapture={onDraftUserAction}
+            onInputCapture={() => { releaseComposerSize(); onDraftUserAction(); }}
+            onPasteCapture={(event) => {
+              const files = Array.from(event.clipboardData.files);
+              if (!files.length) return;
+              releaseComposerSize();
+              if (!files.some((file) => file.type.startsWith("image/"))) return;
+              event.preventDefault();
+              event.stopPropagation();
+              onDraftUserAction();
+              setPendingPastes((count) => count + 1);
+              void pasteQueueRef.current!(files).then(({ duplicates, errors }) => {
+                if (!pasteActiveRef.current) return;
+                for (const error of errors) onAttachmentError(error instanceof Error ? error.message : "添加附件失败。");
+                if (duplicates) {
+                  setPasteNotice(true);
+                  window.clearTimeout(pasteNoticeTimerRef.current);
+                  pasteNoticeTimerRef.current = window.setTimeout(() => setPasteNotice(false), 3_000);
+                }
+              }).catch((error: unknown) => {
+                if (pasteActiveRef.current) onAttachmentError(error instanceof Error ? error.message : "添加附件失败。");
+              }).finally(() => {
+                if (pasteActiveRef.current) setPendingPastes((count) => count - 1);
+              });
+            }}
             onCompositionStart={() => imeGuard.start()}
             onCompositionEnd={(event) => imeGuard.end(event.timeStamp)}
             onKeyDownCapture={(event) => {
               // Leave the native IME action intact while keeping it away from the submit handler.
               if (imeGuard.isImeEnter(event.nativeEvent)) event.stopPropagation();
             }}
-            onKeyDown={(event) => {
-              if (isCodexSkillTrigger(event.nativeEvent)) {
-                const input = event.currentTarget;
-                const text = aui.composer.getState().text;
-                const start = Math.max(0, Math.min(text.length, input.selectionStart ?? text.length));
-                const end = Math.max(start, Math.min(text.length, input.selectionEnd ?? start));
-                const nextText = text.slice(0, start) + "$" + text.slice(end);
-                event.preventDefault();
-                aui.composer.setText(nextText);
-                const triggerRange = { start, end: start + 1 };
-                inputSelectionRef.current = { start: triggerRange.end, end: triggerRange.end };
-                skillTriggerRangeRef.current = triggerRange;
-                openSkillsPicker(triggerRange);
-                return;
-              }
+            onInput={event => {
+              commands.onInput(event);
+              skills.onInput(event);
             }}
-            onBlur={(event) => {
-              imeGuard.reset();
-              inputSelectionRef.current = {
-                start: event.currentTarget.selectionStart,
-                end: event.currentTarget.selectionEnd,
-              };
+            onKeyDown={event => {
+              commands.onKeyDown(event);
+              if (!event.defaultPrevented) skills.onKeyDown(event);
             }}
+            onSelect={event => {
+              if (event.currentTarget.selectionStart !== event.currentTarget.value.length) commands.close();
+            }}
+            onBlur={() => { imeGuard.reset(); skills.rememberSelection(); commands.close(); }}
             onFocus={() => {
               setDirectionPadOpen(false);
               if (!shortcutsOpen) return;
@@ -1176,94 +754,19 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
               setShortcutsOpen(false);
             }}
           />
-          {skillsPickerOpen ? (
-            <div
-              ref={skillPickerRef}
-              id={skillPickerId}
-              className="dashboard-skill-suggestions"
-              role="dialog"
-              aria-label="选择 Codex 技能"
-            >
-              <input
-                ref={skillSearchRef}
-                className="dashboard-skill-picker-search"
-                type="search"
-                aria-label="筛选技能"
-                aria-autocomplete="list"
-                aria-controls={skillPickerListId}
-                aria-activedescendant={filteredCodexSkills[activeSkillIndex]
-                  ? skillPickerListId + "-" + activeSkillIndex
-                  : undefined}
-                placeholder="搜索技能"
-                value={skillSearchQuery}
-                onChange={(event) => {
-                  setSkillSearchQuery(event.currentTarget.value);
-                  setActiveSkillIndex(0);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    closeSkillPicker();
-                    return;
-                  }
-                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                    if (filteredCodexSkills.length === 0) return;
-                    event.preventDefault();
-                    const direction = event.key === "ArrowDown" ? 1 : -1;
-                    setActiveSkillIndex((current) => (
-                      current + direction + filteredCodexSkills.length
-                    ) % filteredCodexSkills.length);
-                  } else if (event.key === "Enter") {
-                    event.preventDefault();
-                    const selected = filteredCodexSkills[activeSkillIndex];
-                    if (selected) insertCodexSkill(selected);
-                  }
-                }}
-              />
-              <div id={skillPickerListId} className="dashboard-skill-suggestions-list" role="listbox" aria-label="技能列表">
-                {skillsLoading ? (
-                  <div className="dashboard-skill-picker-message" role="status">正在读取技能…</div>
-                ) : skillsLoadError ? (
-                  <div className="dashboard-skill-picker-message is-error" role="status">{skillsLoadError}</div>
-                ) : filteredCodexSkills.length === 0 ? (
-                  <div className="dashboard-skill-picker-message" role="status">没有匹配的技能</div>
-                ) : (
-                  filteredCodexSkills.map((skill, index) => {
-                    return (
-                      <button
-                        key={skill.skillName}
-                        id={skillPickerListId + "-" + index}
-                        className={"dashboard-skill-suggestion" + (index === activeSkillIndex ? " is-active" : "")}
-                        type="button"
-                        role="option"
-                        aria-selected={index === activeSkillIndex}
-                        onPointerDown={(event) => event.preventDefault()}
-                        onPointerMove={() => setActiveSkillIndex(index)}
-                        onClick={() => insertCodexSkill(skill)}
-                      >
-                        <span className="dashboard-skill-suggestion-heading">
-                          <span className="dashboard-skill-suggestion-name">{skill.skillName}</span>
-                        </span>
-                        <span className="dashboard-skill-suggestion-description">
-                          {skill.descriptionZh}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          ) : null}
+          {commands.picker}
+          {skills.picker}
         </div>
         <div className="dashboard-composer-actions">
           <div className="dashboard-composer-keybar" role="toolbar" aria-label="Quick terminal keys">
-            {shortcutsOpen ? (
-              <>{composerShortcutsFor("expanded").map(renderComposerAction)}</>
-            ) : (
-              <>{composerShortcutsFor("closed").map(renderComposerAction)}</>
-            )}
+            {toolbarShortcuts.slice(0, 1).map((shortcut) => renderComposerAction(shortcut))}
+            <button className="dashboard-keybar-button is-icon dashboard-schedule-trigger" type="button" title="延迟发送" aria-label="延迟发送" disabled={controlsDisabled} onClick={() => {
+              setScheduleTime(delayedScheduleTime(60));
+              setScheduleError("");
+            }}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M12 7.5V12l3 2" /></svg></button>
+            {toolbarShortcuts.slice(1).map((shortcut) => renderComposerAction(shortcut))}
           </div>
+          {compactComposerActions ? null : renderEditorExpandAction()}
           <button
             className="dashboard-direction-pad-trigger dashboard-keybar-button"
             type="button"
@@ -1274,8 +777,9 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             disabled={controlsDisabled && !directionPadOpen}
             onClick={() => {
               inputRef.current?.blur();
+              if (!directionPadOpen) setDirectionPadShortcutMode(shortcutsOpen ? "expanded" : "closed");
               setShortcutsOpen(false);
-              setSkillsPickerOpen(false);
+              skills.close();
               setDirectionPadOpen((open) => !open);
             }}
           ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 7 3-3 3 3M9 17l3 3 3-3M7 9l-3 3 3 3m10-6 3 3-3 3" /></svg></button>
@@ -1283,15 +787,39 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             className="dashboard-compose-send"
             type="button"
             disabled={controlsDisabled}
-            aria-label={sendDisabled ? "等待连接恢复后发送" : addingDroppedFiles ? "正在添加附件" : sending || preparing ? "正在发送" : "发送消息"}
+            aria-label={sendDisabled ? "等待连接恢复后发送" : addingAttachments ? "正在添加附件" : sending || preparing ? "正在发送" : "发送消息"}
             title={sendDisabled ? "连接不可用，恢复后可发送" : undefined}
-          ><span className="dashboard-send-label">{addingDroppedFiles ? "添加附件中…" : assetResolving ? "准备附件…" : sending || preparing ? "发送中…" : "发送"}</span><span aria-hidden="true">↑</span></ComposerPrimitive.Send>
+          ><span className="dashboard-send-label">{addingAttachments ? "添加附件中…" : assetResolving ? "准备附件…" : sending || preparing ? "发送中…" : "发送"}</span><span aria-hidden="true">↑</span></ComposerPrimitive.Send>
         </div>
       </ComposerPrimitive.Root>
+      {scheduleTime ? createPortal(<div className="dashboard-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setScheduleTime(null); }}>
+        <form className="dashboard-modal dashboard-schedule-modal" role="dialog" aria-modal="true" aria-labelledby="schedule-send-title" onSubmit={(event) => {
+          event.preventDefault();
+          const { at, error } = resolveScheduleTime(scheduleTime);
+          if (aui.composer.getState().isEmpty) { setScheduleError("请输入内容或添加附件。"); return; }
+          if (at === null) { setScheduleError(error); return; }
+          setScheduleTime(null);
+          onScheduleStart(at);
+          aui.composer.send();
+        }}>
+          <h2 id="schedule-send-title">延迟发送</h2>
+          <ScheduleTimePicker value={scheduleTime} onChange={(value) => { setScheduleTime(value); setScheduleError(""); }} />
+          <p>按设备本地时间发到当前 pane，不检查 Codex 状态。</p>
+          {scheduleError ? <p role="alert" className="dashboard-schedule-error">{scheduleError}</p> : null}
+          <div className="dashboard-schedule-modal-actions">
+            <button type="button" onClick={() => setScheduleTime(null)}>取消</button>
+            <button className="primary" type="submit" disabled={controlsDisabled || resolveScheduleTime(scheduleTime).at === null}>确认</button>
+          </div>
+        </form>
+      </div>, document.body) : null}
       {directionPadOpen ? <TmuxDirectionPad
         disabled={controlsDisabled}
         onClose={() => setDirectionPadOpen(false)}
         onTerminalShortcut={onTerminalShortcut}
+        actions={compactComposerActions ? <>
+          {renderEditorExpandAction(true)}
+          {scrollShortcuts.map((shortcut) => renderComposerAction(shortcut, true))}
+        </> : undefined}
       /> : null}
       {preview ? <ImageLightbox
         source={preview.items[preview.position]!}
@@ -1392,7 +920,13 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
       attachmentUploads.current.clear();
     };
   }, [props.sessionId]);
+  const schedulePending = useRef<{ id: string; at: number } | null>(null);
+  const scheduleRequestId = useRef<string | null>(null);
+  const scheduledUploadPaths = useRef(new WeakMap<File, string>());
+  const scheduledSharedPaths = useRef(new Map<string, { messageId: string; path: string; name: string; contentType: string; sizeBytes: number }>());
   const submitRef = useRef(props.onSubmit);
+  const scheduleRef = useRef(props.onSchedule);
+  scheduleRef.current = props.onSchedule;
   const attachmentErrorRef = useRef(props.onAttachmentError);
   const forwardConsumedRef = useRef(props.onSessionFileForwardConsumed);
   const processedForwardIdRef = useRef<string | null>(null);
@@ -1419,9 +953,11 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
       const upload = new AbortController();
       attachmentUploads.current.add(upload);
       try {
-        const path = await uploadAttachment(attachment.file, upload.signal, (progress) => {
+        const cachedPath = schedulePending.current ? scheduledUploadPaths.current.get(attachment.file) : undefined;
+        const path = cachedPath ?? await uploadAttachment(attachment.file, upload.signal, (progress) => {
           setAttachmentProgress((current) => ({ ...current, [attachment.id]: progress }));
         });
+        if (schedulePending.current) scheduledUploadPaths.current.set(attachment.file, path);
         setAttachmentProgress((current) => {
           const next = { ...current };
           delete next[attachment.id];
@@ -1439,6 +975,7 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
           return next;
         });
         setPreparing(false);
+        schedulePending.current = null;
         attachmentErrorRef.current(error instanceof Error ? error.message : "Attachment upload failed.");
         throw error;
       } finally {
@@ -1455,6 +992,7 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
         return { content: [] };
       }
 
+      const pendingSchedule = schedulePending.current;
       const originalMessageText = userMessage.content
         .filter((part) => part.type === "text")
         .map((part) => part.text)
@@ -1491,8 +1029,11 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
           resolved = new Map(items.map((item) => [item.assetId, item]));
         }
         if (sharedAssets.length) setAssetResolving(true);
-        const sharedResolved = sharedAssets.length && props.sessionId && props.sessionCreatedAt !== null && draftScopeAtSend
-          ? await resolveSharedComposerAttachments(draftScopeAtSend, props.sessionId, props.sessionCreatedAt, sharedAssets.map((asset) => asset.messageId)) : [];
+        const missingShared = pendingSchedule ? sharedAssets.filter((asset) => !scheduledSharedPaths.current.has(asset.messageId)) : sharedAssets;
+        const newlyResolved = missingShared.length && props.sessionId && props.sessionCreatedAt !== null && draftScopeAtSend
+          ? await resolveSharedComposerAttachments(draftScopeAtSend, props.sessionId, props.sessionCreatedAt, missingShared.map((asset) => asset.messageId), Boolean(pendingSchedule)) : [];
+        if (pendingSchedule) for (const item of newlyResolved) scheduledSharedPaths.current.set(item.messageId, item);
+        const sharedResolved = pendingSchedule ? sharedAssets.map((asset) => scheduledSharedPaths.current.get(asset.messageId)!) : newlyResolved;
         if (!mountedRef.current || contextKeyRef.current !== contextAtSend || getLocalDraftScope() !== draftScopeAtSend) throw new Error("Bridge、设备或 Session 已变化，附件未发送。");
         const sharedById = new Map(sharedResolved.map((item) => [item.messageId, item]));
         const uploadedAttachments = userMessage.attachments.flatMap((attachment) => {
@@ -1526,7 +1067,9 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
           : "";
         const text = [messageText, imageNote, fileNote].filter(Boolean).join("\n\n");
         if (!mountedRef.current || contextKeyRef.current !== contextAtSend || getLocalDraftScope() !== draftScopeAtSend) throw new Error("Bridge、设备或 Session 已变化，消息未发送。");
-        result = await submitRef.current(text);
+        result = pendingSchedule
+          ? await scheduleRef.current(pendingSchedule.id, messageText, uploadedAttachments, pendingSchedule.at)
+          : await submitRef.current(text);
       } catch (error) {
         const message = error instanceof Error ? error.message : "草稿附件处理失败，请重试。";
         attachmentErrorRef.current(message);
@@ -1534,6 +1077,12 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
       } finally {
         setAssetResolving(false);
         setPreparing(false);
+        schedulePending.current = null;
+      }
+      if (result.ok && pendingSchedule) {
+        scheduleRequestId.current = null;
+        scheduledUploadPaths.current = new WeakMap();
+        scheduledSharedPaths.current.clear();
       }
 
       if (result.ok && props.sessionId && mountedRef.current && contextKeyRef.current === contextAtSend && getLocalDraftScope() === draftScopeAtSend) {
@@ -1725,13 +1274,12 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
               }
               if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
             }
-            for (const file of imported.legacyFiles) {
-              await composer.addAttachment(file);
-              if (cancelled || contextKeyRef.current !== contextKey || forward.scope !== getLocalDraftScope()) return;
-            }
             if (imported.text) composer.setText(appendComposerTransferText(composer.getState().text, imported.text));
             processedForwardIdRef.current = forward.id;
             forwardConsumedRef.current(forward.id);
+            if (imported.needsUpgrade) attachmentErrorRef.current(imported.text.trim()
+              ? "文字已加入；附件需升级 Bridge，原件保留。"
+              : "附件未加入，请升级 Bridge；原件仍在共享空间。");
           } catch (error) {
             if (!cancelled) {
               attachmentErrorRef.current(error instanceof Error ? error.message : "共享空间内容导入失败。");
@@ -1845,6 +1393,12 @@ function ScopedTmuxMessageComposer(props: TmuxMessageComposerProps): ReactElemen
         onDraftUserAction={() => { draftUserAction.current = true; draftUserRevision.current += 1; }}
         onSendStart={() => {
           if (!runtime.thread.composer.getState().isEmpty) setPreparing(true);
+        }}
+        onScheduleStart={(at) => {
+          const id = scheduleRequestId.current ?? `scheduled-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          scheduleRequestId.current = id;
+          schedulePending.current = { id, at };
+          setPreparing(true);
         }}
       />
     </AssistantRuntimeProvider>

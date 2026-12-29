@@ -91,7 +91,7 @@ bun run mobile:ios:testflight -- --build-number 3 --archive-only
 bun run mobile:ios:testflight -- --upload-only --archive-path 'ios/App/build/testflight/Bridge-<时间>.xcarchive' --internal-only
 ```
 
-也可以通过环境变量给 `xcodebuild` 提供 App Store Connect API Key；脚本只传递路径、Key ID 和 Issuer ID，不读取或保存 `.p8` 内容：
+也可以通过环境变量配置 App Store Connect API Key。Xcode 使用路径和标识完成上传，群组核对客户端只在签发短期请求令牌时读取私钥。私钥内容和令牌不写入上传状态或数据库。
 
 ```bash
 APP_STORE_CONNECT_API_KEY_PATH=/private/keys/AuthKey_ABC123.p8 \
@@ -100,7 +100,13 @@ APP_STORE_CONNECT_API_ISSUER_ID=00000000-0000-0000-0000-000000000000 \
 bun run mobile:ios:testflight -- --build-number 4 --internal-only
 ```
 
-上传命令成功只表示 Apple 已接收交付，仍需在 App Store Connect → TestFlight 等待 Processing 完成，处理可能出现的 Export Compliance，然后把构建加入 Internal Testing 组。`--internal-only` 适合本人验证，安装仍需在 iPhone 上安装 TestFlight 并用有权访问该 App Store Connect App 的 Apple Account 接受邀请。每次重编译都要递增 `CFBundleVersion`；不能用相同构建号重复上传。
+### 内部测试群组和出口合规
+
+- 直接运行 `--internal-only` 上传并配置 API Key 时，Xcode 归档上传结束后释放签名锁，脚本继续等待 Apple 处理并核对内部群组。仅使用 Xcode 登录账号时请在 App Store Connect 确认分发。仅检查配置或归档不会触发群组操作。
+- 通过 App 管理或旧 TestFlight 页面上传时，由 Bridge 进程跟踪群组，上传脚本不重复处理。默认复用当前 App 下名为「测试」的内部群组，可用 `FEISHU_CODEX_BRIDGE_IOS_TESTFLIGHT_BETA_GROUP_NAME` 指定其他现有内部群组。不会创建新群组或邀请测试人员。
+- 按 Bundle ID、iOS 平台、版本及构建号核对目标。开启自动分发的群组由 Apple 分发，其余群组在构建可测试后提交关联。只有在[群组构建列表](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-betagroups-_id_-builds)中读到该构建的标识才显示「已加入」。
+- Apple 处理状态 `VALID` 与[内测状态](https://developer.apple.com/documentation/appstoreconnectapi/internalbetastate)分开判断。缺少出口合规信息时，请在 TestFlight 打开对应构建，按实际加密情况[填写声明或关联获批文件](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-export-compliance-information-for-beta-builds/)。程序不会代填声明。审核中或未确认时保留原构建。
+- 命令行退出码 `2` 表示已上传、尚未确认群组分发。App 管理会保存分组状态，处理完合规事项后可刷新状态重新核对原构建，失败后的重查间隔至少为 30 秒。不要为此重复上传同一个构建号。
 
 TestFlight 的管理入口是顶部导航的“App 管理”。基础信息保存在 Bridge SQLite 的 `mobile_apps` 表中，iOS 配置仍包含源码目录、Xcode 工程、构建输出目录、Bundle ID、Team、Scheme、Configuration、Target、Info.plist 路径和内部测试开关；上传时浏览器只提交表记录的 `appId`，服务端按记录调用受控脚本，不接受浏览器传入任意命令。旧 TestFlight 页面仍可访问，App Store Connect API Key 仍从 Bridge 进程环境读取，不写入数据库。
 
@@ -235,6 +241,12 @@ App 启动时订阅 Apple MetricKit 的系统崩溃诊断；诊断交付后保�
 
 iOS App 的 `SSH / Mac` 入口会打开原生工作区：支持密码登录、未加密 Ed25519/ECDSA 私钥登录、首次主机密钥确认、交互式 PTY、终端 resize、连接后命令、主机配置保存，以及从 Tmux 页面打开全屏或半屏工作区。可在手机上生成 Ed25519 密钥，或通过系统文件选择器导入私钥；公钥可查看和复制，并需添加到 SSH 主机的 `~/.ssh/authorized_keys`。私钥材料与元数据分离保存到 `WhenUnlockedThisDeviceOnly` Keychain，不进入 WebView；RSA、加密私钥暂不支持。主机密钥显示稳定的 OpenSSH `SHA256:` 指纹，并按规范化主机和端口持久保存已确认的公钥；相同主机密钥自动信任，变化时才重新确认。密码只通过一次性原生调用进入连接对象，不写入 WebView 存储；主机配置只保存主机、端口、用户名、密钥 ID 和启动命令等非敏感元数据。普通进入工作区会自动载入最近保存且有可用私钥的主机并连接；管理模式才打开主机设置。主机设置默认不读取或展开 Bridge Session；可按需展开绑定，或从已选 Tmux Session 打开时自动读取。iOS 使用 Keychain 中的 Bridge token 校验绑定的 `bridgeOrigin + SSH host/port/user + sessionId + createdAt`，身份不一致则拒绝 API 绑定。
 
+在「管理主机和密钥」中，点铅笔编辑原记录，修改地址、端口或用户名不会新增一条。要创建独立配置，请点「添加另一台主机」。主机行的垃圾桶只删除这条连接配置。即使删除最后一台主机，Keychain 中的私钥和已信任的服务器指纹仍然保留。删除 Siri 默认主机后恢复自动选择。私钥区的「删除私钥」有独立确认，会解除所有引用该私钥的主机关联。
+
+SSH 登录后，点终端左上方的「tmux」或当前会话名，按名称或目录搜索、刷新和切换目标。列表来自这次 SSH 登录的主机，未配对 Bridge 也能用。从普通 Shell 首次选择时，App 在原 SSH 连接上另开一个 PTY，保留原来的 Shell。切换或返回时只操作已核对的客户端。目标已重建或状态不明确时，请先刷新确认。会话切换保留当前工作区内各自的草稿和待发送附件。返回 Shell 不会结束 tmux 会话。
+
+在 tmux 实时画面内单指上滑可回看当前窗格的输出，继续上滑查看更早的内容，下滑回到底部或点「返回实时」即可回到最新输出。也可以像以前一样下拉或点顶部时钟进入回看，这两种入口仍按系统滚动方向浏览。回看只读取当前屏幕和 tmux 保留的最近 1,000 行历史，实时输出会继续接收。普通 Shell 仍使用本地滚动历史。半屏模式可以用顶部拖动条调整高度。
+
 iOS Composer 将内容写入当前 SSH 终端；附件经 SFTP 分块上传到当前 SSH 主机，并在内容中附上远端路径。多行内容和附件需要终端启用括号粘贴模式；上传失败或写入结果未知时保留草稿并提示。Session 文件页目前提供只读目录列表，完整预览、上传和下载仍需跟进；Session 列表和 identity 校验仍是只读绑定层。原生 SSH 依赖的 SwiftTerm、SwiftNIO SSH 和固定 revision 的 NIOSFTP 已加入 Xcode App target；Xcode 依赖解析、编译、真实 Mac `sshd`/tmux 和 iPhone 触摸/软键盘验收必须分别完成，不能用浏览器或源码检查替代。
 
 ## Android SSH 工作区
@@ -261,7 +273,28 @@ Git 状态包含工作区、暂存区及未跟踪文件，Diff/文本预览沿�
 
 Android 原生 SSH Composer 的“调试日志”按钮首次点击开始记录，再次点击停止并直接复制 JSON；若断线后停在主机或连接设置页，可使用“停止并复制诊断日志”。原有“导出滚动日志”仍可保存文件。记录覆盖 Activity/工作区与系统文件选择器生命周期、SSH 连接与重连阶段、会话断开来源、心跳、前台服务及网络类型变化；进程重建后继续记录，并在系统提供时附上退出原因。报告包括设备型号、Android/App 版本和电池优化状态，不采集其他应用或系统全量 logcat、SSH 地址、用户名、命令、终端文本、密码或私钥，异常只保留类型和固定错误类别。Activity 事件最多保留最近 800 条，数据保存在 App 私有存储；开始新记录会覆盖上一次记录。
 
-App 内置页面，不使用 Capacitor `server.url` 加载远端网页，也不允许远程站点进入具有原生插件权限的主 WebView。网页依旧使用原来的 Cookie 配对；App 使用独立设备 Bearer 凭据并保留服务端的设备撤销机制。终端和事件流使用短期、限定路径的一次性连接票据，长期凭据不放入链接。
+App 页面从安装包内置资源或 App 私有目录中已验签的完整资源包加载，不使用 Capacitor `server.url` 加载远端网页，也不允许远程站点进入具有原生插件权限的主 WebView。网页依旧使用原来的 Cookie 配对；App 使用独立设备 Bearer 凭据并保留服务端的设备撤销机制。终端和事件流使用短期、限定路径的一次性连接票据，长期凭据不放入链接。
+
+## App Web 资源更新
+
+iOS 和 Android 的 App 都可以在不重装原生壳的情况下更新页面资源。资源包是当前手机 Web 构建生成的完整静态文件集合，带有构建号、原生 API 版本、最低 App 构建号、Bridge 协议要求、功能清单和更新说明。原生 App 内置页面签名公钥；手机先校验签名，再逐文件校验 SHA-256，验证通过后才会把资源包标记为待启用。下载包保存于 App 私有目录，不进入设备备份。
+
+首次构建或轮换页面签名密钥时，在受信任的开发 Mac 上运行 `bun run mobile:web:key`。私钥保存在 `~/.config/feishu-codex-bridge/web-signing/private.pem`，不要提交或公开；请安全备份。若私钥丢失，已安装 App 不会接受新密钥签署的包，需要通过一次新的原生 App 安装更新公钥。
+
+在“App 管理”的 bjump 卡片或详情中选择“打包 Web 资源”，填写更新说明并确认后，服务会使用该 App 配置的同一份双端源码构建、签名并发布到当前 Bridge。页面显示当前版本、进度、结果和构建日志；版本号会大于当前发布版及本机已同步的内置页面构建号。构建或验签失败时保留原发布版，正在构建时不能重复发布或编辑该 App 配置。该入口需要两端标识均为 `dev.feishu.codex.bridge`、源码目录一致，并使用现有的匹配签名密钥；不会自动生成新密钥。
+
+手机须已安装包含 `BridgeWebUpdate` 且内置同一公钥的原生版本，连接目标 Bridge 后在连接管理的“应用更新”中检查、下载并启用页面包。旧安装包缺少插件或公钥、或包含尚未修复的 iOS 原生路径校验问题时，须先安装包含对应原生修复的新版 App；仅发布 Web 资源不能修复已安装的原生代码。发布状态只表示服务端资源可下载，不代表手机已更新或完成真机验收。
+
+也可以手动先构建，检查输出的版本号和 SHA-256 摘要，再单独发布该摘要：
+
+```bash
+bun run mobile:web:build -- --notes "页面更新说明"
+bun run mobile:web:publish <构建输出的完整摘要>
+```
+
+构建不会自动发布。默认发布目录与 Bridge 服务使用的 `runtime/mobile-web-updates` 相同；特殊安装布局可通过 `BRIDGE_WEB_RELEASE_DIR` 显式指定。发布后，已配对 App 在进入前台或恢复连接时检查所选 Bridge，手机维护页面也可手动检查和下载。切换 Bridge 只切换 API 连接，不会替另一个 Bridge 自动更换本机页面包；仅接受由内置公钥签署且满足当前 App 和 Bridge 最低版本要求的资源包。
+
+下载的包先保留为待启用版本；用户可在空闲时立即启用，也可在下次启动时启用。新版本须在 30 秒内完成页面初始化，超时或进程中断会拒绝本次试运行并恢复上一可用版本；首次更新前仍可恢复安装包内置页面。环境维护页提供手动回退，iOS 主屏幕快捷操作和 Android 启动器快捷方式也可触发回退。资源包更新保留当前页面格式约定，改动原生插件、权限或原生代码仍需重新构建并安装 App；新增 Bridge API 时先部署兼容后端，再发布声明了最低协议和功能要求的页面包。
 
 ## 手机适配与凭据
 
@@ -288,11 +321,11 @@ App 内置页面，不使用 Capacitor `server.url` 加载远端网页，也不�
 - Capacitor 原生日志关闭，避免插件参数或结果中的设备凭据进入调试日志。iOS 提供局域网用途说明和有限 ATS 私网异常；Android 开启 LAN 所需的 cleartext，连接页限制 HTTP 目的地址。
 - 安全区使用 iOS `env(safe-area-inset-*)` 和 Capacitor Android SystemBars 注入的 `--safe-area-inset-*`。软键盘、横竖屏和终端滚动仍需真机验收。
 
-原生源码在 `android/`、`ios/`。Gradle wrapper、SPM manifest 和自定义插件纳入版本控制；同步后的 Web 资源、构建缓存、个人 SDK 路径、签名文件和本机工程状态由 `.gitignore` 排除。修改前端后重新执行 `mobile:build`，再在 IDE 运行，避免安装包携带旧页面。
+原生源码在 `android/`、`ios/`。Gradle wrapper、SPM manifest 和自定义插件纳入版本控制；同步后的 Web 资源、构建缓存、个人 SDK 路径、签名文件和本机工程状态由 `.gitignore` 排除。开发或构建新原生 App 时仍执行 `mobile:build`，把最新页面同步进安装包；已安装 App 的纯 Web 改动可按上方流程构建并发布签名资源包。
 
 ## 环境隔离与后端兼容
 
-- 环境按钮切换的是 API；App 始终使用安装包内置页面，不会自动加载 5173 的最新网页或 7310 的旧网页。环境弹窗默认显示 App 安装版本；内置页面构建和后端版本可展开“版本详情”查看。
+- 环境按钮切换的是 API；App 使用当前已验签的本地页面包，并通过已配对 Bridge 下载更新，不会把 5173 或 7310 的远端网页直接装入主 WebView。环境弹窗默认显示 App 安装版本；当前页面构建和后端版本可展开“版本详情”查看。
 - 切换前独立验证目标，离线或协议不兼容时保持原环境；缺少/失效的目标凭据才进入配对。有写请求尚未结束时需等待；探测期间禁止新的业务写请求，提交后回到根页，防止旧页面/迟到上传分块使用新后端。
 - App 草稿与业务缓存按服务器、安装实例和授权设备隔离。切换环境保留各自草稿；注销或凭据失效清理当前作用域，其他环境与主题保留。浏览器原有按设备隔离的 Task/History 草稿继续使用原作用域。
 - 无作用域的旧数据不自动归入新环境，避免同名 session/thread 混用；旧数据暂留到注销/失效清理。新 tmux 草稿和附件保留 7 天。服务端没有设备作用域时不会降级到共用存储键，会提示草稿不能跨重启保存。

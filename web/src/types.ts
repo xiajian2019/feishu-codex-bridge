@@ -125,12 +125,28 @@ export type CodexResetCreditConsumeOutcome =
   | "alreadyRedeemed"
   | "unknown";
 
+export interface CodexResetCreditSchedule {
+  id: string;
+  homeId: string;
+  creditId: string;
+  creditTitle: string;
+  scheduledAt: number;
+  expiresAt: number | null;
+  status: "scheduled" | "preparing" | "sending" | "retry_wait" | "success" | "nothing_to_reset" | "no_credit" | "failed" | "missed" | "cancelled" | "unconfirmed";
+  outcome: CodexResetCreditConsumeOutcome | null;
+  error: string | null;
+  canCancel: boolean;
+}
+
 export interface CodexUsageAccount {
   homeId: string;
   label: string;
   available: boolean;
   checkedAt: string;
   renewalAt?: string | null;
+  resetCreditsUpdatedAt?: string;
+  resetCreditsCached?: boolean;
+  resetCreditSchedules?: CodexResetCreditSchedule[];
   quota?: {
     ordinaryUsageAllowed?: boolean | null;
     planType?: string | null;
