@@ -14,6 +14,21 @@ html.bridge-mobile-app #root {
 }
 html.bridge-mobile-app .system-navigation-shell { top: var(--bridge-safe-top); }
 html.bridge-mobile-app .system-navigation-shell.is-collapsed { left: var(--bridge-safe-left); }
+/* Paint the status bar with the sticky menu without adding a second inset. */
+html.bridge-mobile-app .system-navigation-shell:not(.is-collapsed) {
+  background: var(--card);
+  backdrop-filter: none;
+}
+html.bridge-mobile-app .system-navigation-shell:not(.is-collapsed)::before {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  left: 0;
+  height: var(--bridge-safe-top);
+  background: inherit;
+  content: "";
+  pointer-events: none;
+}
 /* The tmux detail shell owns the bottom edge; keep its composer from being
    lifted by the root's global safe-area padding when the keyboard is hidden. */
 html.bridge-mobile-app.tmux-terminal-detail #root { padding-bottom: 0; }

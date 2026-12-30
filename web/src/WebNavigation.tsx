@@ -290,7 +290,7 @@ export function WebNavigation(): ReactElement {
     : null;
 
   return (
-    <div className={`system-navigation-shell${collapsed ? " is-collapsed" : ""}${location.pathname === "/composer-transfer" ? " is-composer-transfer" : ""}`}>
+    <div className={`system-navigation-shell${collapsed ? " is-collapsed" : ""}`}>
       <nav className="web-navigation" aria-label="系统页面">
         <button
           className="web-navigation-toggle"
