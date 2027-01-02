@@ -29,8 +29,17 @@ export class DemoBrowserAccess {
   }
   allows(demoId: string, cookie: string | undefined): boolean {
     this.prune();
+    return this.connectionAuthorization(demoId, cookie) !== null;
+  }
+
+  // Long-lived audio connections must stay bound to the original Demo grant.
+  // Do not scan all other devices and tickets on every 80 ms playback packet.
+  connectionAuthorization(demoId: string, cookie: string | undefined): (() => boolean) | null {
     const token = cookie?.split(";").map((item) => item.trim()).find((item) => item.startsWith(`bridge_demo_${demoId}=`))?.split("=")[1];
-    const grant = token ? this.sessions.get(token) : null;
-    return grant?.demoId === demoId;
+    if (!token) return null;
+    const grant = this.sessions.get(token);
+    if (!grant || grant.demoId !== demoId) return null;
+    const valid = () => this.sessions.get(token) === grant && grant.expires > this.now() && grant.authorized();
+    return valid() ? valid : null;
   }
 }

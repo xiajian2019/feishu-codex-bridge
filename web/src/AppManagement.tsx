@@ -3,6 +3,7 @@ import {
   buildMobileAppOnAndroid, buildMobileAppWeb, createMobileApp, fetchMobileApps, installMobileAppOnIos, testflightBusy, updateMobileApp, uploadMobileAppToTestflight,
   type MobileAppInput, type MobileAppView,
 } from "./api.js";
+import { AppWebUpdateDialog, publishedWebRelease, type SubmittedWebBuild } from "./AppWebUpdateDialog.js";
 import { downloadBridgeFile, isMobileApp } from "./mobile-runtime.js";
 import "./app-management.css";
 
@@ -68,6 +69,8 @@ export function AppManagement(): ReactElement {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [webTarget, setWebTarget] = useState<MobileAppView | null>(null);
   const [webNotes, setWebNotes] = useState("");
+  const [submittedWebBuild, setSubmittedWebBuild] = useState<SubmittedWebBuild | null>(null);
+  const published = publishedWebRelease(apps, submittedWebBuild);
   const selected = apps.find((view) => view.app.id === selectedId) ?? null;
   const visibleApps = useMemo(() => {
     const query = filter.trim().toLocaleLowerCase();
@@ -89,10 +92,10 @@ export function AppManagement(): ReactElement {
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
-    if (!apps.some((view) => testflightBusy(view.ios?.testflight) || view.ios?.deviceInstall.state === "running" || view.android?.build.state === "running" || view.web?.state === "running")) return;
-    const timer = window.setInterval(() => { void load(); }, 3_000);
-    return () => window.clearInterval(timer);
-  }, [apps, load]);
+    if (loading || !apps.some((view) => testflightBusy(view.ios?.testflight) || view.ios?.deviceInstall.state === "running" || view.android?.build.state === "running" || view.web?.state === "running")) return;
+    const timer = window.setTimeout(() => { void load(); }, 3_000);
+    return () => window.clearTimeout(timer);
+  }, [apps, load, loading]);
 
   const openNew = (): void => { setEditing(null); setForm({ ...emptyForm, ios: { ...emptyIos } }); setFormOpen(true); setError(""); };
   const openEdit = (view: MobileAppView): void => { setEditing(view.app.id); setForm(appToForm(view)); setFormOpen(true); setError(""); };
@@ -138,8 +141,17 @@ export function AppManagement(): ReactElement {
     event.preventDefault();
     if (!webTarget || !webNotes.trim() || busyId) return;
     setBusyId(webTarget.app.id); setError("");
-    try { await buildMobileAppWeb(webTarget.app.id, webNotes.trim()); setWebTarget(null); await load(); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "页面资源构建启动失败。"); }
+    try {
+      const notes = webNotes.trim();
+      const accepted = await buildMobileAppWeb(webTarget.app.id, notes);
+      setSubmittedWebBuild({
+        appId: webTarget.app.id, startedAt: accepted.web?.startedAt, previousRevision: webTarget.web?.latest?.revision, notes,
+      });
+      // Keep polling the accepted job even if the first list refresh fails.
+      setApps(current => current.map(view => view.app.id === accepted.app.id ? accepted : view));
+      setWebTarget(null);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "页面资源构建启动失败。"); }
     finally { setBusyId(null); }
   };
   const downloadApk = async (view: MobileAppView): Promise<void> => {
@@ -161,7 +173,8 @@ export function AppManagement(): ReactElement {
         <div className="delivery-actions"><button className="primary" type="submit" disabled={Boolean(busyId) || !webNotes.trim()}>{busyId ? "正在启动…" : "开始打包并发布"}</button><button type="button" disabled={Boolean(busyId)} onClick={() => setWebTarget(null)}>取消</button></div>
       </form>
     </section>
-  </div> : null;
+  </div> : published && !formOpen
+    ? <AppWebUpdateDialog release={published} onClose={() => setSubmittedWebBuild(null)} /> : null;
 
   if (selected) return <><AppDetail view={selected} busy={busyId === selected.app.id} error={error} onBack={() => setSelectedId(null)} onEdit={() => openEdit(selected)} onRefresh={() => void load()} onUpload={() => void upload(selected)} onBuild={() => void buildAndroid(selected)} onDownload={() => void downloadApk(selected)} onInstall={() => void installSelected(selected, load, setError, setBusyId)} onWebBuild={() => openWebBuild(selected)} />{webDialog}{formOpen ? <AppFormDialog form={form} editing={Boolean(editing)} busy={busyId === "form"} error={error} onChange={setForm} onClose={() => setFormOpen(false)} onSubmit={save} /> : null}</>;
   return <main className="page-main app-management-page">
@@ -197,7 +210,7 @@ function AppDetail({ view, busy, error, onBack, onEdit, onRefresh, onUpload, onB
       {view.web ? <section className="app-management-delivery-card web-card"><div className="delivery-card-heading"><div><span className="platform-chip web">iOS · Android</span><h2>Web 资源更新</h2></div><span className={`delivery-state ${view.web.state === "failed" ? "is-error" : ""}`}>{view.web.state === "running" ? "打包发布中" : view.web.state === "failed" ? "发布失败" : view.web.latest ? "已发布" : "尚未发布"}</span></div>
         {view.web.latest ? <><dl className="delivery-card-stats"><div><dt>页面版本</dt><dd>{view.web.latest.build}</dd></div><div><dt>资源大小</dt><dd>{formatBytes(view.web.latest.size)}</dd></div></dl><p className="delivery-card-note">更新说明：{view.web.latest.notes}</p></> : <p className="delivery-card-note">尚未发布页面资源包。</p>}
         <div className="delivery-actions app-management-web-actions"><button className="primary" type="button" disabled={busy || !view.web.available} title={view.web.unavailableReason} onClick={onWebBuild}>{view.web.state === "running" ? "打包发布中…" : "打包并发布 Web 资源"}</button></div>
-        {view.web.unavailableReason ? <p className="delivery-card-note">{view.web.unavailableReason}</p> : null}<p className="delivery-card-note">构建完成后发布至当前 Bridge；手机在连接管理中检查、下载并启用。原生功能或签名公钥变更仍需更新安装包。</p>
+        {view.web.unavailableReason ? <p className="delivery-card-note">{view.web.unavailableReason}</p> : null}<p className="delivery-card-note">发布成功后，支持页面更新的手机 App 可在弹窗中直接更新，也可稍后在“应用更新”中下载。原生功能或签名公钥变更仍需更新安装包。</p>
         {view.web.message ? <p className={`delivery-message${view.web.state === "failed" ? " is-error" : ""}`} role="status">{view.web.message}</p> : null}{view.web.log ? <details className="android-build-log"><summary>页面资源构建日志</summary><pre>{view.web.log}</pre></details> : null}
       </section> : null}
     </div><section className="app-management-preservation"><strong>现有更新入口保持不变</strong><span>Android Bridge自更新仍在手机环境切换窗口中；iOS OTA仍在系统设置和iPhone页面中。这里新增的是按App管理的发布/下载入口，不会替代或关闭原有能力。</span></section>

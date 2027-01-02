@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 
 import { StateDatabase } from "../src/db.js";
-import { startTerminalHeartbeat, TmuxDashboardApi, type TerminalHeartbeatPeer, type TmuxDashboardApiOptions } from "../src/tmux-dashboard-api.js";
-import { selectForegroundCodexProcess, type TmuxReviewPaneSnapshot } from "../src/tmux-dashboard.js";
+import { newWorktreeChoice, startTerminalHeartbeat, TmuxDashboardApi, type TerminalHeartbeatPeer, type TmuxDashboardApiOptions } from "../src/tmux-dashboard-api.js";
+import { capturePaneView, selectForegroundCodexProcess, type TmuxReviewPaneSnapshot } from "../src/tmux-dashboard.js";
+import { foregroundProcess } from "../src/tmux-pane-evidence.js";
+import type { LiveSessionSource } from "../src/tmux-live-session.js";
 import {
   parseTmuxReviewDiffLines,
   reviewAnchorMismatch,
@@ -186,7 +188,8 @@ function reviewPane(root: string, options: {
   };
 }
 
-function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot) {
+function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot, liveCodexProcess?: LiveSessionSource["liveCodexProcess"]) {
+  const unused = async (): Promise<never> => { throw new Error("Unexpected live terminal operation"); };
   const db = new StateDatabase(":memory:");
   databases.push(db);
   const session = { id: "$1", name: "review-ws-fixture", cwd: root, createdAt: 1, windows: 1, attachedClients: 0 };
@@ -194,7 +197,12 @@ function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot
   const socket = new FakeReviewWebSocket();
   const pasted: Array<{ paneId: string; text: string }> = [];
   const entered: string[] = [];
+  const enteredAt: number[] = [];
   const attachWrites: string[] = [];
+  let authorized = true;
+  let sessionCreatedAt = session.createdAt;
+  let paneView = { screen: "› Ask Codex to do anything\n", cursorX: 2, cursorY: 0, height: 24, width: 80 };
+  let beforeConfirmation: (() => void) | undefined;
   let currentPane = initialPane;
   let paneSequence: TmuxReviewPaneSnapshot[] = [];
   const terminal = {
@@ -204,6 +212,10 @@ function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot
   };
   const api = new TmuxDashboardApi({
     db,
+    liveSession: liveCodexProcess ? {
+      liveCodexProcess, readSessionPane: unused, captureLivePane: unused,
+      sendSessionKey: unused, pasteTextToPane: unused, sendEnterToPane: unused,
+    } : undefined,
     terminalRuntime: {
       spawn: (() => ({
         terminal,
@@ -214,9 +226,10 @@ function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot
     },
     operations: {
       createSession: async () => session,
-      findSession: async () => session,
+      findSession: async () => ({ ...session, createdAt: sessionCreatedAt }),
       killSession: async () => undefined,
       listSessions: async () => [session],
+      capturePaneView: async () => paneView,
       inspectReviewPane: async () => {
         if (paneSequence.length > 0) currentPane = paneSequence.shift()!;
         return currentPane;
@@ -227,8 +240,10 @@ function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot
         pasted.push({ paneId, text });
       },
       sendEnterToPane: async (paneId, beforeEnter) => {
+        beforeConfirmation?.();
         await beforeEnter?.();
         entered.push(paneId);
+        enteredAt.push(Date.now());
       },
     },
   });
@@ -238,13 +253,19 @@ function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot
     socket,
     pasted,
     entered,
+    enteredAt,
     attachWrites,
+    beforeConfirmation(callback: () => void): void { beforeConfirmation = callback; },
+    setAuthorized(value: boolean): void { authorized = value; },
+    setSessionCreatedAt(value: number): void { sessionCreatedAt = value; },
+    setPaneView(screen: string, cursorY = 0): void { paneView = { ...paneView, screen, cursorY }; },
     setPane(pane: TmuxReviewPaneSnapshot): void { currentPane = pane; paneSequence = []; },
     setPaneSequence(sequence: TmuxReviewPaneSnapshot[]): void { paneSequence = [...sequence]; },
-    async open(): Promise<void> {
+    async open(targetSocket = socket): Promise<void> {
       const openTerminal = (api as unknown as {
         openTerminal(client: WebSocket, data: {
           sessionId: string;
+          sessionCreatedAt: number;
           sessionRecordId: string;
           deviceId: string | null;
           cols: number;
@@ -252,20 +273,22 @@ function createReviewWsHarness(root: string, initialPane: TmuxReviewPaneSnapshot
           isAuthorized(): boolean;
         }): Promise<void>;
       }).openTerminal.bind(api);
-      await openTerminal(socket as unknown as WebSocket, {
+      await openTerminal(targetSocket as unknown as WebSocket, {
         sessionId: session.id,
+        sessionCreatedAt: session.createdAt,
         sessionRecordId: sessionRecord.record_id,
         deviceId: null,
         cols: 80,
         rows: 24,
-        isAuthorized: () => true,
+        isAuthorized: () => authorized,
       });
     },
   };
 }
 
-async function waitForReviewSubmission(socket: FakeReviewWebSocket, requestId: string): Promise<Record<string, unknown>> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
+async function waitForReviewSubmission(socket: FakeReviewWebSocket, requestId: string, timeoutMs = 4_000): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     const response = socket.sent.filter((frame): frame is string => typeof frame === "string")
       .map((frame) => JSON.parse(frame) as Record<string, unknown>)
       .find((frame) => frame.type === "submission-result" && frame.requestId === requestId);
@@ -609,6 +632,211 @@ describe("Tmux Git review API", () => {
     expect(storage.getItem("bridge:tmux-git-review-pending:v1")).toContain(markerId);
     removePendingGitReviewDelivery(markerId, storage);
     expect(storage.getItem("bridge:tmux-git-review-pending:v1")).toBe("[]");
+  });
+});
+
+describe("tmux /new automatic confirmation", () => {
+  const menu = [
+    "  Where should the new conversation run?", "", "",
+    "\x1b[7m› 1. Use current Git worktree  Keep using the current working directory\x1b[0m",
+    "  2. Create new Git worktree   Create a separate checkout of this repository",
+    "", "  Press enter to confirm or esc to go back",
+  ].join("\r\n");
+  const createSelected = menu.replace("› 1.", "  1.").replace("  2.", "› 2.");
+
+  async function waitForFirstEnter(harness: ReturnType<typeof createReviewWsHarness>) {
+    for (let attempt = 0; attempt < 200 && !harness.attachWrites.includes("\r"); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    expect(harness.attachWrites).toContain("\r");
+  }
+
+  for (const type of ["command", "submit"] as const) {
+    it("waits for the /new menu, then confirms the current worktree once via " + type, async () => {
+      const harness = createReviewWsHarness("/tmp", reviewPane("/tmp"));
+      await harness.open();
+      harness.socket.receive({ type, requestId: type, text: "/new" });
+      await waitForFirstEnter(harness);
+      harness.setPaneView("› /new\n");
+      await new Promise(resolve => setTimeout(resolve, 1_250));
+      expect(harness.entered).toEqual([]);
+      const appeared = Date.now();
+      harness.setPaneView(menu);
+      expect((await waitForReviewSubmission(harness.socket, type)).ok).toBe(true);
+      expect(harness.attachWrites).toEqual(["\u001b[200~/new\u001b[201~", "\r"]);
+      expect(harness.entered).toEqual(["%3"]);
+      expect(harness.enteredAt[0]!).toBeGreaterThanOrEqual(appeared);
+      harness.socket.close();
+    });
+  }
+
+  for (const scenario of ["same child", "replaced child", "other foreground group", "no child"] as const) {
+    it("handles a slash-picker /new when tmux reports bash: " + scenario, async () => {
+      const pane = { ...reviewPane("/tmp", { foregroundCodex: null }), currentCommand: "bash" };
+      const stamp = "Thu Dec 31 22:10:00 2026";
+      const probes: string[] = [];
+      let childPid = 152;
+      const harness = createReviewWsHarness("/tmp", pane, async current => {
+        probes.push(current.paneId);
+        const rows = [
+          "501 100 1 100 150 ttysfixture Ss 1000 0.0 " + stamp + " zsh",
+          "501 150 100 150 150 ttysfixture S+ 1000 0.0 " + stamp + " bash",
+        ];
+        if (scenario !== "no child") {
+          const group = scenario === "other foreground group" ? 151 : 150;
+          rows.push("501 " + childPid + " 150 " + group + " 150 ttysfixture S+ 1000 0.0 " + stamp + " codex");
+        }
+        return foregroundProcess(rows.join("\n"), current, 501);
+      });
+      await harness.open();
+      harness.socket.receive({ type: "command", requestId: scenario, text: "/new" });
+      await waitForFirstEnter(harness);
+      harness.setPaneView(menu);
+      if (scenario === "replaced child") childPid++;
+      const result = await waitForReviewSubmission(harness.socket, scenario);
+      expect(result.ok).toBe(scenario === "same child");
+      expect(harness.entered).toEqual(scenario === "same child" ? ["%3"] : []);
+      expect(probes).toEqual(scenario === "same child" || scenario === "replaced child" ? ["%3", "%3"] : ["%3"]);
+      harness.socket.close();
+    });
+  }
+
+  it("stops watching without pressing Enter if /new completes without a menu", async () => {
+    const harness = createReviewWsHarness("/tmp", reviewPane("/tmp"));
+    await harness.open();
+    harness.socket.receive({ type: "command", requestId: "already", text: "/new" });
+    await waitForFirstEnter(harness);
+    harness.setPaneView("› /new\n› Ask Codex to do anything\n", 1);
+    expect((await waitForReviewSubmission(harness.socket, "already", 8_000)).ok).toBe(true);
+    harness.setPaneView(menu);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(harness.entered).toEqual([]);
+    harness.socket.close();
+  }, 10_000);
+
+  it("never confirms a pre-existing menu or starts a watcher for other commands", async () => {
+    const harness = createReviewWsHarness("/tmp", reviewPane("/tmp"));
+    await harness.open();
+    harness.setPaneView(menu);
+    harness.socket.receive({ type: "command", requestId: "stale", text: "/new" });
+    expect((await waitForReviewSubmission(harness.socket, "stale")).ok).toBe(false);
+    expect(harness.attachWrites).toEqual([]);
+    harness.socket.receive({ type: "command", requestId: "other", text: "/new extra" });
+    expect((await waitForReviewSubmission(harness.socket, "other")).ok).toBe(true);
+    expect(harness.attachWrites).toEqual(["\u001b[200~/new extra\u001b[201~", "\r"]);
+    expect(harness.entered).toEqual([]);
+    harness.socket.close();
+  });
+
+  for (const scenario of ["create", "selection changed", "menu gone", "new keystroke"] as const) {
+    it("withholds Enter when the worktree choice is unsafe: " + scenario, async () => {
+      const harness = createReviewWsHarness("/tmp", reviewPane("/tmp"));
+      await harness.open();
+      harness.socket.receive({ type: "command", requestId: scenario, text: "/new" });
+      await waitForFirstEnter(harness);
+      harness.setPaneView(scenario === "create" ? createSelected : menu);
+      harness.beforeConfirmation(() => {
+        if (scenario === "selection changed") harness.setPaneView(createSelected);
+        if (scenario === "menu gone") harness.setPaneView("› other draft");
+        if (scenario === "new keystroke") harness.socket.receive({ type: "key", key: "codex-escape" });
+      });
+      expect((await waitForReviewSubmission(harness.socket, scenario)).ok).toBe(false);
+      expect(harness.entered).toEqual([]);
+      harness.socket.close();
+    });
+  }
+
+  it("reports an unverified Codex target instead of sending a delayed Enter", async () => {
+    const harness = createReviewWsHarness("/tmp", reviewPane("/tmp", { foregroundCodex: null }));
+    await harness.open();
+    harness.socket.receive({ type: "command", requestId: "not-codex", text: "/new" });
+    const result = await waitForReviewSubmission(harness.socket, "not-codex");
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("无法确认目标 Codex");
+    expect(harness.entered).toEqual([]);
+    harness.socket.close();
+  });
+
+  it("cancels when another Web client sends terminal input to the same Session", async () => {
+    const harness = createReviewWsHarness("/tmp", reviewPane("/tmp"));
+    const other = new FakeReviewWebSocket();
+    await harness.open();
+    await harness.open(other);
+    harness.socket.receive({ type: "command", requestId: "other-client", text: "/new" });
+    await waitForFirstEnter(harness);
+    other.receive({ type: "input", data: "x" });
+    expect((await waitForReviewSubmission(harness.socket, "other-client")).ok).toBe(false);
+    expect(harness.entered).toEqual([]);
+    other.close();
+    harness.socket.close();
+  });
+
+  for (const scenario of ["pane", "process", "session", "input", "authorization"] as const) {
+    it("withholds the delayed Enter when " + scenario + " changes", async () => {
+      const harness = createReviewWsHarness("/tmp", reviewPane("/tmp"));
+      await harness.open();
+      harness.socket.receive({ type: "command", requestId: scenario, text: "/new" });
+      await waitForFirstEnter(harness);
+      harness.setPaneView(menu);
+      if (scenario === "pane") harness.setPane(reviewPane("/tmp", { paneId: "%8" }));
+      if (scenario === "process") harness.setPane(reviewPane("/tmp", { foregroundCodex: { ...foregroundCodex, pid: foregroundCodex.pid + 1 } }));
+      if (scenario === "session") harness.setSessionCreatedAt(2);
+      if (scenario === "input") harness.socket.receive({ type: "input", data: "x" });
+      if (scenario === "authorization") harness.setAuthorized(false);
+      if (scenario === "authorization") {
+        await new Promise(resolve => setTimeout(resolve, 1_150));
+      } else {
+        expect((await waitForReviewSubmission(harness.socket, scenario)).ok).toBe(false);
+      }
+      expect(harness.entered).toEqual([]);
+      harness.socket.close();
+    });
+  }
+
+  it("samples just the visible pane and rejects a changed session, another pane and copy mode", async () => {
+    const session = { id: "$1", createdAt: 10, name: "fixture", cwd: "/tmp", windows: 1, attachedClients: 1 };
+    const commands: string[][] = [];
+    let identity = "10\t%3\t0";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(((args: string[]) => {
+      commands.push(args);
+      return { stdout: { text: async () => "2\t0\t24\t80\t" + identity + "\n" + menu },
+        stderr: { text: async () => "" }, exited: Promise.resolve(0) };
+    }) as never);
+    try {
+      const view = await capturePaneView("%3", session);
+      expect(view).toMatchObject({ height: 24, width: 80, screen: menu });
+      expect(newWorktreeChoice(view)).toBe("current");
+      expect(commands).toHaveLength(1);
+      expect(commands[0]!.join(" ")).toContain("display-message -p -t $1");
+      expect(commands[0]!.join(" ")).toContain("capture-pane -p -e -t %3 -S 0");
+      for (identity of ["11\t%3\t0", "10\t%4\t0", "10\t%3\t1"]) {
+        await expect(capturePaneView("%3", session)).rejects.toThrow();
+      }
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
+  it("recognizes the active /new worktree choice, not a transcript, /fork or another question", () => {
+    const read = (screen: string) => newWorktreeChoice({ screen, cursorX: 0, cursorY: 0, height: 24, width: 80 });
+    expect(read(menu)).toBe("current");
+    expect(read(createSelected)).toBe("create");
+    expect(read("Where should the new conversation run?\n\n› 1. Use current Git worktree\n  2. Create new Git worktree\n")).toBe("current");
+    expect(read([
+      "Where should the new conversation", "run?", "› 1. Use current Git", "worktree",
+      "Keep using the current working directory", "2. Create new Git worktree",
+      "Create a separate checkout of this", "repository in another directory",
+      "↑↓ to move · enter to select · esc to cancel",
+    ].join("\n"))).toBe("current");
+    expect(read("Where should the new conversation run\n› 1. Use current Git worktree  Keep usi\n  2. Create new Git worktree   Create a…")).toBe("current");
+    expect(read(menu + "\n$ shell")).toBeNull();
+    expect(read("› /new")).toBeNull();
+    expect(read(menu + "\n› /new")).toBeNull();
+    expect(read(menu + "\nWould you like to run this command?\n› 1. Yes")).toBeNull();
+    expect(read(menu.replace("new conversation", "forked conversation"))).toBeNull();
+    expect(read(menu.replace("›", " "))).toBeNull();
+    expect(read(menu.replace("  2.", "› 2."))).toBeNull();
+    expect(read(menu.replace("Create new Git worktree", "Other"))).toBeNull();
   });
 });
 

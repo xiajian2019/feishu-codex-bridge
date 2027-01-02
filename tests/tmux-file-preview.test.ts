@@ -46,7 +46,7 @@ it("previews one authorized Session or temporary file and binds its stream to th
       const response = await post(path);
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toContain("no-store");
-      return await response.json() as { downloadUrl: string; type: string; content?: string };
+      return await response.json() as { downloadUrl: string; type: string; content?: string; inlineHtml?: boolean };
     };
     expect((await post(note, {})).status).toBe(401);
     expect((await post(note, device)).status).toBe(403);
@@ -109,15 +109,43 @@ it("previews one authorized Session or temporary file and binds its stream to th
     expect((await fetch(api + "/files/upload?path=" + encodeURIComponent(temp), { method: "POST", headers: { ...live, "X-File-Name": "no.txt" }, body: "no" })).status).toBe(400);
     const listing = await (await fetch(api + "/files", { headers: device })).json();
     expect(listing).toMatchObject({ session: { id: "$7", createdAt: 42 } });
+
+    const report = "<!doctype html><style>p { color: teal }</style><p>报告</p><script>document.title='ready'</script>";
+    const reportPath = join(temp, "report.HTM");
+    await writeFile(reportPath, report);
+    const html = await describe(reportPath);
+    expect(html).toMatchObject({ type: "text", content: report, inlineHtml: true });
+    const frame = (url: string, credentials = device, dest = "iframe") => fetch(base + url + "?inline=html", {
+      headers: { ...credentials, "Sec-Fetch-Dest": dest },
+    });
+    const rendered = await frame(html.downloadUrl);
+    expect(rendered.status).toBe(200);
+    expect(rendered.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(rendered.headers.get("content-disposition")).toContain("inline");
+    expect(rendered.headers.get("referrer-policy")).toBe("no-referrer");
+    const policy = rendered.headers.get("content-security-policy")!;
+    for (const rule of ["sandbox allow-scripts", "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
+      "img-src data:", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'"]) expect(policy).toContain(rule);
+    expect(policy).not.toContain("allow-same-origin");
+    expect(await rendered.text()).toBe(report);
+    expect((await frame(html.downloadUrl, other)).status).toBe(404);
+    expect((await frame(html.downloadUrl, device, "document")).headers.get("content-type")).toBe("application/octet-stream");
+    expect((await frame((await describe("index.ts")).downloadUrl)).headers.get("content-type")).toBe("application/octet-stream");
+    expect((await describe("index.html")).inlineHtml).toBe(true);
+    await writeFile(reportPath, "changed");
+    expect((await frame(html.downloadUrl)).status).toBe(409);
+
     for (const [name, value, type] of [
       ["sample.png", "\x89PNG\r\n\x1a\n", "image"], ["doc.pdf", "%PDF-1.4", "pdf"],
       ["file.bin", "x\0y", "binary"], ["index.html", "<script>alert(1)</script>", "text"],
+      ["binary.html", "x\0y", "binary"], ["big.html", "x".repeat(2 * 1024 * 1024 + 1), "binary"],
       ["fake.pdf", "<script>alert(1)</script>", "text"], ["image.svg", "<svg></svg>", "text"], ["big.log", "x".repeat(2 * 1024 * 1024 + 1), "binary"],
     ] as const) {
       const path = join(temp, name);
       await writeFile(path, Buffer.from(value, "latin1"));
       const result = await describe(path);
       expect(result.type).toBe(type);
+      if (name !== "index.html") expect(result.inlineHtml).toBeUndefined();
       if (type !== "text") expect(result.content).toBeUndefined();
       const inline = await fetch(base + result.downloadUrl + "?inline=pdf", { headers: device });
       expect(inline.headers.get("content-type")).toBe(type === "pdf" ? "application/pdf" : "application/octet-stream");

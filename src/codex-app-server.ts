@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 
+import { readUsageDays, type UsageCheckpoint, type UsageReading } from "./codex-daily-usage.js";
 import { buildCodexEnvironment } from "./codex-worker.js";
 import type { BridgeConfig } from "./types.js";
 
@@ -200,6 +201,8 @@ export interface CodexAppServerClientOptions {
   clientVersion?: string;
   /** Mutating reset-credit RPCs stay disabled unless a confirmed UI action opts in. */
   allowRateLimitResetCreditConsumption?: boolean;
+  /** Only for the disposable Home created by the session usage reader. */
+  isolatedUsageProvider?: string;
 }
 
 export interface CodexAppServerQueryClient {
@@ -288,6 +291,7 @@ export class CodexAppServerClient implements CodexAppServerQueryClient {
   private initialized = false;
   private initialization: Promise<void> | null = null;
   private closed = false;
+  private onTokenUsage?: (params: Record<string, unknown>) => void;
 
   constructor(options: CodexAppServerClientOptions) {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
@@ -297,7 +301,15 @@ export class CodexAppServerClient implements CodexAppServerQueryClient {
       title: options.clientTitle ?? "Feishu Codex Bridge",
       version: options.clientVersion ?? "0.1.0",
     };
-    this.child = spawn(options.executable, buildCodexAppServerArgs(), {
+    const args = buildCodexAppServerArgs();
+    if (options.isolatedUsageProvider) {
+      const provider = JSON.stringify(options.isolatedUsageProvider);
+      // No credentials, user hooks, or real inference endpoint in the replay process.
+      args.push("-c", "features.hooks=false", "-c", "features.apps=false", "-c", "features.memories=false",
+        "-c", "mcp_servers={}", "-c", `model_provider=${provider}`,
+        "-c", `model_providers={${provider}={name="Usage",base_url="http://127.0.0.1:1/v1"}}`);
+    }
+    this.child = spawn(options.executable, args, {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -338,6 +350,75 @@ export class CodexAppServerClient implements CodexAppServerQueryClient {
       });
     }
     return this.initialization;
+  }
+
+  /** All resume/fork operations here run on the disposable copy. Never start a turn. */
+  public static async replayUsage(
+    executable: string, directory: string, thread: CodexThread, provider: string, signal: AbortSignal,
+  ): Promise<UsageReading | null> {
+    signal.throwIfAborted();
+    const client = new CodexAppServerClient({
+      executable, cwd: directory, isolatedUsageProvider: provider, clientName: "bridge_usage_summary",
+      env: { PATH: "/usr/bin:/bin", CODEX_HOME: directory, CODEX_SQLITE_HOME: directory },
+      requestTimeoutMs: 5_000,
+    });
+    let closing: Promise<void> | undefined;
+    const abort = (): void => { closing = client.close(); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await client.initialize();
+      const read = (lastTurnId?: string) => client.usageCheckpoint(thread.id, provider, directory, lastTurnId);
+      const latest = await read();
+      if (!latest) return null;
+      return await readUsageDays(thread, latest,
+        cursor => client.listThreadTurns(thread.id, { cursor, limit: 200, itemsView: "notLoaded", sortDirection: "asc" }),
+        read, signal);
+    } finally {
+      signal.removeEventListener("abort", abort);
+      await (closing ?? client.close());
+    }
+  }
+
+  private async usageCheckpoint(
+    threadId: string, provider: string, cwd: string, lastTurnId?: string,
+  ): Promise<UsageCheckpoint | null> {
+    // A fork's new ID isn't known until the reply. A notification can arrive
+    // before the reply, in the same stdout chunk, or just after it.
+    const early = new Map<string, UsageCheckpoint>();
+    let expected: string | undefined;
+    let finish!: (value: UsageCheckpoint | null) => void;
+    const usage = new Promise<UsageCheckpoint | null>((resolve) => { finish = resolve; });
+    this.onTokenUsage = ({ threadId: id, turnId, tokenUsage }) => {
+      if (typeof id !== "string" || typeof turnId !== "string" || !turnId) return;
+      const point = { turnId, total: asRecord(tokenUsage).total };
+      if (expected === id) finish(point);
+      else if (!expected) early.set(id, point);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const options = { threadId, cwd, approvalPolicy: "never", sandbox: "read-only" };
+      // On the bundled CLI, excludeTurns suppresses the fork's usage replay.
+      const result = asRecord(lastTurnId
+        ? await this.request("thread/fork", { ...options, lastTurnId, excludeTurns: false })
+        : await this.request("thread/resume", { ...options, excludeTurns: true }));
+      const reply = asRecord(result.thread);
+      if (typeof reply.id !== "string" || result.modelProvider !== provider) return null;
+      if (lastTurnId ? reply.forkedFromId !== threadId || reply.id === threadId : reply.id !== threadId) return null;
+      expected = reply.id;
+      const earlyPoint = early.get(reply.id);
+      if (!earlyPoint) timer = setTimeout(() => finish(null), 500);
+      const point = earlyPoint ?? await usage;
+      if (!lastTurnId || !point) return point;
+      const turns = reply.turns;
+      if (Array.isArray(turns) && turns.length) {
+        if (turns.at(-1)?.id !== lastTurnId) return null;
+        return { ...point, throughTurnId: lastTurnId };
+      }
+      return point;
+    } finally {
+      this.onTokenUsage = undefined;
+      clearTimeout(timer);
+    }
   }
 
   public async listThreads(
@@ -503,6 +584,9 @@ export class CodexAppServerClient implements CodexAppServerQueryClient {
     const message = asRecord(raw) as JsonRpcMessage;
     const id = message.id;
     if (typeof message.method === "string") {
+      if (id == null && message.method === "thread/tokenUsage/updated") {
+        this.onTokenUsage?.(asRecord(message.params));
+      }
       // A server request has both `id` and `method`. Classify it before
       // looking up client request ids because the two peers may reuse an id.
       if (id !== undefined && id !== null

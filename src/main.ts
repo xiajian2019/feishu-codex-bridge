@@ -151,6 +151,7 @@ function createCodexHistoryService(
     threadHomePreferenceStore: db,
     runStore: db,
     usageSnapshotStore: db,
+    usageSummaryStore: db,
     logger,
   });
 }

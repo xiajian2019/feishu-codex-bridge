@@ -117,6 +117,21 @@ export default defineConfig({
           });
         },
       },
+      "^/api/local-demos/llada-live/api/conversation$": {
+        target: apiTarget.replace(/^http/, "ws"),
+        ws: true,
+        configure: (proxy) => {
+          proxy.on("proxyReqWs", (proxyRequest, request) => {
+            if (request.headers.host) proxyRequest.setHeader("X-Forwarded-Host", request.headers.host);
+            proxyRequest.removeHeader("X-Forwarded-Port");
+            const secure = dualProxy ? request.headers["x-forwarded-proto"] === "https"
+              : (request.socket as typeof request.socket & { encrypted?: boolean }).encrypted;
+            proxyRequest.setHeader("X-Forwarded-Proto", secure ? "https" : "http");
+            const address = clientAddress(request);
+            if (address) proxyRequest.setHeader("X-Forwarded-For", address);
+          });
+        },
+      },
       "/shared-space/stream": {
         target: apiTarget.replace(/^http/, "ws"),
         ws: true,

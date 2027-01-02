@@ -1,3 +1,4 @@
+import type { CodexUsageSummary, UsageSummaryProgress } from "../../src/codex-usage-summary-types.js";
 import type {
   DashboardChange,
   CodexHistoryAttachment,
@@ -81,7 +82,8 @@ export async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   assertBridgeApiSupported(new URL(url, "http://bridge.invalid").pathname);
   const scope = getLocalDraftScope();
   const method = (init?.method ?? "GET").toUpperCase();
-  const cached = method === "GET" ? readCachedBridgeJson<T>(url) : undefined;
+  const cacheable = method === "GET" && init?.cache !== "no-store";
+  const cached = cacheable ? readCachedBridgeJson<T>(url) : undefined;
   markBridgeRequestStart();
   let requestEnded = false;
   try {
@@ -109,7 +111,7 @@ export async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     markBridgeRequestSuccess();
     requestEnded = true;
-    if (method === "GET" && payload !== null) cacheBridgeJson(url, payload);
+    if (cacheable && payload !== null) cacheBridgeJson(url, payload);
     return payload as T;
   } catch (error) {
     if (scope !== getLocalDraftScope()) {
@@ -180,6 +182,14 @@ export async function updateCodexThreadHomePreference(
       body: JSON.stringify({ preferredHomeId }),
     },
   );
+}
+
+export function fetchCodexUsageSummary(signal: AbortSignal): Promise<CodexUsageSummary> {
+  return getJson<CodexUsageSummary>("/api/codex/usage-summary", { signal });
+}
+
+export function fetchCodexUsageProgress(signal: AbortSignal): Promise<{ progress: UsageSummaryProgress | null }> {
+  return getJson("/api/codex/usage-summary?progress=1", { signal });
 }
 
 export function fetchCodexUsage(options: { homeId?: string; signal?: AbortSignal } = {}): Promise<CodexUsageResponse> {
@@ -643,10 +653,24 @@ export async function updateMobileApp(id: string, input: MobileAppInput): Promis
   });
 }
 
-export async function buildMobileAppWeb(id: string, notes: string): Promise<MobileAppView> {
-  const token = await getActionToken();
-  return getJson<MobileAppView>(`/api/mobile/apps/${encodeURIComponent(id)}/web/build`, {
-    method: "POST", headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token }, body: JSON.stringify({ notes }),
+export interface MobileWebAppView {
+  app: Pick<MobileAppRecord, "id" | "name" | "enabled">;
+  web?: Pick<MobileWebBuildStatus, "available" | "state" | "unavailableReason" | "message" | "startedAt" | "latest"> | null;
+}
+
+export async function fetchMobileWebApps(signal: AbortSignal): Promise<MobileWebAppView[]> {
+  const { apps } = await getJson<{ apps: MobileWebAppView[] }>("/api/mobile/apps?view=web", { signal, cache: "no-store" });
+  // Older Bridges ignore the projection and return the full App management list.
+  return apps.filter(view => view.web);
+}
+
+export function buildMobileAppWeb(id: string, notes: string): Promise<MobileAppView>;
+export function buildMobileAppWeb(id: string, notes: string, options: { webOnly: true; signal: AbortSignal }): Promise<MobileWebAppView>;
+export async function buildMobileAppWeb(id: string, notes: string, options?: { webOnly: true; signal: AbortSignal }): Promise<MobileWebAppView> {
+  const signal = options?.signal;
+  const token = await getActionToken(signal);
+  return getJson<MobileWebAppView>(`/api/mobile/apps/${encodeURIComponent(id)}/web/build${options?.webOnly ? "?view=web" : ""}`, {
+    method: "POST", signal, headers: { "Content-Type": "application/json", "X-Bridge-Action-Token": token }, body: JSON.stringify({ notes }),
   });
 }
 

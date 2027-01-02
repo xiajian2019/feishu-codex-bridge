@@ -51,6 +51,8 @@ async function build(args: string[]) {
     async function collect(relativeDir: string) {
       for (const entry of (await readdir(join(dir, relativeDir), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
         const path = relativeDir ? relativeDir + "/" + entry.name : entry.name;
+        // Vite also copies the server-hosted voice demo. It is served by /api/local-demos/, outside the signed App bundle.
+        if (path === "llada-live" && entry.isDirectory()) continue;
         if (entry.isDirectory()) { await collect(path); continue; }
         if (path === "bridge-shell.json") continue;
         if (!entry.isFile() || !validWebAsset(path)) throw new Error("不支持的页面资源 " + path);

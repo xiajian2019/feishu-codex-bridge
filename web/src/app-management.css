@@ -23,3 +23,15 @@
 .ios-card .delivery-card-heading h2{grid-area:2/1/3/-1}
 .ios-card .delivery-state{grid-area:1/2;justify-self:end;max-width:100%;white-space:normal;overflow-wrap:anywhere}
 :root[data-theme="dark"] .ios-card .delivery-state:not(.is-error,.is-waiting){background:#16352a;color:#b9efd0}
+
+.app-web-update-dialog { width: min(420px, calc(100% - 28px)); max-height: min(88dvh, 640px); padding: 0; color: var(--ink); }
+.app-web-update-dialog::backdrop { background: #08101899; backdrop-filter: blur(3px); }
+.app-web-update-content { display: grid; gap: 14px; padding: 16px; overflow-wrap: anywhere; }
+.app-web-update-content dl, .app-web-update-content p { margin: 0; }
+.app-web-update-content dl { display: grid; gap: 6px; font-size: 13px; }
+.app-web-update-content dl div { display: flex; justify-content: space-between; gap: 10px; }
+.app-web-update-content dt { flex: none; color: var(--muted); }
+.app-web-update-content dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.app-web-update-notes { max-height: 25dvh; overflow: auto; padding: 10px 12px; border-radius: 9px; background: var(--paper); white-space: pre-wrap; }
+.app-web-update-content .delivery-actions { justify-content: flex-end; }
+.app-web-update-content .delivery-actions button { min-height: 42px; }

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>LLaDA 语音通话</title>
+  <link rel="stylesheet" href="./call.css">
+  <script type="module" src="./call.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></symbol>
+    <symbol id="mic-off" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v6m-6-2v3a3 3 0 0 0 4 2.8M5 10v2a7 7 0 0 0 12 5m2-3v-4M12 19v3"/></symbol>
+    <symbol id="headphones" viewBox="0 0 24 24"><path d="M3 14v-2a9 9 0 0 1 18 0v2"/><rect x="3" y="13" width="5" height="8" rx="2"/><rect x="16" y="13" width="5" height="8" rx="2"/></symbol>
+    <symbol id="hangup" viewBox="0 0 24 24"><path d="M2 11c4-5 16-5 20 0 1 1 0 4-1 5l-5-2v-3a15 15 0 0 0-8 0v3l-5 2c-1-1-2-4-1-5Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="4"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5L12 2Z"/><path d="m9 12 2 2 4-5"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <div class="brand"><svg aria-hidden="true"><use href="#wave"/></svg><h1>LLaDA3.0-Live</h1></div>
+      <span id="status" role="status">连接中</span>
+    </header>
+
+    <section class="stage" aria-labelledby="phase">
+      <div class="meter">
+        <canvas aria-hidden="true"></canvas>
+        <span id="timer" hidden>00:00</span>
+      </div>
+      <h2 id="phase" aria-live="polite">正在连接模型</h2>
+      <p id="hint">语音由 Bridge 主机本地处理</p>
+      <div id="idle">
+        <div class="buttons">
+          <button id="start" class="primary" disabled><svg aria-hidden="true"><use href="#mic"/></svg>开始通话</button>
+          <button id="check" hidden>重新检查</button>
+        </div>
+        <div id="examples" role="group" aria-label="免开麦试听示例" hidden>
+          <span><svg aria-hidden="true"><use href="#headphones"/></svg>免开麦试听</span>
+          <button id="sample" hidden>问答</button>
+          <button id="story" hidden>中途改口</button>
+          <button id="lookup" hidden>任务预览</button>
+        </div>
+        <a id="secure" hidden>用 HTTPS 打开并启用麦克风</a>
+        <details id="recording" hidden>
+          <summary>用自己的录音提问</summary>
+          <p id="file-help">选择只含一个问题的短录音。点击「播放并提问」后，音频会分段传到 Mac 处理。</p>
+          <p id="transport" hidden>当前为 HTTP 明文连接，请勿发送敏感内容。</p>
+          <input type="file" id="file" accept="audio/*,.m4a,.wav" aria-label="选择一段短录音" aria-describedby="file-help transport">
+          <button id="ask-file" disabled>播放并提问</button>
+        </details>
+      </div>
+      <div id="active" class="buttons" hidden>
+        <button id="mute" aria-pressed="false"><svg aria-hidden="true"><use href="#mic"/></svg><span>静音</span></button>
+        <button id="interrupt"><svg aria-hidden="true"><use href="#pause"/></svg>打断</button>
+        <button id="stop" class="danger"><svg aria-hidden="true"><use href="#hangup"/></svg><span>挂断</span></button>
+      </div>
+      <p id="notice" role="alert" hidden></p>
+    </section>
+
+    <section class="responses" aria-labelledby="response-title">
+      <div class="row">
+        <h2 id="response-title">模型回复</h2>
+        <span id="timing" title="最近一个音频块的模型处理与排队时间"></span>
+        <button id="clear" disabled>清空</button>
+      </div>
+      <div id="history" tabindex="0" aria-label="本页回复记录">
+        <div id="empty">
+          <strong>试试中途改口</strong>
+          <p>请它讲个故事。先说一声「嗯」，再插话说「等等，换成一只小猫」。</p>
+        </div>
+      </div>
+    </section>
+    <footer><svg aria-hidden="true"><use href="#shield"/></svg>仅在本页显示回复，任务只预览，不执行。</footer>
+  </main>
+</body>
+</html>

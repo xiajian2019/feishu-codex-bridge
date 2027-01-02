@@ -5,6 +5,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { connect, createServer as createNetServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { devHttpsUrls, readDevHttpsSettings, refreshDevHttps } from "./dev-https.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 async function listen(server, port = 0, host = "127.0.0.1") {
@@ -47,9 +48,15 @@ export async function createDualProxy({ targetPort, cert, key, port = 5173, host
     upstreamRequest.on("error", () => socket.destroy()); upstreamRequest.end();
   };
   const plain = createHttpServer(forward(false));
-  const secure = createHttpsServer({ cert: readFileSync(cert), key: readFileSync(key), minVersion: "TLSv1.2" }, forward(true));
-  plain.on("upgrade", forwardUpgrade(false)); secure.on("upgrade", forwardUpgrade(true));
-  const plainPort = await listen(plain), securePort = await listen(secure);
+  async function openHttps(pem, keyPath) {
+    const server = createHttpsServer({ cert: pem, key: readFileSync(keyPath), minVersion: "TLSv1.2" }, forward(true));
+    server.on("upgrade", forwardUpgrade(true));
+    return { server, port: await listen(server), pem };
+  }
+  let secure = await openHttps(readFileSync(cert), key);
+  let closed = false;
+  plain.on("upgrade", forwardUpgrade(false));
+  const plainPort = await listen(plain);
   const sockets = new Set();
   const front = createNetServer((socket) => {
     sockets.add(socket); socket.on("close", () => sockets.delete(socket));
@@ -57,7 +64,7 @@ export async function createDualProxy({ targetPort, cert, key, port = 5173, host
     socket.once("data", (first) => {
       socket.pause(); socket.setTimeout(0);
       let peerPort;
-      const upstream = connect(first[0] === 0x16 ? securePort : plainPort, "127.0.0.1", () => {
+      const upstream = connect(first[0] === 0x16 ? secure.port : plainPort, "127.0.0.1", () => {
         peerPort = upstream.localPort;
         peers.set(peerPort, socket.remoteAddress ?? "unknown");
         upstream.write(first); socket.pipe(upstream); upstream.pipe(socket); socket.resume();
@@ -67,16 +74,59 @@ export async function createDualProxy({ targetPort, cert, key, port = 5173, host
     });
   });
   try { await listen(front, port, host); }
-  catch (error) { plain.close(); secure.close(); throw error; }
-  return { port: front.address().port, close: () => { for (const socket of sockets) socket.destroy(); front.close(); plain.close(); secure.close(); } };
+  catch (error) { plain.close(); secure.server.close(); throw error; }
+  return {
+    port: front.address().port,
+    async reloadHttps(settings) {
+      const pem = readFileSync(settings.cert);
+      if (closed || secure.pem.equals(pem)) return false;
+      // Bun's node:https has no setSecureContext. Keep the public port and
+      // Vite alive, swapping only the listener for new TLS connections.
+      const next = await openHttps(pem, settings.key);
+      if (closed) { next.server.close(); return false; }
+      const previous = secure;
+      secure = next;
+      previous.server.close();
+      return true;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const socket of sockets) socket.destroy();
+      front.close(); plain.close(); secure.server.close();
+    },
+  };
+}
+
+export function watchDevHttps(proxy, { directory, caRoot, interfaces, intervalMs = 10_000, log = console.log, warn = console.warn } = {}) {
+  let busy = false, lastError = "";
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const settings = refreshDevHttps({ directory, caRoot, interfaces: interfaces?.() });
+      if (await proxy.reloadHttps(settings)) log("已更新开发 HTTPS 证书", ...devHttpsUrls(settings));
+      lastError = "";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== lastError) warn("开发 HTTPS 更新失败，继续使用现有证书并稍后重试。", message);
+      lastError = message;
+    } finally { busy = false; }
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 async function main() {
-  const settings = JSON.parse(readFileSync(join(root, "ios/App/build/dev-https/settings.json"), "utf8"));
-  if (settings.schema !== 1 || !settings.cert || !settings.key) throw new Error("开发 HTTPS 配置无效。");
+  let settings = readDevHttpsSettings();
+  if (settings.lanInterface) {
+    try { settings = refreshDevHttps(); }
+    catch (error) { console.warn("启动时更新 HTTPS 证书失败，将使用已有证书。", error.message); }
+  }
   const targetPort = await freePort();
   const child = spawn(process.execPath, ["run", "--bun", "vite", "--config", join(root, "web/vite.config.ts"), "--host", "127.0.0.1", "--port", String(targetPort), "--strictPort"], {
-    cwd: root, stdio: "inherit", env: { ...process.env, BRIDGE_DEV_PROXY_INTERNAL: "1", BRIDGE_DEV_PUBLIC_PORT: "5173" },
+    cwd: root, stdio: "inherit", env: { ...process.env, BRIDGE_DEV_PROXY_INTERNAL: "1", BRIDGE_DEV_PUBLIC_PORT: "5173",
+      ...(settings.localHost ? { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: settings.localHost } : {}) },
   });
   const deadline = Date.now() + 25_000;
   let ready = false;
@@ -88,10 +138,11 @@ async function main() {
   let proxy;
   try { proxy = await createDualProxy({ targetPort, cert: settings.cert, key: settings.key }); }
   catch (error) { child.kill(); throw error; }
-  console.log(`开发服务已支持 HTTP 与 HTTPS：端口 5173，证书 IP ${settings.ip}。`);
-  const stop = () => { proxy.close(); child.kill(); };
+  console.log("开发服务已支持 HTTP 与 HTTPS", ...devHttpsUrls(settings));
+  const stopWatching = settings.lanInterface ? watchDevHttps(proxy) : () => {};
+  const stop = () => { stopWatching(); proxy.close(); child.kill(); };
   process.once("SIGTERM", stop); process.once("SIGINT", stop);
-  child.once("exit", (code) => { proxy.close(); process.exitCode = code ?? 1; });
+  child.once("exit", (code) => { stopWatching(); proxy.close(); process.exitCode = code ?? 1; });
 }
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try { await main(); } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }

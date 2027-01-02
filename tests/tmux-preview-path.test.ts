@@ -52,6 +52,57 @@ describe("terminal selection menu", () => {
     }
   });
 
+  it("rejoins the displayed rows of one selected path before trimming brackets and line numbers", () => {
+    const path = "/private/tmp/godspen-editor-eval.GhfBpxDs/editor-review.html";
+    for (const text of [
+      "(/private/tmp/\n  godspen-editor-eval.GhfBpxDs/editor-review.html)",
+      "/private/tmp/\ngodspen-editor-eval.GhfBpxDs/editor-review.html",
+      "（/private/tmp/   \r\n  godspen-editor-eval.GhfBpxDs/\r\n    editor-review.html  ）。",
+      "/private/tmp/godspen-editor-\n  eval.GhfBpxDs/editor-review.html",
+      "/private/tmp/\n  godspen-editor-eval.GhfBpxDs/editor-\n  review.html",
+    ]) {
+      expect(selectionAction(text)).toEqual({ type: "file", target: { path } });
+    }
+    expect(selectionAction("'src/\n  设计 方案（终稿）.md#L4-L6'")).toEqual({
+      type: "file", target: { path: "src/设计 方案（终稿）.md", lineNumber: 4 },
+    });
+    const rows = ["+++ b/src/", "  example.ts:2:8 ）"];
+    for (const start of [3, 4, 5]) {
+      expect(terminalSelectionAction(buffer(rows, 40), start, rows.join("\n").slice(start))).toEqual({
+        type: "file", target: { path: "src/example.ts", lineNumber: 2 },
+      });
+    }
+  });
+
+  it("does not merge separate files, unrelated output, protocols or invalid path components", () => {
+    for (const text of [
+      "/tmp/first.md\n  second.md", "src/a.ts\n  src/b.ts", "/tmp/a\n/tmp/b", "message\n  src/example.ts",
+      "/tmp/README\n  next.md", "src/output\n  This is a sentence.", "/tmp/\n  not a file", "src/\n  a.md  /tmp/b.md",
+      "/tmp/\n\n  a.md", "src/\n  /etc/passwd", "https://example.org/\n  doc.md", "src/\n  https://example.org/",
+      "src/\n  ../secret.md", "src/\n  a/../secret.md", "src/\n  a\u0000b.md", "src/\n  dir/",
+    ]) expect(selectionAction(text)).toBeNull();
+  });
+
+  it("long-presses either side of a displayed path across indentation and xterm soft wrapping", () => {
+    const rows = ["报告：(/private/tmp/", "  godspen-editor-eval.Gh", "fBpxDs/editor-review.htm", "l) next.md"];
+    const term = buffer(rows, 24, [2, 3]);
+    for (const [x, y] of [[8, 0], [6, 1], [9, 2], [0, 3]]) {
+      expect(terminalPathRange(term, x, y)).toEqual({ start: 7, end: 73 });
+    }
+    expect(terminalPathRange(term, 22, 0)).toBeNull();
+    expect(terminalPathRange(term, 1, 1)).toBeNull();
+    expect(terminalPathRange(term, 5, 3)).toEqual({ start: 75, end: 82 });
+    expect(terminalPathRange(buffer(["/tmp/first.md", "  second.md"], 24), 6, 1)).toEqual({ start: 26, end: 35 });
+    expect(terminalPathRange(buffer(["/tmp/", "  not a file"], 24), 3, 1)).toBeNull();
+  });
+
+  it("keeps a wrapped filename with spaces selectable from both halves of a wide character", () => {
+    const term = buffer(["src/", "  new 方案.md"], 24);
+    for (const column of [2, 5, 6, 7, 12]) {
+      expect(terminalPathRange(term, column, 1)).toEqual({ start: 0, end: 37 });
+    }
+  });
+
   it("opens a Session file when a drag includes a Git diff marker, slash or trailing spaces", () => {
     const path = "web/src/TmuxDashboard.tsx";
     const header = "diff --git a/" + path + " b/" + path + "   ";

@@ -494,16 +494,25 @@ export interface TmuxPaneView {
 }
 
 /** Read only the current viewport of one explicit pane, including style information. */
-export async function capturePaneView(paneId: string): Promise<TmuxPaneView> {
+export async function capturePaneView(paneId: string, session?: TmuxSession): Promise<TmuxPaneView> {
   validatePaneId(paneId);
-  const details = await runTmux(["display-message", "-p", "-t", paneId,
-    "#{cursor_x}\t#{cursor_y}\t#{pane_height}\t#{pane_width}"], { timeoutMs: 4_000 });
-  const [cursorX, cursorY, height, width] = details.split("\t").map(Number);
+  if (session && !isSessionId(session.id)) throw new ValidationError("Invalid tmux session id.");
+  // Query the active pane and capture the pinned pane in one tmux client.
+  const output = await runTmux([
+    "display-message", "-p", "-t", session?.id ?? paneId,
+    "#{cursor_x}\t#{cursor_y}\t#{pane_height}\t#{pane_width}\t#{session_created}\t#{pane_id}\t#{pane_in_mode}",
+    ";", "capture-pane", "-p", "-e", "-t", paneId, "-S", "0",
+  ], { preserveOutput: true, timeoutMs: 4_000 });
+  const end = output.indexOf("\n");
+  const fields = output.slice(0, end).split("\t");
+  if (end < 0 || fields[5] !== paneId || (session && (Number(fields[4]) !== session.createdAt || fields[6] !== "0"))) {
+    throw new ValidationError("The active tmux pane changed or is in copy mode.");
+  }
+  const [cursorX, cursorY, height, width] = fields.slice(0, 4).map(Number);
   if (![cursorX, cursorY, height, width].every(Number.isSafeInteger) || height! < 1 || width! < 1) {
     throw new ValidationError("The tmux pane viewport is unavailable.");
   }
-  const screen = await runTmux(["capture-pane", "-p", "-e", "-t", paneId, "-S", "0"], { preserveOutput: true, timeoutMs: 4_000 });
-  return { screen, cursorX: cursorX!, cursorY: cursorY!, height: height!, width: width! };
+  return { screen: output.slice(end + 1), cursorX: cursorX!, cursorY: cursorY!, height: height!, width: width! };
 }
 
 export async function capturePane(

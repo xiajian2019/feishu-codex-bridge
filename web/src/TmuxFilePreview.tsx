@@ -223,6 +223,28 @@ function MarkdownReader({ file, scope, onOpen, onError }: {
   );
 }
 
+function HtmlReader({ file }: { file: PreviewFile }): ReactElement {
+  // A separate document has its own restrictive response CSP. Never share the
+  // Bridge origin with a report or execute its JS in a native plugin WebView.
+  const interactive = file.inlineHtml === true && !isMobileApp();
+  const [loading, setLoading] = useState(true);
+  const staticHtml = interactive ? undefined : '<!doctype html><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; ' +
+    'img-src data:; font-src data:; media-src data:; base-uri \'none\'; form-action \'none\'">' + file.content;
+  return (
+    <>
+      {loading ? <div className="tmux-files-message tmux-files-preview-feedback" role="status">正在加载网页…</div> : null}
+      {!interactive && /<script\b/i.test(file.content ?? "") ? (
+        <small className="tmux-preview-html-hint">当前仅显示静态内容。交互式报告请使用新版 Bridge 的浏览器页面查看。</small>
+      ) : null}
+      <iframe className="tmux-preview-html" title={file.name}
+        sandbox={interactive ? "allow-scripts" : ""} referrerPolicy="no-referrer"
+        src={interactive ? file.downloadUrl + "?inline=html" : undefined}
+        srcDoc={staticHtml} onLoad={() => setLoading(false)} />
+    </>
+  );
+}
+
 type OpenFile = { file: PreviewFile; target: PreviewTarget };
 
 export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }: PreviewScope & {
@@ -295,6 +317,8 @@ export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }
       return compact(file.content) === compact(formatted) ? formatted : null;
     } catch { return null; }
   }, [file]);
+  const html = file?.type === "text" && file.content !== undefined && /\.html?$/i.test(file.name);
+  const viewLabel = html ? "网页" : file?.type === "markdown" ? "阅读" : formatted !== null ? "格式化" : null;
   const copy = async (pathOnly: boolean) => {
     if (!file) return;
     setError("");
@@ -353,9 +377,9 @@ export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }
         </header>
         {file ? (
           <div className="tmux-preview-tools">
-            {file.type === "markdown" || formatted !== null ? (
+            {viewLabel ? (
               <div className="tmux-preview-mode" role="group" aria-label="查看模式">
-                <button type="button" aria-pressed={!source} onClick={() => setSource(false)}>{file.type === "markdown" ? "阅读" : "格式化"}</button>
+                <button type="button" aria-pressed={!source} onClick={() => setSource(false)}>{viewLabel}</button>
                 <button type="button" aria-pressed={source} onClick={() => setSource(true)}>源码</button>
               </div>
             ) : file.type === "image" ? (
@@ -366,7 +390,7 @@ export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }
               </div>
             ) : null}
             <span>{formatFileSize(file.size)}</span>
-            {file.type === "text" || (file.type === "markdown" && source) ? (
+            {(file.type === "text" && !html) || ((html || file.type === "markdown") && source) ? (
               <button type="button" title="查找" aria-label="查找" onClick={() => search.current?.()}>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6" /><path d="m15 15 5 5" /></svg>
               </button>
@@ -380,7 +404,9 @@ export function TmuxFilePreview({ sessionId, createdAt, root, initial, onClose }
         {busy ? <div className="tmux-files-message tmux-files-preview-feedback" role="status">正在读取文件…</div> : null}
         {error ? <div className="tmux-files-message tmux-files-preview-feedback is-error" role="alert">{error}</div>
           : notice ? <div className="tmux-files-message tmux-files-preview-feedback" role="status">{notice}</div> : null}
-        {file?.type === "markdown" && !source ? (
+        {html && !source ? (
+          <HtmlReader key={file.downloadUrl} file={file} />
+        ) : file?.type === "markdown" && !source ? (
           <MarkdownReader key={file.downloadUrl} file={file} scope={scope} onOpen={openLink} onError={setError} />
         ) : file?.type === "image" ? (
           <div className="tmux-preview-image">

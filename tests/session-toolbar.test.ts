@@ -3,14 +3,14 @@ import { toolbarItems, type ReaderControls, type SessionToolbarProps } from "../
 
 function fixture() {
   const calls: string[] = [];
-  const props: SessionToolbarProps = {
+  const props: SessionToolbarProps & { onTodos: () => void } = {
     session: {
       id: "$8", name: "测试", createdAt: 8, cwd: "/work", windows: 1, attachedClients: 1, openCount: 0,
       workspaceBranch: null, lastOpenedAt: null, codexHomeId: null, endedAt: null, suspendedAt: null,
     },
     project: "项目", mode: "chat", stale: false,
     changeMode: mode => calls.push(mode), inspect: tab => calls.push(tab),
-    onOpen: () => calls.push("open"), back: () => calls.push("back"),
+    onOpen: () => calls.push("open"), onTodos: () => calls.push("todos"), back: () => calls.push("back"),
     list: { refresh: () => calls.push("list"), busy: false, updated: "" },
   };
   const reader: ReaderControls = {
@@ -28,10 +28,10 @@ describe("Session detail toolbar", () => {
     for (const width of [320, 359, 360, 390, 459, 460, 579, 580, 719, 720, 1440]) {
       const { inline, more } = toolbarItems({ ...props, reader }, width);
       const actions = [...inline, ...more];
-      expect(new Set(actions.map(item => item.label)).size).toBe(8);
+      expect(new Set(actions.map(item => item.label)).size).toBe(9);
       expect(calls).toEqual([]);
       for (const item of actions) item.run();
-      expect(calls.splice(0)).toEqual(["view", "open", "files", "git", "detail", "archive", "history", "list"]);
+      expect(calls.splice(0)).toEqual(["view", "open", "todos", "files", "git", "detail", "archive", "history", "list"]);
     }
   });
 

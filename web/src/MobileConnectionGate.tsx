@@ -35,6 +35,7 @@ import { MobileHandoffShell, MobileNavigationBridge } from "./MobileHandoff.js";
 import { createRemoteDesktopStreamUrl } from "./remote-desktop-api.js";
 
 import { MobileWebUpdatePanel, useMobileWebUpdate } from "./MobileWebUpdate.js";
+import { AppWebUpdateContext } from "./AppWebUpdateDialog.js";
 import { markWebReady } from "./mobile-web-update.js";
 
 type ConnectionState = "loading" | "setup" | "ready" | "unavailable";
@@ -593,10 +594,13 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
 
   if (scannerOpen) return <MobilePairingScanner onPair={scanAndPair} onClose={() => setScannerOpen(false)} />;
 
+  const canApplyWebUpdate = !busy && !apkUpdateBusy && !apkDownloadBusy && !environmentDialogOpen;
   const canRenderWorkbench = state === "ready" && !editing && mode === "bridge";
   if (canRenderWorkbench || isStandaloneMobileRoute) return <>
     {canRenderWorkbench ? <MobileNavigationBridge /> : null}
-    {children}
+    <AppWebUpdateContext.Provider value={{ update: webUpdate, canApply: canApplyWebUpdate }}>
+      {children}
+    </AppWebUpdateContext.Provider>
     {environmentDialog}
   </>;
 
@@ -699,7 +703,7 @@ export function MobileConnectionContent({ children }: { children: ReactNode }): 
         {getMobileConnection()?.token ? <details className="mobile-connect-maintenance">
           <summary>连接维护与 App 更新</summary>
           <MobileAppUpdatePanel
-            webUpdatePanel={webUpdate.status?.enabled ? <MobileWebUpdatePanel update={webUpdate} canApply={editing && !busy && !pairingInput && !apkUpdateBusy && !apkDownloadBusy && !environmentDialogOpen} /> : undefined}
+            webUpdatePanel={webUpdate.status?.enabled ? <MobileWebUpdatePanel update={webUpdate} canApply={editing && !pairingInput && canApplyWebUpdate} /> : undefined}
             appVersion={appVersion}
             appChecking={apkCheckBusy}
             appDownloading={apkDownloadBusy}

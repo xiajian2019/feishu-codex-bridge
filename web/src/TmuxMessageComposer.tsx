@@ -3,6 +3,7 @@ import {
   AttachmentPrimitive,
   ComposerPrimitive,
   useAui,
+  useAuiState,
   useLocalRuntime,
   type AssistantRuntime,
   type AttachmentAdapter,
@@ -48,6 +49,8 @@ import { appendComposerTransferText } from "./composer-transfer-text.js";
 import { prepareSharedSpaceComposerImport, sharedSpaceComposerAttachment, sharedSpaceComposerFromAttachment } from "./shared-space-composer.js";
 import { resolveSharedComposerAttachments } from "./shared-space-api.js";
 import { TmuxDirectionPad } from "./TmuxDirectionPad.js";
+import { IosVoiceSend } from "./IosVoiceSend.js";
+import { voiceDraftExceedsTerminalLimit } from "./ios-voice-contract.js";
 import { ComposerAssetRequestError, acknowledgeComposerAdoption, adoptComposerTransfer, composerAssetAttachment, composerAssetFromAttachment, pendingComposerAdoptions, releaseComposerAsset, resolveComposerAssets, supportsComposerAssets, touchComposerAssets, type ComposerAssetAdoption } from "./composer-asset-client.js";
 import { applyComposerAssetAdoption, serializeComposerDraftAttachments } from "./composer-asset-draft.js";
 import { shouldAcceptComposerDraftSnapshot } from "./tmux-draft-snapshot-guard.js";
@@ -80,6 +83,7 @@ export type SessionFileForwardImage = { name: string; url: string };
 export type SessionFileForwardRequest = { id: string; sessionId: string; text: string; images?: SessionFileForwardImage[]; sharedSpaceMessageId?: string; sharedSpaceMessageIds?: string[]; sessionCreatedAt?: number; scope?: string };
 
 type TmuxMessageComposerProps = {
+  pageActive?: boolean;
   sessionId: string | null;
   sessionCreatedAt: number | null;
   sessionFileForward: SessionFileForwardRequest | null;
@@ -183,7 +187,7 @@ type ComposerFieldsProps = TmuxMessageComposerProps & {
   onDraftUserAction: () => void;
 };
 
-function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, disabled, sendDisabled, sending, codexCommandsEnabled, placeholder, preparing, assetResolving, attachmentProgress, onSendStart, onSubmit, onSubmitCommand, onAttachmentError, onOpenFiles, onTerminalShortcut, onTerminalSequence, onScrollToTop, onScrollToBottom, onExportScrollDiagnostics, onImportAssets, onDraftUserAction, onScheduleStart }: ComposerFieldsProps): ReactElement {
+function ComposerFields({ pageActive = true, sessionId, sessionCreatedAt, diagnosticSessionActive, disabled, sendDisabled, sending, codexCommandsEnabled, placeholder, preparing, assetResolving, attachmentProgress, onSendStart, onSubmit, onSubmitCommand, onAttachmentError, onOpenFiles, onTerminalShortcut, onTerminalSequence, onScrollToTop, onScrollToBottom, onExportScrollDiagnostics, onImportAssets, onDraftUserAction, onScheduleStart }: ComposerFieldsProps): ReactElement {
   const aui = useAui();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [directionPadOpen, setDirectionPadOpen] = useState(false);
@@ -219,12 +223,33 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
   useMobileBack(directionPadOpen, () => setDirectionPadOpen(false), 60, { escape: false, restoreFocus: false });
   const [debugLogActive, setDebugLogActive] = useState(() => isDebugLogCaptureActive());
   const [debugLogBusy, setDebugLogBusy] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceAvailable, setVoiceAvailable] = useState(false);
+  const [voiceInputFocused, setVoiceInputFocused] = useState(false);
+  const [voiceInputSlot, setVoiceInputSlot] = useState<HTMLDivElement | null>(null);
+  const composerText = useAuiState((state) => state.composer.text);
+  const composerCanSend = useAuiState((state) => state.composer.canSend);
+  const voiceTextTooLong = voiceAvailable && voiceDraftExceedsTerminalLimit(composerText);
   const inputDisabled = disabled || sending || preparing || debugLogBusy;
   const addingAttachments = addingDroppedFiles || pendingPastes > 0;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const slashSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const insertComposerSlash = (): void => {
+    const text = aui.composer.getState().text;
+    const selection = slashSelectionRef.current ?? { start: text.length, end: text.length };
+    const start = Math.min(selection.start, text.length);
+    const end = Math.max(start, Math.min(selection.end, text.length));
+    slashSelectionRef.current = null;
+    onDraftUserAction();
+    aui.composer.setText(text.slice(0, start) + "/" + text.slice(end));
+    window.requestAnimationFrame(() => {
+      if (!compactComposerActions) inputRef.current?.focus({ preventScroll: true });
+      inputRef.current?.setSelectionRange(start + 1, start + 1);
+    });
+  };
   const commands = useComposerCommands({
     input: inputRef,
-    enabled: codexCommandsEnabled && !!sessionId && !inputDisabled && !sendDisabled && !addingAttachments,
+    enabled: codexCommandsEnabled && !!sessionId && !inputDisabled && !sendDisabled && !addingAttachments && !voiceBusy,
     store: shortcutStore,
     send: shortcut => {
       void handleShortcutUse(shortcut.id);
@@ -235,8 +260,11 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
       onDraftUserAction();
       aui.composer.setText("");
     },
+    compact: compactComposerActions,
+    insertSlash: insertComposerSlash,
   });
-  const controlsDisabled = inputDisabled || sendDisabled || addingAttachments || commands.sending;
+  const voiceControlsDisabled = inputDisabled || sendDisabled || addingAttachments || commands.sending;
+  const controlsDisabled = voiceControlsDisabled || voiceBusy;
   const debugLogControlsDisabled = sending || preparing || debugLogBusy || (disabled && !debugLogActive);
   useEffect(() => {
     if (controlsDisabled) setDraggingFiles(false);
@@ -249,6 +277,13 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     setText: text => aui.composer.setText(text),
     onOpen: () => setDirectionPadOpen(false),
   });
+  useEffect(() => {
+    if (!voiceBusy) return;
+    skills.close();
+    commands.close();
+    setShortcutsOpen(false);
+    setDirectionPadOpen(false);
+  }, [voiceBusy]);
   const diagnosticActiveRef = useRef(diagnosticSessionActive);
   diagnosticActiveRef.current = diagnosticSessionActive;
   useEffect(() => subscribeDebugLogCapture((active) => setDebugLogActive(active)), []);
@@ -497,10 +532,19 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
     }
   }
 
+  // Keep the fixed slash next to the skill picker even when other shortcuts are reordered.
+  const skillIndex = toolbarShortcuts.findIndex((shortcut) => shortcut.actionKey === "skill-picker");
+  const slashIndex = toolbarShortcuts.findIndex((shortcut) => shortcut.actionKey === "insert-slash");
+  if (skillIndex !== -1 && slashIndex !== -1 && slashIndex !== skillIndex + 1) {
+    const [slash] = toolbarShortcuts.splice(slashIndex, 1);
+    const updatedSkillIndex = toolbarShortcuts.findIndex((shortcut) => shortcut.actionKey === "skill-picker");
+    toolbarShortcuts.splice(updatedSkillIndex + 1, 0, slash!);
+  }
+
   const renderComposerAction = (shortcut: ShortcutDefinition, inDirectionPad = false): ReactElement | null => {
     const track = (): void => { void handleShortcutUse(shortcut.id); };
-    const terminalAction = (value: string, closePalette = false): ReactElement => (
-      <button key={shortcut.id} className={`dashboard-keybar-button is-icon${shortcut.actionKey === "terminal-enter" ? " is-enter" : ""}`} type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={controlsDisabled} onClick={() => { track(); if (closePalette) setShortcutsOpen(false); void onTerminalShortcut(value as TerminalShortcut); }}>
+    const terminalAction = (value: string): ReactElement => (
+      <button key={shortcut.id} className={`dashboard-keybar-button is-icon${shortcut.actionKey === "terminal-enter" ? " is-enter" : ""}`} type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={controlsDisabled} onClick={() => { setShortcutsOpen(false); track(); void onTerminalShortcut(value as TerminalShortcut); }}>
         {shortcut.actionKey === "terminal-enter"
           ? <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 4v7a4 4 0 0 1-4 4H4m5-5-5 5 5 5" /></svg>
           : shortcut.title}
@@ -513,6 +557,19 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
         return <button key={shortcut.id} className="dashboard-keybar-button is-phone-transfer" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} disabled={!sessionId || controlsDisabled} onClick={() => { track(); setShortcutsOpen(false); setDirectionPadOpen(false); setPhoneTransferOpen(true); }}>{shortcut.title || "手机"}</button>;
       case "skill-picker":
         return <button key={shortcut.id} ref={skills.button} className="dashboard-keybar-button is-skill-picker" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} aria-haspopup="dialog" aria-expanded={skills.isOpen} disabled={!sessionId || controlsDisabled} onPointerDown={skills.rememberSelection} onClick={() => { track(); skills.toggle(); }}>{shortcut.title || "$"}</button>;
+      case "insert-slash":
+        return <button key={shortcut.id} ref={commands.button} className="dashboard-keybar-button is-skill-picker" type="button" title={shortcut.detail || shortcut.title} aria-label={shortcut.detail || shortcut.title} aria-haspopup="dialog" aria-expanded={commands.shortcutOpen} disabled={inputDisabled || addingAttachments || commands.sending || voiceBusy} onPointerDown={() => {
+          const input = inputRef.current;
+          if (input) slashSelectionRef.current = { start: input.selectionStart, end: input.selectionEnd };
+        }} onClick={() => {
+          track();
+          skills.close();
+          setDirectionPadOpen(false);
+          setShortcutsOpen(false);
+          inputRef.current?.blur();
+          if (!codexCommandsEnabled || sendDisabled) insertComposerSlash();
+          else commands.toggleShortcut();
+        }}>{shortcut.title || "/"}</button>;
       case "scroll-top":
       case "scroll-bottom": {
         const isTop = shortcut.actionKey === "scroll-top";
@@ -531,7 +588,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
       case "terminal-enter":
         return terminalAction(shortcut.value);
       case "terminal-answer":
-        return terminalAction("codex-answer", true);
+        return terminalAction("codex-answer");
       case "terminal-prompt-back":
         return terminalAction("codex-prompt-back");
       case "terminal-warnings":
@@ -636,6 +693,11 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             event.preventDefault();
             return;
           }
+          if (voiceAvailable && voiceDraftExceedsTerminalLimit(aui.composer.getState().text)) {
+            event.preventDefault();
+            onAttachmentError("草稿超过 32 KiB，请拆分后发送。识别内容已保留。");
+            return;
+          }
           releaseComposerSize();
           skills.close();
           if (aui.composer.getState().isEmpty) return;
@@ -688,7 +750,7 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
           </ComposerPrimitive.Attachments>
           {pasteNotice ? <span className="dashboard-composer-paste-notice" role="status">图片已在附件中，无需重复粘贴</span> : null}
         </div>
-        <div className="dashboard-composer-input-slot">
+        <div className="dashboard-composer-input-slot" ref={setVoiceInputSlot}>
           <ComposerPrimitive.Input
             className="dashboard-composer-input"
             ref={inputRef}
@@ -696,11 +758,12 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             {...commands.aria}
             title={codexCommandsEnabled ? "输入 / 选择命令，输入 $ 选择技能" : undefined}
             placeholder={placeholder}
-            maxLength={8_000}
+            maxLength={voiceAvailable ? undefined : 8_000}
+            readOnly={voiceBusy}
             minRows={2}
             maxRows={6}
             disabled={inputDisabled}
-            submitMode={controlsDisabled ? "none" : "enter"}
+            submitMode={controlsDisabled || voiceTextTooLong ? "none" : "enter"}
             unstable_insertNewlineOnTouchEnter
             unstable_focusOnRunStart={false}
             unstable_focusOnScrollToBottom={false}
@@ -746,8 +809,9 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
             onSelect={event => {
               if (event.currentTarget.selectionStart !== event.currentTarget.value.length) commands.close();
             }}
-            onBlur={() => { imeGuard.reset(); skills.rememberSelection(); commands.close(); }}
+            onBlur={() => { setVoiceInputFocused(false); imeGuard.reset(); skills.rememberSelection(); commands.close(); }}
             onFocus={() => {
+              setVoiceInputFocused(true);
               setDirectionPadOpen(false);
               if (!shortcutsOpen) return;
               logDebugDiagnostic("tmux-shortcut", "composer-focus-close", { category: shortcutCategory });
@@ -783,13 +847,29 @@ function ComposerFields({ sessionId, sessionCreatedAt, diagnosticSessionActive, 
               setDirectionPadOpen((open) => !open);
             }}
           ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 7 3-3 3 3M9 17l3 3 3-3M7 9l-3 3 3 3m10-6 3 3-3 3" /></svg></button>
-          <ComposerPrimitive.Send
-            className="dashboard-compose-send"
-            type="button"
-            disabled={controlsDisabled}
-            aria-label={sendDisabled ? "等待连接恢复后发送" : addingAttachments ? "正在添加附件" : sending || preparing ? "正在发送" : "发送消息"}
-            title={sendDisabled ? "连接不可用，恢复后可发送" : undefined}
-          ><span className="dashboard-send-label">{addingAttachments ? "添加附件中…" : assetResolving ? "准备附件…" : sending || preparing ? "发送中…" : "发送"}</span><span aria-hidden="true">↑</span></ComposerPrimitive.Send>
+          <IosVoiceSend
+            pageActive={pageActive}
+            inputSlot={voiceInputSlot}
+            inputFocused={voiceInputFocused}
+            inputDisabled={inputDisabled}
+            text={composerText}
+            canSend={composerCanSend}
+            focusInput={() => inputRef.current?.focus({ preventScroll: true })}
+            applyDisabled={inputDisabled || addingAttachments || commands.sending || assetResolving}
+            sessionId={sessionId}
+            sessionCreatedAt={sessionCreatedAt}
+            disabled={voiceControlsDisabled}
+            sendDisabled={sendDisabled}
+            sendingLabel={addingAttachments ? "添加附件中…" : assetResolving ? "准备附件…" : sending || preparing ? "发送中…" : "发送"}
+            sendAriaLabel={sendDisabled ? "等待连接恢复后发送" : addingAttachments ? "正在添加附件" : sending || preparing ? "正在发送" : "发送消息"}
+            getText={() => aui.composer.getState().text}
+            getAttachmentKey={() => JSON.stringify(aui.composer.getState().attachments.map((attachment) => attachment.id))}
+            setText={(text) => aui.composer.setText(text)}
+            onDraftUserAction={onDraftUserAction}
+            onBusyChange={setVoiceBusy}
+            onAvailableChange={setVoiceAvailable}
+            onSend={() => composerFormRef.current?.requestSubmit()}
+          />
         </div>
       </ComposerPrimitive.Root>
       {scheduleTime ? createPortal(<div className="dashboard-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setScheduleTime(null); }}>

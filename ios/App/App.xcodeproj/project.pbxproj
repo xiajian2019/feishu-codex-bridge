@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		DAD000000000000000000001 /* BridgeVoicePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAD000000000000000000003 /* BridgeVoicePlugin.swift */; };
+		DAD000000000000000000004 /* BridgeVoiceTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAD000000000000000000006 /* BridgeVoiceTranscript.swift */; };
+		DAD000000000000000000002 /* BridgeVoicePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAD000000000000000000003 /* BridgeVoicePlugin.swift */; };
+		DAD000000000000000000005 /* BridgeVoiceTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAD000000000000000000006 /* BridgeVoiceTranscript.swift */; };
 		2FAD9763203C412B000D30F8 /* config.xml in Resources */ = {isa = PBXBuildFile; fileRef = 2FAD9762203C412B000D30F8 /* config.xml */; };
 		4D22ABE92AF431CB00220026 /* CapApp-SPM in Frameworks */ = {isa = PBXBuildFile; productRef = 4D22ABE82AF431CB00220026 /* CapApp-SPM */; };
 		50379B232058CBB4000EE86E /* capacitor.config.json in Resources */ = {isa = PBXBuildFile; fileRef = 50379B222058CBB4000EE86E /* capacitor.config.json */; };
@@ -171,6 +175,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		DAD000000000000000000003 /* BridgeVoicePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeVoicePlugin.swift; sourceTree = "<group>"; };
+		DAD000000000000000000006 /* BridgeVoiceTranscript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeVoiceTranscript.swift; sourceTree = "<group>"; };
 		2FAD9762203C412B000D30F8 /* config.xml */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = config.xml; sourceTree = "<group>"; };
 		50379B222058CBB4000EE86E /* capacitor.config.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = capacitor.config.json; sourceTree = "<group>"; };
 		504EC3041FED79650016851F /* AppVpn.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AppVpn.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -352,6 +358,8 @@
 				A73101000000000000000011 /* BridgeShareInboxPlugin.swift */,
 				A73101000000000000000016 /* App.entitlements */,
 				B41D6E010000000000000012 /* BridgeViewController.swift */,
+				DAD000000000000000000003 /* BridgeVoicePlugin.swift */,
+				DAD000000000000000000006 /* BridgeVoiceTranscript.swift */,
 				E1D000000000000000000011 /* BridgeRemoteDesktop.swift */,
 				E2B000000000000000000011 /* BridgeNearbyTransfer.swift */,
 				B41D6E010000000000000013 /* PrivacyInfo.xcprivacy */,
@@ -653,6 +661,8 @@
 				B7C00000000000000000000D /* BridgeVpnProfileStore.swift in Sources */,
 				A73101000000000000000001 /* BridgeShareInboxPlugin.swift in Sources */,
 				B41D6E010000000000000002 /* BridgeViewController.swift in Sources */,
+				DAD000000000000000000001 /* BridgeVoicePlugin.swift in Sources */,
+				DAD000000000000000000004 /* BridgeVoiceTranscript.swift in Sources */,
 				E1D000000000000000000001 /* BridgeRemoteDesktop.swift in Sources */,
 				E2B000000000000000000001 /* BridgeNearbyTransfer.swift in Sources */,
 				F9C000000000000000000001 /* BridgeCrashDiagnosticsPlugin.swift in Sources */,
@@ -704,6 +714,8 @@
 				857EB1548C0441BA9DF41227 /* BridgeIOSSHProfileStore.swift in Sources */,
 				517BF69130A6B6D5003D3AE2 /* BridgeShareInboxPlugin.swift in Sources */,
 				517BF69230A6B6D5003D3AE2 /* BridgeViewController.swift in Sources */,
+				DAD000000000000000000002 /* BridgeVoicePlugin.swift in Sources */,
+				DAD000000000000000000005 /* BridgeVoiceTranscript.swift in Sources */,
 				E1D000000000000000000002 /* BridgeRemoteDesktop.swift in Sources */,
 				E2B000000000000000000002 /* BridgeNearbyTransfer.swift in Sources */,
 				F9C000000000000000000002 /* BridgeCrashDiagnosticsPlugin.swift in Sources */,

@@ -193,6 +193,7 @@ export function shouldCacheBridgeGet(url: string): boolean {
   if (!pathname.startsWith("/api/")) return false;
   return !pathname.includes("/auth/")
     && pathname !== "/api/session"
+    && pathname !== "/api/codex/usage-summary"
     && !pathname.endsWith("/events")
     && !pathname.includes("/updates")
     && !pathname.includes("/writer-status")

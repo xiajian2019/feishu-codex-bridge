@@ -34,6 +34,7 @@ const HostManagement = lazy(() => import("./HostManagement.js").then((module) =>
 const SystemBackups = lazy(() => import("./SystemBackups.js").then((module) => ({ default: module.SystemBackups })));
 const TaskWorkspaces = lazy(() => import("./TaskWorkspaces.js").then((module) => ({ default: module.TaskWorkspaces })));
 const SystemSettings = lazy(() => import("./SystemSettings.js").then((module) => ({ default: module.SystemSettings })));
+const IosVoiceManagement = lazy(() => import("./IosVoiceManagement.js").then((module) => ({ default: module.IosVoiceManagement })));
 const Automations = lazy(() => import("./Automations.js").then((module) => ({ default: module.Automations })));
 const ExecutionMachines = lazy(() => import("./ExecutionMachines.js").then((module) => ({ default: module.ExecutionMachines })));
 const DemoCatalog = lazy(() => import("./DemoCatalog.js").then((module) => ({ default: module.DemoCatalog })));
@@ -270,6 +271,7 @@ async function mountApp(): Promise<void> {
                   <Route path="/system-management/backups" element={<BackendFeatureGate feature="backups"><SystemBackups /></BackendFeatureGate>} />
                   <Route path="/system-management/workspaces" element={<TaskWorkspaces />} />
                   <Route path="/system-management/settings" element={<SystemSettings />} />
+                  <Route path="/system-management/voice" element={<IosVoiceManagement />} />
                   <Route path="/system-management/app-only-vpn-poc" element={<MobileAppOnlyVpnPocPage />} />
                   <Route path="/system-management/automations" element={<Automations />} />
                   <Route path="/system-management/machines" element={<ExecutionMachines />} />

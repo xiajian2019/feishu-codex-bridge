@@ -44,6 +44,14 @@ const connectionSwitch = createMobileConnectionSwitch();
 
 export function isMobileApp(): boolean { return import.meta.env.VITE_BRIDGE_MOBILE === "true"; }
 export function getMobileConnection(): MobileConnection | null { return connection; }
+export async function iosVoiceAvailable(): Promise<boolean> { return isMobileApp() && (await import("./mobile-native.js")).iosVoiceAvailable(); }
+export async function iosVoiceStatus(): Promise<import("./ios-voice-contract.js").IosVoiceStatus> { return (await import("./mobile-native.js")).iosVoiceStatus(); }
+export async function iosVoiceStart(id: string, terms: string[]): Promise<{ branch: string }> { return (await import("./mobile-native.js")).iosVoiceStart(id, terms); }
+export async function iosVoiceStop(id: string): Promise<void> { return (await import("./mobile-native.js")).iosVoiceStop(id); }
+export async function iosVoiceCancel(id: string): Promise<void> { return (await import("./mobile-native.js")).iosVoiceCancel(id); }
+export async function iosVoicePolish(text: string): Promise<{ text: string }> { return (await import("./mobile-native.js")).iosVoicePolish(text); }
+export async function iosVoiceTranslate(text: string): Promise<{ text: string }> { return (await import("./mobile-native.js")).iosVoiceTranslate(text); }
+export async function iosVoiceListen(handler: (event: import("./ios-voice-contract.js").IosVoiceEvent) => void): Promise<import("./ios-voice-contract.js").IosVoiceListener> { return (await import("./mobile-native.js")).iosVoiceListen(handler); }
 export async function nearbyTransferAvailable(): Promise<boolean> {
   return isMobileApp() && (await import("./mobile-native.js")).nearbyTransferAvailable();
 }

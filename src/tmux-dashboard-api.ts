@@ -7,6 +7,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Transform, type Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { stripVTControlCharacters } from "node:util";
 import { DownloadUploadError, DownloadUploadsService } from "./download-uploads.js";
 import { ComposerTransferError, ComposerTransferStore } from "./composer-transfer.js";
 import { ComposerAssetStore, type ComposerAssetContext } from "./composer-assets.js";
@@ -61,6 +62,8 @@ const MAX_TERMINAL_INPUT_BYTES = 32 * 1024;
 // Codex's paste-burst handler suppresses Enter briefly after rapid pasted input.
 // Keep the synthetic submit outside that window so it is handled as submit.
 const TERMINAL_PASTE_SETTLE_MS = 180;
+const NEW_COMMAND_POLL_MS = 200;
+const NEW_COMMAND_WATCH_MS = 6_000;
 const TERMINAL_HEARTBEAT_INTERVAL_MS = 30_000;
 const TERMINAL_HISTORY_ROWS = 2_000;
 const TERMINAL_HISTORY_INITIAL_DELAY_MS = 60;
@@ -222,6 +225,7 @@ function assertExpectedSessionCreatedAt(request: IncomingMessage, createdAt: num
 
 interface TerminalData {
   sessionId: string;
+  sessionCreatedAt: number;
   sessionRecordId: string;
   deviceId: string | null;
   cols: number;
@@ -342,6 +346,7 @@ export class TmuxDashboardApi {
   private readonly codexProcesses: Pick<CodexProcessManager, "list" | "inspectMemory" | "terminate">;
   private readonly websocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly clients = new Set<WebSocket>();
+  private readonly terminalInputStates = new Map<string, { version: number; clients: number }>();
   private readonly paneReader?: PaneReader;
   private readonly paneReads = new Set<AbortController>();
   private readonly liveSession?: LiveSessionSource;
@@ -351,7 +356,7 @@ export class TmuxDashboardApi {
   // absolute path server-side and bind it to one device, session and version.
   private readonly filePreviews = new Map<string, {
     deviceId: string | null; sessionId: string; createdAt: number; root: string;
-    path: string; version: string; pdf: boolean; expiresAt: number;
+    path: string; version: string; inline: "pdf" | "html" | null; expiresAt: number;
   }>();
   private readonly skillRefreshes = new Map<string, Promise<void>>();
   private readonly skillRefreshAttempts = new Map<string, number>();
@@ -1286,6 +1291,13 @@ export class TmuxDashboardApi {
         .map((session) => ({ id: session.tmux_session_id, name: session.session_name,
           cwd: session.working_directory, createdAt: session.tmux_created_at }));
       sendJson(response, 200, { sessions: [...sessions, ...await this.listSshFallbackSnapshots()] });
+      return;
+    }
+    const todos = /^\/sessions\/([^/]+)\/project-todos(?:\/([^/]+))?$/.exec(apiPath);
+    if (todos) {
+      try {
+        await this.handleProjectTodos(request, response, url, todos[1], todos[2], isAuthorized);
+      } catch (error) { sendDashboardError(response, error); }
       return;
     }
     const sessionIdentityMatch = /^\/sessions\/([^/]+)\/identity$/.exec(apiPath);
@@ -2428,6 +2440,7 @@ export class TmuxDashboardApi {
       this.clients.add(client);
       this.openTerminal(client, {
         sessionId,
+        sessionCreatedAt: session.createdAt,
         sessionRecordId: storedSession.record_id,
         deviceId,
         cols,
@@ -2604,11 +2617,17 @@ export class TmuxDashboardApi {
     return { session, pane, inspection };
   }
 
-  private async sessionDashboardWorkingDirectory(sessionId: string, session: tmux.TmuxSession): Promise<string> {
+  private sessionDirectoryOverride(sessionId: string, createdAt: number): string | null {
     const saved = this.db.getLatestTmuxSession(sessionId);
-    if (saved?.tmux_created_at === session.createdAt && saved.ended_at === null && saved.suspended_at === null && saved.working_directory_override) {
+    return saved?.tmux_created_at === createdAt && saved.ended_at === null && saved.suspended_at === null
+      ? saved.working_directory_override : null;
+  }
+
+  private async sessionDashboardWorkingDirectory(sessionId: string, session: tmux.TmuxSession): Promise<string> {
+    const override = this.sessionDirectoryOverride(sessionId, session.createdAt);
+    if (override) {
       try {
-        return await tmux.resolveWorkingDirectory(saved.working_directory_override);
+        return await tmux.resolveWorkingDirectory(override);
       } catch {
         throw new DashboardBodyError("Session 的 Git 工作目录不可用，请重新编辑工作目录。", 404);
       }
@@ -2808,13 +2827,23 @@ export class TmuxDashboardApi {
         response.setHeader("Cache-Control", "private, no-store");
         response.setHeader("X-Content-Type-Options", "nosniff");
         response.setHeader("Referrer-Policy", "no-referrer");
-        const inline = saved.pdf && new URL(request.url!, "http://localhost").searchParams.get("inline") === "pdf";
-        if (inline) {
-          response.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+        const requested = new URL(request.url!, "http://localhost").searchParams.get("inline");
+        const destination = request.headers["sec-fetch-dest"];
+        const html = saved.inline === "html" && requested === "html" && (!destination || destination === "iframe");
+        const pdf = saved.inline === "pdf" && requested === "pdf";
+        if (html || pdf) {
+          // Interactive reports can contain inline JS/CSS and embedded images.
+          // Apply the sandbox on the response too, independent of the embedding UI.
+          const policy = html ? [
+            "sandbox allow-scripts", "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
+            "img-src data: blob:", "font-src data:", "media-src data: blob:", "connect-src 'none'",
+            "base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'",
+          ].join("; ") : "frame-ancestors 'self'";
+          response.setHeader("Content-Security-Policy", policy);
           response.setHeader("X-Frame-Options", "SAMEORIGIN");
         }
-        response.setHeader("Content-Type", inline ? "application/pdf" : "application/octet-stream");
-        response.setHeader("Content-Disposition", (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded);
+        response.setHeader("Content-Type", html ? "text/html; charset=utf-8" : pdf ? "application/pdf" : "application/octet-stream");
+        response.setHeader("Content-Disposition", (html || pdf ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded);
         response.setHeader("Content-Length", String(file.size));
         if (file.size === 0) response.end();
         else await pipeline(file.handle.createReadStream({ end: file.size - 1, autoClose: false }), response);
@@ -2822,20 +2851,94 @@ export class TmuxDashboardApi {
       }
       const description = await describePreview(file, body.imageOnly === true);
       if (!authorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+      // Only validated UTF-8 text within the existing preview size limit qualifies.
+      const inlineHtml = description.type === "text" && /\.html?$/i.test(file.name);
       const id = randomUUID();
       if (this.filePreviews.size >= 512) this.filePreviews.delete(this.filePreviews.keys().next().value!);
       this.filePreviews.set(id, {
         sessionId, deviceId, createdAt, root: context.rootPath, path: file.path,
-        version: file.version, pdf: description.type === "pdf", expiresAt: Date.now() + 15 * 60_000,
+        version: file.version, inline: inlineHtml ? "html" : description.type === "pdf" ? "pdf" : null,
+        expiresAt: Date.now() + 15 * 60_000,
       });
       sendJson(response, 200, {
         ...description, root: context.rootPath, name: file.name, path: file.path, relativePath: file.relativePath,
-        size: file.size, modifiedAt: file.modifiedAt,
+        size: file.size, modifiedAt: file.modifiedAt, inlineHtml: inlineHtml || undefined,
         downloadUrl: API_PREFIX + "/sessions/" + encodeURIComponent(sessionId) + "/file-preview/" + id,
       });
     } finally {
       await file.handle.close();
     }
+  }
+
+  private async projectTodoRoot(sessionId: string, createdAt: number): Promise<string> {
+    // One display-message reads the identity and path together without listing
+    // other Sessions. Injected tmux implementations may only expose findSession.
+    const pane = this.paneReader
+      ? await this.paneReader.readSessionPane(sessionId).catch(() => null)
+      : await this.operations.findSession(sessionId).then(session => session && session.windows > 0
+        ? { sessionId: session.id, createdAt: session.createdAt, cwd: session.cwd } : null);
+    if (!pane) throw new DashboardBodyError("无法读取当前 Session，请刷新后重试。", 404);
+    if (pane.sessionId !== sessionId || pane.createdAt !== createdAt) {
+      throw new DashboardBodyError("Session 已结束或重建，请刷新后重试。", 409);
+    }
+    const directory = this.sessionDirectoryOverride(sessionId, createdAt) ?? pane.cwd;
+    const root = directory.startsWith("/") ? await realpath(directory).catch(() => null) : null;
+    if (!root || !await stat(root).then(info => info.isDirectory(), () => false)) {
+      throw new DashboardBodyError("项目目录不可用，请检查 Session 工作目录。", 404);
+    }
+    return root;
+  }
+
+  private async handleProjectTodos(
+    request: IncomingMessage, response: ServerResponse, url: URL, encodedSession: string,
+    itemId: string | undefined, isAuthorized: () => boolean,
+  ): Promise<void> {
+    const method = request.method;
+    if (itemId ? method !== "PATCH" && method !== "DELETE" : method !== "GET" && method !== "POST") {
+      throw new DashboardBodyError("不支持该待办操作。", 405);
+    }
+    const createdAt = expectedSessionCreatedAt(request);
+    if (!createdAt || !/^(?:%24|\$)\d{1,16}$/.test(encodedSession)) {
+      throw new DashboardBodyError("请指定 Session 和创建时间。", 400);
+    }
+    // Read the entire mutation before resolving the live directory. The client
+    // can assert the root it saw, but cannot select another project's list.
+    const body = method === "GET" ? {} : await readJsonBody(request).catch(() => {
+      throw new DashboardBodyError("待办请求必须是有效的 JSON 对象。", 400);
+    });
+    const root = await this.projectTodoRoot(decodeURIComponent(encodedSession), createdAt);
+    if (!isAuthorized()) throw new DashboardBodyError("设备授权已失效。", 401);
+    if (method === "GET") {
+      sendJson(response, 200, url.searchParams.get("summary") === "1"
+        ? { root, pendingCount: this.db.projectTodos.pendingCount(root) }
+        : { root, items: this.db.projectTodos.list(root) });
+      return;
+    }
+    if (typeof body.expectedRoot !== "string") throw new DashboardBodyError("缺少待办所属目录。", 400);
+    if (body.expectedRoot !== root) throw new DashboardBodyError("工作目录已变化，请重新打开项目待办。", 409);
+    const id = itemId ?? body.id;
+    if (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id)) throw new DashboardBodyError("待办标识无效。", 400);
+    const text = () => {
+      const value = typeof body.text === "string" ? body.text.trim() : "";
+      if (!value || value.length > 2000 || value.includes("\0")) throw new DashboardBodyError("待办内容需为 1 至 2000 个字符。", 400);
+      return value;
+    };
+    const store = this.db.projectTodos;
+    let saved: boolean;
+    if (method === "POST") {
+      saved = store.create(root, id, text());
+    } else {
+      const version = body.version;
+      if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+        throw new DashboardBodyError("待办版本无效。", 400);
+      }
+      if (method === "DELETE") saved = store.remove(root, id, version);
+      else if ("text" in body && !("completed" in body)) saved = store.update(root, id, version, { text: text() });
+      else if (typeof body.completed === "boolean" && !("text" in body)) saved = store.update(root, id, version, { completed: body.completed });
+      else throw new DashboardBodyError("请单独修改待办内容或完成状态。", 400);
+    }
+    if (!saved) throw new DashboardBodyError("该待办已被修改或删除，请刷新后核对。", 409);
+    sendJson(response, method === "POST" ? 201 : 200, { root, items: store.list(root) });
   }
 
   private async getSessionFileContext(
@@ -3072,6 +3175,9 @@ export class TmuxDashboardApi {
 
   private async openTerminal(client: WebSocket, data: TerminalData): Promise<void> {
     let cleanedUp = false;
+    const inputState = this.terminalInputStates.get(data.sessionRecordId) ?? { version: 0, clients: 0 };
+    inputState.clients += 1;
+    this.terminalInputStates.set(data.sessionRecordId, inputState);
     let stopHeartbeat: (() => void) | null = null;
     const capturePane = this.operations.capturePane ?? tmux.capturePane;
     let initialScreenReady = data.historyCache === true;
@@ -3158,6 +3264,8 @@ export class TmuxDashboardApi {
       cleanedUp = true;
       this.clients.delete(client);
       this.clientAuthorizationChecks.delete(client);
+      inputState.clients -= 1;
+      if (inputState.clients === 0) this.terminalInputStates.delete(data.sessionRecordId);
       stopHeartbeat?.();
       stopHeartbeat = null;
       if (outputFlushTimer) clearTimeout(outputFlushTimer);
@@ -3178,6 +3286,48 @@ export class TmuxDashboardApi {
       cleanup();
       if (client.readyState === WebSocket.OPEN) client.close(1008, "Session authorization expired or revoked");
       return false;
+    };
+    const captureView = this.operations.capturePaneView ?? tmux.capturePaneView;
+    const readNewTarget = async () => {
+      const session = await this.operations.findSession(data.sessionId);
+      if (!session || session.createdAt !== data.sessionCreatedAt) return null;
+      const pane = await (this.operations.inspectReviewPane ?? tmux.inspectReviewPane)(data.sessionId, session);
+      // tmux can name the foreground group leader (e.g. bash) while its
+      // Codex child owns the TUI. Verify the child on this exact pane's TTY.
+      const codex = pane.foregroundCodex ?? await this.liveSession?.liveCodexProcess({
+        sessionId: session.id, createdAt: session.createdAt, paneId: pane.paneId,
+        panePid: pane.panePid, tty: pane.paneTty, command: pane.currentCommand, cwd: pane.cwd,
+      }, AbortSignal.timeout(2_500));
+      return codex ? { session, pane, codex } : null;
+    };
+    const confirmNewCommand = async (target: NonNullable<Awaited<ReturnType<typeof readNewTarget>>>, canWrite: () => boolean) => {
+      const { pane, session, codex } = target;
+      const deadline = performance.now() + NEW_COMMAND_WATCH_MS;
+      try {
+        while (canWrite() && performance.now() < deadline) {
+          await new Promise<void>(resolve => setTimeout(resolve, NEW_COMMAND_POLL_MS));
+          if (!canWrite()) return false;
+          const choice = newWorktreeChoice(await captureView(pane.paneId, session));
+          if (!choice) continue;
+          if (choice !== "current" || !canWrite()) return false;
+          // Re-read the foreground process and selection immediately before sending.
+          await (this.operations.sendEnterToPane ?? tmux.sendEnterToPane)(pane.paneId, async () => {
+            const latest = await readNewTarget();
+            if (!latest || latest.pane.paneId !== pane.paneId || latest.pane.panePid !== pane.panePid
+              || latest.pane.paneTty !== pane.paneTty || latest.pane.currentCommand !== pane.currentCommand
+              || latest.codex.pid !== codex.pid || latest.codex.startedAt !== codex.startedAt) throw new Error("Codex pane changed.");
+            const view = await captureView(pane.paneId, session);
+            if (!canWrite() || performance.now() >= deadline || newWorktreeChoice(view) !== "current") {
+              throw new Error("Worktree choice changed.");
+            }
+          });
+          return true;
+        }
+        // Some sessions complete /new without a worktree menu. Only the initial command was sent.
+        return canWrite();
+      } catch {
+        return false;
+      }
     };
     this.clientAuthorizationChecks.set(client, ensureAuthorized);
     client.once("close", cleanup);
@@ -3210,6 +3360,7 @@ export class TmuxDashboardApi {
           return;
         }
         if (!data.terminal) return;
+        inputState.version += 1;
         try {
           // Raw terminal data intentionally bypasses the message history. It may
           // contain passwords and is emitted once per key stroke.
@@ -3233,6 +3384,7 @@ export class TmuxDashboardApi {
         return;
       }
       if (control.type === "submit" || control.type === "command" || control.type === "key" || control.type === "sequence") {
+        const inputVersion = ++inputState.version;
         const requestId = typeof control.requestId === "string" && control.requestId.length <= 80
           ? control.requestId
           : "";
@@ -3441,32 +3593,15 @@ export class TmuxDashboardApi {
           }
           return;
         }
-        if (control.type === "command") {
-          const actionId = beginHistory("terminal_command", text);
-          if (!actionId) return;
-          try {
-            flushOutput();
-            immediateOutputFlushUntil = Date.now() + SUBMIT_FAST_FLUSH_WINDOW_MS;
-            if (!await writePastedTextThenEnter(data.terminal, text, ensureAuthorized)) {
-              finishHistory(actionId, "unconfirmed", "设备权限已失效；消息可能已部分写入，未继续发送回车。");
-              return;
-            }
-            finishHistory(actionId, "sent");
-            reply(true);
-          } catch {
-            finishHistory(actionId, "failed", "Could not send the command to the tmux session.");
-            reply(false, "Could not send the command to the tmux session.");
-          }
-          return;
-        }
+        const isCommand = control.type === "command";
         let actionId: string;
         try {
-          const fingerprint = await submissionFingerprint(text, this.attachmentDirectories);
+          const fingerprint = isCommand ? undefined : await submissionFingerprint(text, this.attachmentDirectories);
           if (!ensureAuthorized()) return;
           const claim = this.db.beginTmuxSessionAction({
             sessionRecordId: data.sessionRecordId,
             deviceId: data.deviceId,
-            actionType: "task_submit",
+            actionType: isCommand ? "terminal_command" : "task_submit",
             requestId: requestId || null,
             content: text,
             submissionFingerprint: fingerprint,
@@ -3480,7 +3615,7 @@ export class TmuxDashboardApi {
           reply(false, "Could not save session operation history.");
           return;
         }
-        const paneBefore = await capturePane(data.sessionId, 200).catch(() => null);
+        const paneBefore = isCommand ? undefined : await capturePane(data.sessionId, 200).catch(() => null);
         if (!ensureAuthorized()) {
           finishHistory(actionId, "failed", "设备权限已失效，消息未发送。");
           return;
@@ -3491,10 +3626,36 @@ export class TmuxDashboardApi {
           return;
         }
         try {
+          const isNew = text.trim() === "/new";
+          const canWrite = () => ensureAuthorized() && (!isNew || inputState.version === inputVersion);
+          const target = isNew ? await readNewTarget().catch(() => null) : null;
+          if (target) {
+            const before = await captureView(target.pane.paneId, target.session).catch(() => null);
+            if (!before || newWorktreeChoice(before)) {
+              const message = "/new 未发送，请先检查当前终端是否已在选择 worktree。";
+              finishHistory(actionId, "failed", message);
+              reply(false, message);
+              return;
+            }
+          }
           flushOutput();
           immediateOutputFlushUntil = Date.now() + SUBMIT_FAST_FLUSH_WINDOW_MS;
-          if (!await writePastedTextThenEnter(data.terminal, text, ensureAuthorized)) {
-            finishHistory(actionId, "unconfirmed", "设备权限已失效；消息可能已部分写入，未继续发送回车。");
+          if (!await writePastedTextThenEnter(data.terminal, text, canWrite)) {
+            finishHistory(actionId, "unconfirmed", "输入或设备授权已变化；消息可能已部分写入，未继续发送回车。");
+            reply(false, "输入或设备授权已变化；请先检查终端。");
+            return;
+          }
+          if (isNew && (!target || !await confirmNewCommand(target, canWrite))) {
+            const message = target
+              ? "/new 已写入，终端、输入或 worktree 选择已变化，请检查终端。"
+              : "/new 已写入，无法确认目标 Codex，未自动发送第二次回车，请检查终端。";
+            finishHistory(actionId, "unconfirmed", message);
+            reply(false, message);
+            return;
+          }
+          if (isNew || paneBefore === undefined) {
+            finishHistory(actionId, "sent");
+            reply(true);
             return;
           }
           const confirmed = await waitForPaneChange(data.sessionId, paneBefore, text, capturePane, ensureAuthorized);
@@ -3510,8 +3671,9 @@ export class TmuxDashboardApi {
               : "消息已写入终端，但无法从屏幕确认处理状态；可能已开始执行。请先查看 Session，避免直接重发。",
           );
         } catch {
-          finishHistory(actionId, "failed", "Could not send the message to the session.");
-          reply(false, "Could not send the message to the tmux session.");
+          const message = isCommand ? "Could not send the command to the tmux session." : "Could not send the message to the tmux session.";
+          finishHistory(actionId, "failed", message);
+          reply(false, message);
         }
         return;
       }
@@ -3636,6 +3798,33 @@ export function hasNewSubmissionEcho(before: string, after: string, submittedTex
     countOccurrences(afterNormalized, expectedSnippet) > countOccurrences(beforeNormalized, expectedSnippet)
     || countOccurrences(afterCompact, expectedCompactSnippet) > countOccurrences(beforeCompact, expectedCompactSnippet)
   );
+}
+
+/** Match only the active /new menu. /fork has the same options with a different title. */
+export function newWorktreeChoice(view: tmux.TmuxPaneView): "current" | "create" | null {
+  const rows = stripVTControlCharacters(view.screen).split(/\r?\n/).slice(0, view.height)
+    .map(row => row.trim().replace(/\s+/g, " ")).filter(Boolean);
+  let title = rows.length - 1;
+  while (title >= 0 && !/^Where should the new\b/i.test(rows[title]!)) title--;
+  if (title < 0) return null;
+
+  // Keep the numbered rows distinct even if the title, labels or hints wrap.
+  const parts = rows.slice(title).join("\n").split(/\n(?=(?:[›❯>]\s*)?\d+\.\s)/);
+  if (parts.length !== 3 || !/^Where should the new\s+conversation\s+run\??$/i.test(parts[0]!)) return null;
+  const first = /^([›❯>]?)\s*1\.\s+Use\s+current\s+Git\s+worktree\b/i.exec(parts[1]!);
+  const second = /^([›❯>]?)\s*2\.\s+Create\s+new\s+Git\s+worktree\b/i.exec(parts[2]!);
+  if (!first || !second) return null;
+
+  // A later input line, message or prompt makes the menu historical.
+  const tail = parts[2]!.slice(second[0].length).split("\n");
+  const footer = tail.findIndex(row => /^(?:press enter\b|↑|↓|enter\b|esc\b|↵)/i.test(row));
+  const hint = (footer < 0 ? tail : tail.slice(0, footer)).join(" ").trim().replace(/(?:…|\.{3})$/, "");
+  if (!"create a separate checkout of this repository in another directory".startsWith(hint.toLowerCase())) return null;
+  if (footer >= 0 && tail.slice(footer + 1).some(row => !/^(?:or |to |go back|cancel|enter\b|esc\b|↵)/i.test(row))) return null;
+  const currentSelected = !!first[1];
+  const createSelected = !!second[1];
+  if (currentSelected === createSelected) return null;
+  return currentSelected ? "current" : "create";
 }
 
 export async function writePastedTextThenEnter(terminal: BunTerminal, text: string, shouldContinue = () => true): Promise<boolean> {

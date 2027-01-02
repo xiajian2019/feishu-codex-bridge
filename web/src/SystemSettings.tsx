@@ -11,6 +11,7 @@ import { readMobileNotificationPreferences, updateMobileNotificationPreferences,
 import { getMobileNotificationPermission } from "./mobile-runtime.js";
 import { IOSOtaPanel, isIphoneOtaSurface } from "./IOSOtaPanel.js";
 import { CrashDiagnosticsPanel } from "./CrashDiagnosticsPanel.js";
+import { SystemWebUpdate } from "./SystemWebUpdate.js";
 import {
   getNativeSshDefaultProfile,
   getNativeSshPlatform,
@@ -144,6 +145,7 @@ export function SystemSettings(): ReactElement {
   return (
     <main className="page-main system-settings-page">
       <h1>系统设置</h1>
+      <SystemWebUpdate />
       <section className="system-settings-panel" aria-label="界面设置">
         {isMobileApp() ? <>
           <label className="system-settings-row"><span>大幅摇晃两下切换环境</span><input type="checkbox" checked={shakeEnabled} disabled={shakeBusy} onChange={(event) => {

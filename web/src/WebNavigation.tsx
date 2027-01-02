@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactElement, type ReactNode, type SetStateAction } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
-import { getBridgeOrigin, isMobileApp, openMobileConnectionSettings, scanMobilePairingQr } from "./mobile-runtime.js";
+import { getBridgeOrigin, iosVoiceAvailable, isMobileApp, openMobileConnectionSettings, scanMobilePairingQr } from "./mobile-runtime.js";
 import { parseComposerTransferQrPayload } from "./composer-transfer-link.js";
 import { SESSION_MANAGER_PATH, sessionManagerEnabled } from "./session-manager/trial.js";
 
@@ -74,6 +74,7 @@ const SYSTEM_NAVIGATION_GROUPS = [
     column: "left",
     pages: [
       { to: "/system-management/settings", label: "系统设置" },
+      { to: "/system-management/voice", label: "语音词表" },
     ],
   },
 ] as const;
@@ -121,6 +122,7 @@ export function WebNavigation(): ReactElement {
     || location.pathname === "/remote-desktop" || location.pathname === "/tasks" || location.pathname.startsWith("/tasks/")
     || (isMobileApp() && ["/mobile-inbox", "/mobile-shares", "/nearby-transfer"].includes(location.pathname)));
   const [systemOpen, setSystemOpen] = useState(false);
+  const [voiceAvailable, setVoiceAvailable] = useState(false);
   useMobileBack(systemOpen, () => setSystemOpen(false), 1000);
   const [popoverPosition, setPopoverPosition] = useState<{ top: number; left: number } | null>(null);
   const systemTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -129,7 +131,9 @@ export function WebNavigation(): ReactElement {
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    let current = true;
+    void iosVoiceAvailable().then((available) => { if (current) setVoiceAvailable(available); }).catch(() => {});
+    return () => { current = false; mounted.current = false; };
   }, []);
 
   useEffect(() => {
@@ -249,7 +253,7 @@ export function WebNavigation(): ReactElement {
                 <section key={group.id} className="web-navigation-submenu-group" role="group" aria-labelledby={`system-navigation-group-${group.id}`}>
                   <h2 id={`system-navigation-group-${group.id}`}>{group.label}</h2>
                   <div className="web-navigation-submenu-group-items">
-                    {group.pages.map((page) => page.to === SESSION_MANAGER_PATH && !sessionManagerEnabled() ? null : (
+                    {group.pages.map((page) => (page.to === SESSION_MANAGER_PATH && !sessionManagerEnabled()) || (page.to === "/system-management/voice" && !voiceAvailable) ? null : (
                       <NavLink
                         key={page.to}
                         to={page.to}

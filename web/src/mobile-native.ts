@@ -28,6 +28,28 @@ import type {
   NearbyNetworkInfo, NearbyPeer, NearbyReceivedFile, NearbyServerInfo,
 } from "./nearby-transfer-contract.js";
 
+import type { IosVoiceEvent, IosVoiceListener, IosVoiceStatus } from "./ios-voice-contract.js";
+import { createIosVoicePrivateChannel } from "./ios-voice-private-channel.js";
+
+interface BridgeVoicePlugin {
+  status(): Promise<IosVoiceStatus>;
+  start(options: { id: string }): Promise<{ branch: string }>;
+  stop(options: { id: string }): Promise<void>;
+  cancel(options: { id: string }): Promise<void>;
+  polish(options: { id: string }): Promise<void>;
+  translate(options: { id: string }): Promise<void>;
+}
+const Voice = registerPlugin<BridgeVoicePlugin>("BridgeVoice");
+const voicePrivateChannel = createIosVoicePrivateChannel(window);
+export function iosVoiceAvailable(): boolean { return Capacitor.getPlatform() === "ios" && Capacitor.isPluginAvailable("BridgeVoice"); }
+export function iosVoiceStatus(): Promise<IosVoiceStatus> { return Voice.status(); }
+export function iosVoiceStart(id: string, terms: string[]): Promise<{ branch: string }> { return voicePrivateChannel.start(id, terms, (options) => Voice.start(options)); }
+export function iosVoiceStop(id: string): Promise<void> { return Voice.stop({ id }); }
+export function iosVoiceCancel(id: string): Promise<void> { return Voice.cancel({ id }); }
+export function iosVoicePolish(text: string): Promise<{ text: string }> { return voicePrivateChannel.enhance(crypto.randomUUID(), text, (options) => Voice.polish(options)); }
+export function iosVoiceTranslate(text: string): Promise<{ text: string }> { return voicePrivateChannel.enhance(crypto.randomUUID(), text, (options) => Voice.translate(options)); }
+export async function iosVoiceListen(handler: (event: IosVoiceEvent) => void): Promise<IosVoiceListener> { return voicePrivateChannel.listen(handler); }
+
 interface TransferProgress {
   type: "download" | "upload";
   url: string;

@@ -36,10 +36,37 @@ function trimFileSelection(value: string): string {
   return value.replace(/^([\x60"'])(.+)\1$/, "$2").trim();
 }
 
+const BARE_FILENAME = /^(?:[^\s]+\.[a-z][a-z\d_-]{0,15}|Makefile|Dockerfile|Gemfile|Rakefile|README)$/i;
+
+// xterm already joins soft wraps. A TUI can also print a newline and indent
+// the rest of a path. Keep real line breaks between files, URLs and prose.
+function continuesFilePath(previous: string, next: string): boolean {
+  const left = previous.trimEnd();
+  if (!left.includes("/") || left.includes("://")) return false;
+  const right = splitLineNumber(trimFileSelection(next.trim())).path;
+  if (!right || /^(?:\/|~\/|\.{1,2}\/|[a-z][a-z\d+.-]*:)/i.test(right)) return false;
+  if (/\s/.test(right) && !/[./]/.test(right)) return false;
+  if (left.endsWith("/")) return true;
+  // Inside a component require indentation and an unfinished name.
+  const name = left.slice(left.lastIndexOf("/") + 1);
+  return /^[ \t]/.test(next) && /^[\p{L}\p{N}_-]+$/u.test(name) && !BARE_FILENAME.test(name) && /[./]/.test(right);
+}
+
+function joinFileRows(text: string): string {
+  if (!text.includes("\n")) return text;
+  const rows = text.split(/\r?\n/);
+  for (let i = 1; i < rows.length; i++) {
+    if (!continuesFilePath(rows[i - 1], rows[i])) return text;
+  }
+  return text.replace(/[ \t]*\r?\n[ \t]*/g, "");
+}
+
 /** Interpret only the selected text, never submit terminal output to search for files. */
 export function selectionAction(text: string): SelectionAction | null {
-  const input = text.trim().replace(/^([\x60"'])(.+)\1$/, "$2");
-  if (!input || input.length > 4096 || /[\u0000-\u001f\u007f]/.test(input)) return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
+  const input = joinFileRows(trimmed).replace(/^([\x60"'])(.+)\1$/, "$2");
+  if (/[\u0000-\u001f\u007f]/.test(input)) return null;
   if (/^https?:\/\/\S+$/i.test(input)) {
     try { return { type: "link", url: new URL(input).href }; }
     catch { return null; }
@@ -49,8 +76,11 @@ export function selectionAction(text: string): SelectionAction | null {
   const path = target.path;
   if (!path || path.startsWith("//") || path.endsWith("/") || path.split("/").includes("..")
     || /[<>|*?"\x60\\]/.test(path) || /^[a-z][a-z\d+.-]*:/i.test(path) || path.startsWith("~/")) return null;
-  if (!path.includes("/") && !/^(?:[^\s]+\.[a-z][a-z\d_-]{0,15}|Makefile|Dockerfile|Gemfile|Rakefile|README)$/i.test(path)) return null;
-  if (/\s/.test(path) && !/^(?:\/|\.\/|\S+\/)/.test(path)) return null;
+  if (!path.includes("/") && !BARE_FILENAME.test(path)) return null;
+  if (/\s/.test(path)) {
+    if (!/^(?:\/|\.\/|\S+\/)/.test(path)) return null;
+    if (trimmed.includes("\n") && (/\s\//.test(path) || !BARE_FILENAME.test(path.split(/\s+/).at(-1)!))) return null;
+  }
   return { type: "file", target };
 }
 
@@ -71,8 +101,9 @@ export function terminalSelectionAction(terminal: Terminal, start: number, text:
     line = buffer.getLine(--row);
     prefix = (line?.translateToString(false) ?? "") + prefix;
   }
-  prefix += text.slice(0, text.indexOf(path));
   const slashSelected = path.startsWith("/");
+  // Only the leading marker is guaranteed to be contiguous in the raw selection.
+  prefix += text.slice(0, text.indexOf(slashSelected ? "/" : path.slice(0, 2)));
   if (slashSelected && !/(?:^|\s)[ab]$/.test(prefix)) return action;
   const beforeMarker = slashSelected ? prefix.slice(0, -1) : prefix;
   // Keep real a/ and b/ directories intact outside a diff header.
@@ -85,16 +116,29 @@ export function terminalSelectionAction(terminal: Terminal, start: number, text:
 // two cells, and combining marks need not occupy a separate cell at all.
 export function terminalPathRange(terminal: Terminal, column: number, row: number): { start: number; end: number } | null {
   const buffer = terminal.buffer.active;
+  const continuesRow = (y: number): boolean => {
+    const line = buffer.getLine(y);
+    return !!line && (line.isWrapped || continuesFilePath(
+      buffer.getLine(y - 1)?.translateToString(true) ?? "", line.translateToString(true),
+    ));
+  };
   let first = row;
-  while (first > 0 && row - first < 32 && buffer.getLine(first)?.isWrapped) first--;
+  while (first > 0 && row - first < 32 && continuesRow(first)) first--;
   let text = "";
   const offsets: number[] = [];
   let endOffset = first * terminal.cols;
   for (let y = first; y <= row + 32; y++) {
     const line = buffer.getLine(y);
-    if (!line || (y > row && !line.isWrapped)) break;
+    if (!line || (y > row && !continuesRow(y))) break;
     endOffset = (y + 1) * terminal.cols;
-    for (let x = 0; x < terminal.cols; x++) {
+    let startColumn = 0;
+    if (y > first && !line.isWrapped) {
+      // Drop display padding only in the token map. Keep original cell coordinates.
+      text = text.trimEnd();
+      offsets.length = text.length;
+      startColumn = line.translateToString(true).search(/\S/);
+    }
+    for (let x = startColumn; x < terminal.cols; x++) {
       const cell = line.getCell(x);
       if (!cell?.getWidth()) continue;
       const value = cell.getChars() || " ";
@@ -103,21 +147,30 @@ export function terminalPathRange(terminal: Terminal, column: number, row: numbe
     }
   }
   offsets.push(endOffset);
-  const hit = row * terminal.cols + column;
+  // Skipped indentation and row padding lie inside the cell range but outside
+  // the filename. Map both cells of a wide character to the same text offset.
+  const wideTail = buffer.getLine(row)?.getCell(column)?.getWidth() === 0;
+  const hit = offsets.indexOf(row * terminal.cols + column - (wideTail ? 1 : 0));
+  if (hit < 0) return null;
   // Keep spaces inside quoted names or a path ending in a file extension.
   // Stop at the first complete filename so adjacent output isn't selected.
   const tokens = /([\x60"'])([^\x60"']+)\1|[^\s\x60"'<>()[\]{}，。；：！？、（）【】]+/gu;
   for (const match of text.matchAll(tokens)) {
     const raw = match[2] ?? match[0];
     let value = raw.replace(/^[^/:]+:(?=\/(?!\/))/, "").replace(/[.,;:!?]+$/, "");
+    if (!value) continue;
     const index = match.index! + match[0].indexOf(value);
-    if (!match[2] && value.startsWith("/") && !/\.\w+(?::\d+|#L\d+)?$/.test(value)) {
+    const spansRows = Math.floor(offsets[index] / terminal.cols)
+      !== Math.floor(offsets[index + value.length - 1] / terminal.cols);
+    const pathWithSpaces = value.startsWith("/") || (spansRows && value.includes("/") && !value.includes("://"));
+    if (!match[2] && pathWithSpaces && !/\.\w+$/.test(splitLineNumber(value).path)) {
       const continuation = /^(?: [^\s/\x60"'<>()[\]{}，。；：！？、（）【】]+){1,12}?\.\w+(?::\d+(?::\d+)?|#L\d+)?(?=$|[\s,.;，。；)）])/u
         .exec(text.slice(index + value.length));
       if (continuation) value += continuation[0];
     }
-    const start = offsets[index]!, end = offsets[index + value.length]!;
-    if (start <= hit && hit < end && selectionAction(value)) return { start, end };
+    if (index <= hit && hit < index + value.length && selectionAction(value)) {
+      return { start: offsets[index], end: offsets[index + value.length] };
+    }
   }
   return null;
 }
