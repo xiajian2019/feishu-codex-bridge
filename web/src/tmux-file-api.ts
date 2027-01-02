@@ -16,6 +16,7 @@ export interface PreviewFile {
   size: number;
   type: "image" | "markdown" | "pdf" | "binary" | "text";
   content?: string;
+  inlineHtml?: boolean;
   blob?: Blob;
   mimeType: string;
   tooLarge?: boolean;

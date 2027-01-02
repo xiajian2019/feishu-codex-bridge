@@ -12,6 +12,14 @@ export const MOBILE_SHAKE_EVENT = "bridge:mobile-shake";
 export const MOBILE_OPENVPN_CONNECT_EVENT = "bridge:openvpn-connect-opened";
 export const MOBILE_BACK_EVENT = "bridge:mobile-back";
 export function isMobileApp(): boolean { return false; }
+export async function iosVoiceAvailable(): Promise<boolean> { return false; }
+export async function iosVoiceStatus(): Promise<import("./ios-voice-contract.js").IosVoiceStatus> { throw new Error("语音输入仅支持 iOS App。"); }
+export async function iosVoiceStart(_id: string, _terms: string[]): Promise<{ branch: string }> { throw new Error("语音输入仅支持 iOS App。"); }
+export async function iosVoiceStop(_id: string): Promise<void> {}
+export async function iosVoiceCancel(_id: string): Promise<void> {}
+export async function iosVoicePolish(_text: string): Promise<{ text: string }> { throw new Error("语音整理仅支持 iOS App。"); }
+export async function iosVoiceTranslate(_text: string): Promise<{ text: string }> { throw new Error("语音翻译仅支持 iOS App。"); }
+export async function iosVoiceListen(_handler: (event: import("./ios-voice-contract.js").IosVoiceEvent) => void): Promise<import("./ios-voice-contract.js").IosVoiceListener> { return { remove: async () => {} }; }
 export async function isNativeRemoteDesktopAvailable(): Promise<boolean> { return false; }
 export async function getNativeRemoteDesktopPlatform(): Promise<"ios" | "android" | null> { return null; }
 export async function openNativeRemoteDesktop(_url: string, _title = "远程桌面"): Promise<void> { throw new Error("原生远程桌面仅支持手机 App。"); }

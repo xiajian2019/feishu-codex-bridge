@@ -10,6 +10,7 @@ import { isDebugLogCaptureActive, logDebugDiagnostic } from "./debug-log-capture
 
 import { bindMobileTerminalTouch, downloadTerminalScrollDiagnostics, type TerminalSelectionDisplay } from "./terminal-touch.js";
 import { TmuxFilePreview } from "./TmuxFilePreview.js";
+import { ProjectTodoButton } from "./ProjectTodos.js";
 import type { PreviewTarget } from "./tmux-preview-path.js";
 import { openTerminalUrl, registerTerminalLinkProvider } from "./terminal-links.js";
 import type { SessionFileForwardRequest, TerminalShortcut } from "./TmuxMessageComposer.js";
@@ -454,7 +455,17 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const [projectQuery, setProjectQuery] = useState("");
   const [projectActiveIndex, setProjectActiveIndex] = useState(0);
   const [sendingMessage, setSendingMessage] = useState(false);
-  const [terminalSelection, setTerminalSelection] = useState<TerminalSelectionDisplay | null>(null);
+  const [liveSelection, setTerminalSelection] = useState<TerminalSelectionDisplay | null>(null);
+  // A tmux redraw can clear the xterm selection between mouse down and click.
+  // Keep the button and its original target in place until the gesture ends.
+  const [pressedPreview, setPressedPreview] = useState<TerminalSelectionDisplay | null>(null);
+  const terminalSelection = pressedPreview ?? liveSelection;
+  useEffect(() => {
+    if (!pressedPreview) return;
+    const cancel = () => setPressedPreview(null);
+    window.addEventListener("blur", cancel);
+    return () => window.removeEventListener("blur", cancel);
+  }, [pressedPreview]);
   const [filePreview, setFilePreview] = useState<{
     sessionId: string; createdAt: number; target: PreviewTarget;
   } | null>(null);
@@ -883,6 +894,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
   const sessionEditTarget = sessions.find((session) => session.id === sessionEditTargetId) ?? null;
   const terminalVisible = Boolean(selectedSession) && (!isMobile || mobileView === "terminal");
   useEffect(() => {
+    setPressedPreview(null);
     setFilePreview(null);
   }, [active, selectedSession?.id, selectedSession?.createdAt, terminalVisible]);
   const selectedSessionId = selectedSession?.id ?? null;
@@ -1831,7 +1843,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
         if (!submissionWaitersRef.current.has(requestId)) return;
         submissionWaitersRef.current.delete(requestId);
         resolve({ ok: false, message: "The terminal did not accept the command." });
-      }, 5_000);
+      }, command.trim() === "/new" ? 10_000 : 5_000);
       submissionWaitersRef.current.set(requestId, (response) => {
         window.clearTimeout(timeout);
         resolve(response);
@@ -2406,6 +2418,10 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             <div className="dashboard-active-session"><div><div className="dashboard-active-session-title"><strong>{selectedSession?.name ?? "No session selected"}</strong>{selectedSession ? <button className="dashboard-active-session-edit" type="button" onClick={openSessionEditDialog} disabled={Boolean(selectedSession.endedAt || selectedSession.suspendedAt)} aria-label="编辑 Session 名称和工作目录" title="编辑 Session 名称和工作目录"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m4 16.5-.8 4.3 4.3-.8L19 8.5 15.5 5z" /><path d="m13.8 6.7 3.5 3.5" /></svg></button> : null}</div><span title={selectedSession?.cwd}>{selectedSession?.workspaceBranch ? `任务分支 ${selectedSession.workspaceBranch} · ${selectedSession.workspaceStatus ?? "工作区"} · ` : ""}{selectedSession?.cwd ?? "Choose a session to open its terminal"}</span></div></div>
             {selectedSession ? (
               <div ref={toolbarMenuContainerRef} className="dashboard-codex-inline" aria-label="Session 账号与操作">
+                {active && terminalVisible && !selectedSession.endedAt && !selectedSession.suspendedAt && (
+                  <ProjectTodoButton key={selectedSession.id + ":" + selectedSession.createdAt}
+                    session={selectedSession} onOpen={() => setOpenToolbarMenu(null)} />
+                )}
                 <TmuxMobileTerminalMode
                   menuOpen={openToolbarMenu === "terminal"}
                   onMenuOpenChange={(open) => setOpenToolbarMenu((current) => open ? "terminal" : current === "terminal" ? null : current)}
@@ -2513,12 +2529,19 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
                 onMouseDown={(event) => event.preventDefault()}>
                 <button type="button" onClick={() => void copyTerminalSelection()} title="复制选中文字">复制</button>
                 {action?.type === "file" ? (
-                  <button type="button" title={action.target.path} onClick={() => {
-                    console.info("[tmux-file-preview] click", {
-                      sessionId: selectedSession.id, history: terminalHistoryActive, hasLine: !!action.target.lineNumber,
-                    });
-                    setFilePreview({ sessionId: selectedSession.id, createdAt: selectedSession.createdAt, target: action.target });
-                  }}>预览文件</button>
+                  <button type="button" title={action.target.path}
+                    onPointerDown={event => {
+                      if (event.pointerType === "mouse" && event.button === 0) setPressedPreview(terminalSelection);
+                    }}
+                    onPointerLeave={() => setPressedPreview(null)}
+                    onPointerCancel={() => setPressedPreview(null)}
+                    onClick={() => {
+                      setPressedPreview(null);
+                      console.info("[tmux-file-preview] click", {
+                        sessionId: selectedSession.id, history: terminalHistoryActive, hasLine: !!action.target.lineNumber,
+                      });
+                      setFilePreview({ sessionId: selectedSession.id, createdAt: selectedSession.createdAt, target: action.target });
+                    }}>预览文件</button>
                 ) : action?.type === "link" ? (
                   <button type="button" onClick={() => openTerminalUrl(action.url)}>打开链接</button>
                 ) : null}
@@ -2540,6 +2563,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
           ) : null}
           {terminalVisible ? <Suspense fallback={null}><TmuxMessageComposer
             key={selectedSession?.id ?? "no-session"}
+            pageActive={active}
             sessionId={selectedSession?.id ?? null}
             sessionCreatedAt={selectedSession?.createdAt ?? null}
             sessionFileForward={selectedSession?.id === sessionFileForward?.sessionId ? sessionFileForward : null}
@@ -2593,7 +2617,7 @@ export function TmuxDashboard({ active = true }: { active?: boolean }): ReactEle
             <div className="dashboard-modal-heading"><div><p className="dashboard-eyebrow">SESSION SETTINGS</p><h2>编辑 Session</h2></div><button type="button" onClick={closeSessionEditDialog} aria-label="Close" disabled={sessionEditBusy}>×</button></div>
             <label className="dashboard-modal-field">Session 名称<input value={sessionEditName} onChange={(event) => setSessionEditName(event.target.value)} required maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_.-]*" autoComplete="off" autoFocus disabled={sessionEditBusy} /></label>
             <label className="dashboard-modal-field">Working directory<input value={sessionEditWorkingDirectory} onChange={(event) => setSessionEditWorkingDirectory(event.target.value)} required maxLength={4096} autoComplete="off" disabled={sessionEditBusy} /></label>
-            <p className="muted">该目录仅用于 Git 变更和文件浏览，不会修改当前 pane 的目录；正在运行的 Codex 会继续使用原工作目录。</p>
+            <p className="muted">该目录用于项目待办、Git 变更和文件浏览。更换目录后，原待办仍保留在原目录下，当前 pane 和 Codex 的工作目录不变。</p>
             {sessionEditError ? <div className="error" role="alert">{sessionEditError}</div> : null}
             <div className="dashboard-modal-actions"><button className="dashboard-action" type="button" onClick={closeSessionEditDialog} disabled={sessionEditBusy}>取消</button><button className="dashboard-submit" type="submit" disabled={sessionEditBusy || !sessionEditName.trim() || !sessionEditWorkingDirectory.trim()}>{sessionEditBusy ? "保存中…" : "保存"}</button></div>
           </form>

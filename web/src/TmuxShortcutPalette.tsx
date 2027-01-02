@@ -92,20 +92,21 @@ export function TmuxShortcutPalette({
   }, []);
 
   useEffect(() => {
+    // Closing unmounts the scroll container. Reopen on its actual first page.
     setPageIndex(0);
     pagesRef.current?.scrollTo({ left: 0, behavior: "auto" });
-  }, [category, cards.length, pageSize]);
+  }, [open, category, cards.length, pageSize]);
 
   useEffect(() => {
     const pagesElement = pagesRef.current;
-    if (!pagesElement || pages.length < 2) return;
+    if (!open || !pagesElement || pages.length < 2) return;
     const onScroll = (): void => {
       const width = pagesElement.clientWidth;
       if (width > 0) setPageIndex(Math.max(0, Math.min(pages.length - 1, Math.round(pagesElement.scrollLeft / width))));
     };
     pagesElement.addEventListener("scroll", onScroll, { passive: true });
     return () => pagesElement.removeEventListener("scroll", onScroll);
-  }, [pages.length]);
+  }, [open, pages.length]);
 
   const goToPage = (nextIndex: number): void => {
     const target = Math.max(0, Math.min(pages.length - 1, nextIndex));
@@ -153,24 +154,19 @@ export function TmuxShortcutPalette({
   }, [onOpenChange, open]);
 
   const selectShortcut = (shortcut: ShortcutDefinition): void => {
+    onOpenChange(false);
     void onShortcutUse(shortcut.id);
-    const closeAfterSuccess = shortcut.groupId === "codex" || shortcut.groupId === "tmux";
-    const deliver = async (submission: Promise<SubmissionResult>): Promise<void> => {
-      const result = await submission;
-      if (closeAfterSuccess && result.ok) onOpenChange(false);
-    };
     if (shortcut.kind === "terminal") {
-      void deliver(onTerminalShortcut(shortcut.value as TerminalShortcut));
+      void onTerminalShortcut(shortcut.value as TerminalShortcut);
       return;
     }
     if (shortcut.kind === "sequence") {
       const sequence = parseTerminalSequence(shortcut.value);
-      if (sequence) void deliver(onTerminalSequence(sequence));
+      if (sequence) void onTerminalSequence(sequence);
       return;
     }
-    void deliver(closeAfterSuccess
-      ? onSubmitCommand(shortcut.value)
-      : onSubmitText(shortcut.value));
+    if (shortcut.groupId === "codex" || shortcut.groupId === "tmux") void onSubmitCommand(shortcut.value);
+    else void onSubmitText(shortcut.value);
   };
 
   if (!open) return <></>;

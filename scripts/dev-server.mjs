@@ -6,6 +6,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { request as httpRequest } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { devHttpsUrls, readDevHttpsSettings } from "./dev-https.mjs";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROJECT_HASH = createHash("sha1").update(PROJECT_ROOT).digest("hex").slice(0, 10);
@@ -174,6 +175,21 @@ function networkUrls(port) {
   return [...new Set(addresses)];
 }
 
+function printHttpsUrls() {
+  try {
+    const settings = readDevHttpsSettings();
+    const assigned = new Set(Object.values(networkInterfaces()).flatMap(rows => (rows ?? []).map(row => row.address)));
+    for (const url of devHttpsUrls(settings)) {
+      const host = new URL(url).hostname;
+      if (host === settings.localHost || assigned.has(host)) console.log("HTTPS:", url);
+      else console.log("证书覆盖但当前未分配的 IP", host);
+    }
+    if (settings.lanInterface) console.log("自动跟随网卡", settings.lanInterface, "最近的局域网 IP", settings.ip);
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("无法读取开发 HTTPS 配置。", error.message);
+  }
+}
+
 async function start() {
   await mkdir(STATE_DIRECTORY, { recursive: true, mode: 0o700 });
   const startedThisRun = [];
@@ -188,10 +204,7 @@ async function start() {
 
   console.log("Development services are detached; they remain running after this command exits.");
   console.log("Vite: http://0.0.0.0:5173/");
-  try {
-    const settings = JSON.parse(await readFile(join(PROJECT_ROOT, "ios/App/build/dev-https/settings.json"), "utf8"));
-    if (settings.schema === 1 && settings.ip) console.log(`HTTPS: https://${settings.ip}:5173/`);
-  } catch { /* HTTPS is optional. */ }
+  printHttpsUrls();
   for (const url of networkUrls(5173)) console.log(`LAN:  ${url}`);
   console.log(`API:  http://0.0.0.0:17310/`);
   console.log(`DB:   ${await realpath(PRODUCTION_DB).catch(() => PRODUCTION_DB)}`);
@@ -219,10 +232,7 @@ async function startWebOnly() {
 
   console.log("Vite is detached and remains running after this command exits.");
   console.log("Vite: http://0.0.0.0:5173/");
-  try {
-    const settings = JSON.parse(await readFile(join(PROJECT_ROOT, "ios/App/build/dev-https/settings.json"), "utf8"));
-    if (settings.schema === 1 && settings.ip) console.log(`HTTPS: https://${settings.ip}:5173/`);
-  } catch { /* HTTPS is optional. */ }
+  printHttpsUrls();
   for (const url of networkUrls(web.port)) console.log(`LAN:  ${url}`);
   console.log(`API:  http://127.0.0.1:${api.port}/`);
   console.log(`Logs: ${STATE_DIRECTORY}`);
@@ -236,6 +246,7 @@ async function status() {
     const ready = await probe(service.probeUrl);
     const state = ready ? `ready${managed ? "" : " (unmanaged)"}` : managed ? "starting/unavailable" : "stopped";
     console.log(`${service.name}: ${state}${managed ? ` (PID ${pid})` : ""}`);
+    if (service.id === "web" && ready) printHttpsUrls();
   }
   console.log(`Logs: ${STATE_DIRECTORY}`);
 }

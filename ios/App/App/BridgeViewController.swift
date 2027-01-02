@@ -146,6 +146,7 @@ class BridgeViewController: CAPBridgeViewController {
         bridge?.registerPluginInstance(BridgeCrashDiagnosticsPlugin())
         bridge?.registerPluginInstance(BridgeCredentialsPlugin())
         bridge?.registerPluginInstance(BridgeAppIntentPlugin())
+        bridge?.registerPluginInstance(BridgeVoicePlugin())
         bridge?.registerPluginInstance(BridgeIOSOtaPlugin())
         bridge?.registerPluginInstance(BridgeShareInboxPlugin())
         bridge?.registerPluginInstance(BridgeNativeThemePlugin())

@@ -15,6 +15,7 @@
 | 飞书 Direct | 从飞书提交文字、图片或文件任务，查看执行状态、续问或取消任务。 |
 | Web Task Desk | 从浏览器为已登记项目创建 Codex 任务，查看运行记录、附加文件、续问和处理支持的重试/审核操作。 |
 | 远程桌面 | 使用已配对的浏览器或手机 App 连接 Bridge 主机的屏幕共享；使用前需在 Mac 上启用并配置屏幕共享。详见[远程桌面指南](doc/remote-desktop.md)。 |
+| Codex 用量 | 在「系统管理 → Codex 用量」查看账号额度与每日用量，切换到「用量汇总」可查看本机外部模型的累计 Token，展开模型可按 Home 查看会话与子任务。 |
 | Codex History | 搜索不同 Codex home 的会话；当前列表优先只读查询 Codex state SQLite，找不到兼容数据表时回退 app-server，详情通过 app-server 读取。普通续聊使用 Codex SDK，交互审批模式使用 app-server。 |
 | 本机 Demo | 从统一目录发现并打开 Bridge 主机上运行的本地模型/实验 Demo；入口通过 Bridge 代理，不要求手机直连 Demo 的 Python 端口。 |
 | 上传下载 | 系统管理 → 上传下载，支持多选上传、进度、取消和同名自动编号；也可提交链接，由 Mac 通过配置的 VPN/HTTP/SOCKS 代理预览或下载。文件保存到 `~/Downloads`。 |
@@ -23,6 +24,8 @@
 | 设备与运维 | 配对和撤销浏览器设备，查看运行状态；每天凌晨 1 点自动备份 SQLite，也可手动创建、校验和恢复。 |
 
 Tmux Dashboard 默认通过 Composer 给选中的 Codex session 发送消息；需要执行 Shell 命令或操作全屏终端程序时，可以显式开启“终端输入”模式，让 xterm 按键直接进入当前 tmux session。两种输入入口彼此独立。它连接的是 Bridge 主机上的 tmux，不会进入 pane 里可能通过 SSH 登录的另一台机器。
+
+在 Session 详情顶部点[项目待办](doc/project-todos.md)清单图标，可以记录任务结束后需要跟进的事项。相同工作目录的 Session 共享一份清单，角标显示未完成数量。待办保存在 Bridge 的 SQLite 中，结束 Session 后仍可从同目录的新 Session 查看。
 
 Session 列表顶部的“Codex 进程管理”显示 Bridge 主机当前用户的 Codex 进程、内存、运行时间和可识别的 tmux 归属；打开面板时每 20 秒刷新一次，也可手动刷新。macOS 优先显示系统内存占用，并可按需查看堆分类、压缩或换出及历史峰值；读取失败时显示 RSS，口径不同，不应直接相加。内存分类不能单独证明泄漏或确定具体数据来源。
 
@@ -56,6 +59,12 @@ flowchart LR
 
 当前 History 列表直查依赖 Codex 内部数据库结构，与项目仅通过 app-server 访问历史的约定存在待解决的实现偏差。
 
+`/system-management/usage?tab=summary` 单独请求 `GET /api/codex/usage-summary`。汇总通过 app-server 分页查找各 Home 的本地外部模型会话（含归档），按 thread ID 去重，按会话记录的服务商和模型分组。适用于启动时指定服务商和模型、同一会话内固定模型的用法。累计值只计输入与输出，缓存命中已包含在输入中。该视图和 `/api/codex/usage` 的账号日统计各自独立，无法据此推算平台套餐余量。
+
+「每日消耗」按北京时间、服务商（`model_provider`）和模型汇总，点击日期可查看当天明细。总量达到 1 万或 1 亿时自动换算单位，勾选「精确值」可查看整数。跨天会话按每轮结束日期归属，使用每日最后一轮的累计值相减。无法核对日期的用量只计入累计，图表仅展示有记录的日期。
+
+打开或刷新汇总时，Bridge 把会话累计与每日计数一并保存到 `bridge.db` 的 `codex_external_usage_snapshots` 和 `codex_external_usage_daily`。未变化的记录在重启后可复用，即使部分用量暂时无法归日；这些用量仍计入累计，等会话文件发生变更时再尝试恢复日期。对于新会话或有变更的会话，仅在私有临时目录内将文件副本交给 Codex 回放。跨天分界通过副本上的 `thread/fork` 读取，完成后删除临时目录。会话被占用、暂时不可读或已不在列表时，已登记 Home 的既有用量会标成历史记录继续计入。分叉会话和没有有效记录的会话不计入。
+
 ## 使用前提
 
 - 一台运行 Bridge、Codex 和 tmux 的主机。tmux Dashboard 连接这台主机上已有的 session。
@@ -87,9 +96,15 @@ feishu-codex-bridge install
 2. 在 Mac 上运行 `feishu-codex-bridge web:pair`，按命令提示完成浏览器配对。
 3. 在 iPhone Safari 打开配对时显示的 Bridge 地址，并进入 `/tmux-dashboard`。
 
-配对后可在 `/demos` 启动或打开本机实验页面。页面通过 `/api/local-demos` 获取入口配置，当前包括 AI Infra 学习台、食物实体与语义搜索、三餐有谱、食物拍照识别、食量实验室、OpenAI CLIP 食物检索和 SQLite-vec 索引管理。Bridge 使用固定代理目标，启动按钮只允许执行登记的本机脚本，不接受浏览器传入的任意命令。
+配对后可在 `/demos` 启动或打开本机实验页面。页面通过 `/api/local-demos` 获取入口配置，当前包括 AI Infra 学习台、LLaDA 语音通话、食物实体与语义搜索、三餐有谱、食物拍照识别、食量实验室、OpenAI CLIP 食物检索、码良管理后台和 SQLite-vec 索引管理。Bridge 使用固定代理目标，启动按钮只允许执行登记的本机脚本，不接受浏览器传入的任意命令。
+
+[LLaDA 语音通话](doc/llada-live-voice-demo-2027-01-02.md)通过 `/api/local-demos/llada-live/` 访问 Mac 上的语音模型。在手机上可直接试听问答、中途改口和任务预览。使用麦克风请通过设备信任的 HTTPS 打开。推理服务仅监听 `127.0.0.1:18884`，同一时间支持一通电话，任务仅预览。
 
 各 Demo 需要单独安装。食量实验室通过 `/api/local-demos/food-photo-flywheel/` 访问本机 `127.0.0.1:43130`，已运行时可直接打开，未运行时由 Bridge 调用 Demo 根目录下的 `food-photo-flywheel/start.sh`。Demo 根目录默认为同级 `ai_work/demo`，可用 `FEISHU_CODEX_DEMO_ROOT` 指定。AI Infra 默认查找同级 `ai-infra-learning-app` checkout，也可通过 `FEISHU_CODEX_AI_INFRA_ROOT` 指定路径。
+
+码良管理后台的入口为 `/api/local-demos/godspen-go/`。Bridge 检查本机管理台 `127.0.0.1:8567/login.html` 和 Go API `127.0.0.1:7051/healthy/liveness`，两者就绪后可点击「打开 Demo」。如需启动，请在同级 `boohee/godspen-go` 目录手动运行 `make dev`，再点击「检查状态」。该命令会结束占用开发端口的进程，Bridge 不会代为执行。
+
+通过 Demo 访问仍需码良账号。开发环境的 Casdoor 回调指向浏览器所在设备的 `localhost:7051`，通过 Bridge 首次进入时请使用账号、密码和验证码登录。管理台脚本、分包与 API 请求使用同一 Demo 前缀，登录 Cookie 仅发往该前缀下的 `api/`。
 
 配对后进入“系统管理 → 上传下载”（`/system-management/uploads`），可上传本地文件或切换到“链接下载”预览与下载链接；旧 `/link-tools` 地址会跳转到链接下载标签。链接只处理 `http://` 和 `https://`，预览限制为图片、PDF 和文本类内容；HTML 以安全文本显示，不执行远程脚本。下载由 Mac 保存到 `~/Downloads`，优先使用 `codex.env.HTTP_PROXY/HTTPS_PROXY`，未配置时沿用 Bridge 进程的网络环境。
 

@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement } from "react";
 import { createPortal } from "react-dom";
+import { useSearchParams } from "react-router";
+import { UsageSummary, useUsageSummary } from "./UsageSummary.js";
+import "./usage-summary.css";
 
 import { cancelCodexResetCreditSchedule, consumeCodexResetCredit, fetchCodexUsage, scheduleCodexResetCredit, setCodexAccountRenewalDate } from "./api.js";
 import { preserveLastSuccessfulCodexUsage } from "./codex-usage-utils.js";
@@ -21,7 +24,25 @@ const ACCOUNT_USAGE_PAGE_SIZE = 7;
 const GLOBAL_USAGE_PAGE_SIZE = 30;
 const resetAttemptFallback = new Map<string, string>();
 
+const USAGE_TABS = [{ id: "account", label: "账号用量" }, { id: "summary", label: "用量汇总" }] as const;
+
 export function CodexUsage(): ReactElement {
+  const [params, setParams] = useSearchParams();
+  const showSummary = params.get("tab") === "summary";
+  const summary = useUsageSummary(showSummary);
+  const select = (id: string): void => {
+    const next = new URLSearchParams(params);
+    if (id === "summary") next.set("tab", id);
+    else next.delete("tab");
+    setParams(next, { replace: true });
+  };
+  const navigateTabs = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? "account" : event.key === "End" ? "summary" : showSummary ? "account" : "summary";
+    select(next);
+    document.getElementById(`usage-tab-${next}`)?.focus();
+  };
   const [snapshot, setSnapshot] = useState<CodexUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -49,8 +70,8 @@ export function CodexUsage(): ReactElement {
   }, []);
 
   useEffect(() => {
-    return startForegroundPolling(async () => { await loadUsage(); }, REFRESH_INTERVAL_MS);
-  }, [loadUsage]);
+    if (!showSummary) return startForegroundPolling(async () => { await loadUsage(); }, REFRESH_INTERVAL_MS);
+  }, [loadUsage, showSummary]);
 
   return (
     <main className="codex-usage-page">
@@ -58,33 +79,50 @@ export function CodexUsage(): ReactElement {
         <div className="codex-usage-page-heading">
           <h1>Codex 用量</h1>
           <span className="codex-usage-updated">
-            {snapshot ? `额度与 Token 于 ${formatTimestamp(snapshot.generatedAt)} 检查` : "额度与 Token 每分钟检查"}
+            {showSummary
+              ? summary.data ? `本机会话 · ${formatTimestamp(summary.data.generatedAt)}` : "本机外部模型会话"
+              : snapshot ? `额度与 Token 于 ${formatTimestamp(snapshot.generatedAt)} 检查` : "额度与 Token 每分钟检查"}
           </span>
         </div>
-        <button className="primary codex-usage-refresh" type="button" onClick={() => void loadUsage()} disabled={loading || refreshing}>
-          {refreshing ? "刷新中…" : "立即刷新"}
+        <div className="usage-tabs" role="tablist" aria-label="用量视图">
+          {USAGE_TABS.map(({ id, label }) => {
+            const active = (id === "summary") === showSummary;
+            return <button key={id} id={`usage-tab-${id}`} role="tab" type="button" aria-selected={active}
+              aria-controls={`usage-panel-${id}`} tabIndex={active ? 0 : -1} onKeyDown={navigateTabs}
+              onClick={() => select(id)}>{label}</button>;
+          })}
+        </div>
+        <button className="primary codex-usage-refresh" type="button"
+          onClick={() => showSummary ? summary.refresh() : void loadUsage()}
+          disabled={showSummary ? summary.loading : loading || refreshing}>
+          {(showSummary ? summary.loading : refreshing) ? "刷新中…" : "立即刷新"}
         </button>
       </header>
 
-      {error ? <div className="codex-usage-error" role="alert">{error}</div> : null}
-      {loading && !snapshot ? <div className="codex-usage-empty">正在读取 Codex 账户用量…</div> : null}
-      {snapshot && snapshot.accounts.length === 0 ? (
-        <div className="codex-usage-empty">没有发现已登记的 Codex 账户。</div>
-      ) : null}
-      {snapshot && snapshot.accounts.length > 0 ? (
-        <>
-          <GlobalDailyUsageChart buckets={snapshot.globalDailyUsageBuckets} />
-          <section className="codex-usage-grid" aria-label="Codex 账户用量">
-            {snapshot.accounts.map((account) => (
-              <UsageAccountCard key={account.homeId} account={account} onRefresh={loadUsage} />
-            ))}
-          </section>
-        </>
-      ) : null}
+      <section role="tabpanel" id="usage-panel-account" aria-labelledby="usage-tab-account" hidden={showSummary}>
+        {error ? <div className="codex-usage-error" role="alert">{error}</div> : null}
+        {loading && !snapshot ? <div className="codex-usage-empty">正在读取 Codex 账户用量…</div> : null}
+        {snapshot && snapshot.accounts.length === 0 ? (
+          <div className="codex-usage-empty">没有发现已登记的 Codex 账户。</div>
+        ) : null}
+        {snapshot && snapshot.accounts.length > 0 ? (
+          <>
+            <GlobalDailyUsageChart buckets={snapshot.globalDailyUsageBuckets} />
+            <section className="codex-usage-grid" aria-label="Codex 账户用量">
+              {snapshot.accounts.map((account) => (
+                <UsageAccountCard key={account.homeId} account={account} onRefresh={loadUsage} />
+              ))}
+            </section>
+          </>
+        ) : null}
 
-      <p className="codex-usage-note">
-        额度窗口与 Token 数据每次读取 Codex app-server；历史日桶按账号及 UTC 日期保存，并允许服务端回补。
-      </p>
+        <p className="codex-usage-note">
+          额度窗口与 Token 数据每次读取 Codex app-server；历史日桶按账号及 UTC 日期保存，并允许服务端回补。
+        </p>
+      </section>
+      <section role="tabpanel" id="usage-panel-summary" aria-labelledby="usage-tab-summary" hidden={!showSummary}>
+        {showSummary ? <UsageSummary {...summary} /> : null}
+      </section>
     </main>
   );
 }

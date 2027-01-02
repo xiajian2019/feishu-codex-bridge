@@ -75,18 +75,6 @@
 /* This is a page, not the scrollable receiver dialog. */
 .composer-transfer-dialog.composer-transfer-upload-card { max-height: none; overflow: visible; }
 
-/* Keep content from showing through the App status-bar inset when scrolling. */
-html.bridge-mobile-app .system-navigation-shell.is-composer-transfer:not(.is-collapsed)::before {
-  position: absolute;
-  right: 0;
-  bottom: 100%;
-  left: 0;
-  height: var(--bridge-safe-top, 0px);
-  background: var(--card);
-  content: "";
-  pointer-events: none;
-}
-
 .composer-transfer-upload-card h1 {
   margin: 4px 0 18px;
   overflow-wrap: anywhere;

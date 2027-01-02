@@ -35,6 +35,7 @@ import {
   type CodexAppServerInteractiveClient,
   type CodexAppServerInteractiveEvent,
 } from "./codex-interactive.js";
+import { CodexUsageSummaryService, type ExternalUsageStore } from "./codex-usage-summary.js";
 import { unlinkOwnedCodexHistoryAttachment } from "./codex-history-attachments.js";
 import { DatabaseSync, type SqliteDatabase } from "./sqlite.js";
 import type { Logger } from "./types.js";
@@ -395,6 +396,8 @@ export interface CodexHistoryServiceOptions {
   runStore?: CodexHistoryRunStore;
   /** Optional Bridge DB storage for account token snapshots and finalized daily buckets. */
   usageSnapshotStore?: CodexHistoryUsageSnapshotStore;
+  /** Latest successful per-thread counters for external providers. */
+  usageSummaryStore?: ExternalUsageStore;
   /** Injectable clock for deterministic attachment lifecycle tests. */
   now?: () => number;
 }
@@ -479,11 +482,13 @@ export class CodexHistoryService {
   }>();
   private readonly listRefreshes = new Map<string, Promise<CodexThread[]>>();
   private readonly recoveryChecks = new Map<string, Promise<CodexHistoryRunRecoveryStatus>>();
+  public readonly usageSummary: CodexUsageSummaryService;
   private readonly usageRefreshes = new Map<string, Promise<CodexHistoryUsageAccount>>();
   private readonly latestUsageSnapshots = new Map<string, CodexHistoryUsageSnapshot>();
 
   constructor(options: CodexHistoryServiceOptions) {
     this.options = options;
+    this.usageSummary = new CodexUsageSummaryService(this, options.executable, options.usageSummaryStore, options.logger);
     this.attachmentsDirectory = resolve(
       options.attachmentsDirectory ?? join(tmpdir(), "feishu-codex-bridge", "codex-history-attachments"),
     );

@@ -41,6 +41,12 @@ test("managed Web releases are authorized, published atomically, and downloadabl
     const session = await (await fetch(base + "/api/session", { headers: iosHeaders })).json() as { actionToken: string };
     const action = { ...iosHeaders, Origin: base, "X-Bridge-Action-Token": session.actionToken, "Content-Type": "application/json" };
     const endpoint = base + `/api/mobile/apps/${app.id}/web/build`;
+    const settings = base + "/api/mobile/apps?view=web";
+    expect((await fetch(settings)).status).toBe(401);
+    const initial = await (await fetch(settings, { headers: iosHeaders })).json() as { apps: unknown[] };
+    expect(initial.apps).toEqual([{ app: { id: app.id, name: app.name, enabled: true },
+      web: { state: "idle", available: true, latest: null } }]);
+    expect((await fetch(endpoint + "?view=web", { method: "POST", headers: iosHeaders })).status).toBe(403);
     expect((await fetch(endpoint, { method: "POST" })).status).toBe(401);
     expect((await fetch(endpoint, { method: "POST", headers: iosHeaders })).status).toBe(403);
     expect((await fetch(endpoint, { method: "POST", headers: action, body: JSON.stringify({ notes: "  " }) })).status).toBe(422);
@@ -73,10 +79,21 @@ test("managed Web releases are authorized, published atomically, and downloadabl
     expect(manifest).toMatchObject({ appId: "dev.feishu.codex.bridge", build: finished.latest!.build, notes: "双端页面更新", nativeApi: 1, minIosBuild: 1, minAndroidBuild: 1 });
     const bad = Buffer.from(iosBytes); bad[0] = bad[0]! ^ 1;
     expect(() => verifyWebRelease(iosRelease.release, bad, key)).toThrow();
+    expect(manifest.files.some(file => file.path.startsWith("llada-live/"))).toBe(false);
+    expect(manifest.files.some(file => file.path === "open-source-licenses/novnc-notice.txt")).toBe(true);
     await mkdir(join(releases, ".publish-lock"));
     await writeFile(join(releases, ".publish-lock", "owner.json"), JSON.stringify({ token: "interrupted", pid: 2_147_483_647 }));
-    expect((await fetch(endpoint, { method: "POST", headers: action, body: JSON.stringify({ notes: "第二次页面更新" }) })).status).toBe(202);
+    const accepted = await fetch(endpoint + "?view=web", { method: "POST", headers: action, body: JSON.stringify({ notes: "第二次页面更新" }) });
+    expect(accepted.status).toBe(202);
+    const job = await accepted.json() as { web: { startedAt: string } };
+    expect(job).toMatchObject({ app: { id: app.id }, web: { state: "running", available: false, latest: finished.latest } });
+    expect(job.web.startedAt).toBeTruthy();
+    expect(job).not.toHaveProperty("android");
+    expect(job.web).not.toHaveProperty("log");
     const second = await waitForFinish();
+    const published = await (await fetch(settings, { headers: androidHeaders })).json();
+    expect(published).toMatchObject({ apps: [{ app: { id: app.id },
+      web: { startedAt: job.web.startedAt, state: "succeeded", latest: second.latest } }] });
     expect(second.state).toBe("succeeded");
     expect(second.latest!.build).toBeGreaterThan(finished.latest!.build);
     expect(second.latest!.revision).not.toBe(finished.latest!.revision);

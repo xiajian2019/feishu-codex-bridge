@@ -22,7 +22,10 @@ describe("SQLite shortcut configuration", () => {
     databases.push(database);
     const config = database.getShortcutConfig();
     expect(config.groups.map((group) => group.id)).toEqual(["favorites", "codex-tui", "tmux", "codex", "ctrl", "keyboard", "composer"]);
-    expect(config.shortcuts.filter((shortcut) => shortcut.group_id === "composer")).toHaveLength(19);
+    expect(config.shortcuts.filter((shortcut) => shortcut.group_id === "composer")).toHaveLength(20);
+    expect(config.shortcuts.find((shortcut) => shortcut.id === "composer-slash")).toMatchObject({
+      group_id: "composer", enabled: true, action_key: "insert-slash", display_mode: "both", value: "/",
+    });
     expect(config.shortcuts.find((shortcut) => shortcut.id === "composer-phone-transfer")).toMatchObject({
       group_id: "composer", enabled: true, action_key: "phone-transfer", display_mode: "closed",
     });

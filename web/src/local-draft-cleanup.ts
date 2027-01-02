@@ -5,6 +5,7 @@ import { clearAllTmuxDrafts } from "./tmux-draft-store.js";
 import { clearScopedClientStorage, getLocalDraftScope } from "./local-draft-scope.js";
 import { clearSkillMemoryCache } from "./skill-cache.js";
 import { clearSharedSpaceOutbox } from "./shared-space-outbox.js";
+import { clearVoiceReviewMemory } from "./ios-voice-store.js";
 
 export async function clearLocalDraftsAfterDeviceRevocation(): Promise<void> {
   const scope = getLocalDraftScope();
@@ -18,6 +19,7 @@ export async function clearLocalDraftsAfterDeviceRevocation(): Promise<void> {
   const tmux = clearAllTmuxDrafts();
   const sharedSpace = clearSharedSpaceOutbox(scope).catch(() => {});
   clearScopedClientStorage();
+  clearVoiceReviewMemory(scope);
   clearSkillMemoryCache();
   await Promise.all([history, tmux, composer, sharedSpace]);
 }

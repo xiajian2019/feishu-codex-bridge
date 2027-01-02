@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useMobileBack } from "../use-mobile-back.js";
+import { ProjectTodoDialog } from "../ProjectTodos.js";
 import { Icon, type IconName } from "./SessionIcon.js";
 import { tools, type InspectorTab } from "./SessionInspector.js";
 import { sessionDestination, sessionStatus, statusLabels, type Session } from "./model.js";
@@ -115,7 +116,7 @@ function MoreActions({ items, reader, session, updated }: {
 
 type Toolbar = SessionToolbarProps & { reader?: ReaderControls };
 
-export function toolbarItems({ session, stale, list, inspect, tab, onOpen, back, reader }: Toolbar, width: number) {
+export function toolbarItems({ session, stale, list, inspect, tab, onOpen, onTodos, back, reader }: Toolbar & { onTodos: () => void }, width: number) {
   const active = !stale && !!sessionDestination(session);
   const refreshList: Action = { icon: "refresh", label: "刷新会话列表", run: list.refresh, disabled: list.busy };
   const inspector = (key: InspectorTab, icon: IconName): Action => ({
@@ -126,6 +127,7 @@ export function toolbarItems({ session, stale, list, inspect, tab, onOpen, back,
     ...(reader?.primary ? [reader.primary] : []),
     reader?.refresh ?? { ...refreshList, label: back ? refreshList.label : "刷新概览" },
     { icon: "open", label: "在 Tmux 中打开", run: onOpen },
+    { icon: "todo", label: "项目待办", run: onTodos },
     inspector("files", "folder"), inspector("git", "branch"),
     ...(reader?.details ? [reader.details] : []),
   ] : [];
@@ -142,7 +144,8 @@ export function toolbarItems({ session, stale, list, inspect, tab, onOpen, back,
 export function SessionToolbar(props: Toolbar) {
   const { session, project, mode, changeMode, back, stale, list, reader } = props;
   const { ref, width } = useToolbarWidth();
-  const { active, inline, more } = toolbarItems(props, width);
+  const [todosOpen, setTodosOpen] = useState(false);
+  const { active, inline, more } = toolbarItems({ ...props, onTodos: () => setTodosOpen(true) }, width);
   const name = project === session.name ? session.name : project + " / " + session.name;
   const status = reader?.status ?? (stale ? "列表待刷新" : session.uncertain ? "恢复结果未知" : statusLabels[sessionStatus(session)]);
   const context = [reader?.context, project !== session.name ? project : "", session.workspaceBranch || (!reader && session.cwd)]
@@ -174,5 +177,7 @@ export function SessionToolbar(props: Toolbar) {
         disabled={item.disabled} onClick={item.run}><Icon name={item.icon} /></button>)}
       {!!more.length && <MoreActions key={mode} items={more} reader={reader} session={session} updated={back ? list.updated : undefined} />}
     </div>
+    {active && todosOpen && <ProjectTodoDialog key={session.id + ":" + session.createdAt}
+      session={session} onClose={() => setTodosOpen(false)} />}
   </header>;
 }

@@ -1,5 +1,14 @@
 import type { CodexUsageAccount, CodexUsageResponse } from "./types.js";
 
+const summaryNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+
+export function formatSummaryTotal(value?: number | null, exact = false): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
+  if (exact || value < 10_000) return `${summaryNumber.format(value)} Token`;
+  const [unit, divisor] = value >= 100_000_000 ? ["亿", 100_000_000] as const : ["万", 10_000] as const;
+  return `${summaryNumber.format(value / divisor)} ${unit} Token`;
+}
+
 export function getCodexUsageRemainingPercentages(account: CodexUsageAccount | null): [string, string] {
   const windowsByDuration = new Map<string, { duration: number | null; remainingPercent: number }>();
   for (const bucket of account?.quota?.buckets ?? []) {

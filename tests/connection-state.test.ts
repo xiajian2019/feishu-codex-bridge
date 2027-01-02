@@ -45,6 +45,8 @@ describe("Bridge connection state cache", () => {
     expect(shouldCacheBridgeGet("/api/task-panel?limit=50")).toBe(true);
     expect(shouldCacheBridgeGet("/api/auth/status")).toBe(false);
     expect(shouldCacheBridgeGet("/api/events")).toBe(false);
+    expect(shouldCacheBridgeGet("/api/codex/usage-summary")).toBe(false);
+    expect(shouldCacheBridgeGet("/api/codex/usage-summary?progress=1")).toBe(false);
     expect(shouldCacheBridgeGet("/tmux-dashboard/terminal")).toBe(false);
   });
 
@@ -68,6 +70,22 @@ describe("Bridge connection state cache", () => {
       value: (() => Promise.reject(new TypeError("Failed to fetch"))) as typeof fetch,
     });
     await expect(getJson<typeof payload>(url)).resolves.toEqual(payload);
+  });
+
+  it("never replays or stores job state requested with no-store", async () => {
+    const values = installStorage();
+    const url = "/api/mobile/apps?view=web";
+    cacheBridgeJson(url, { apps: [{ web: { state: "succeeded" } }] });
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true, value: async () => Response.json({ error: "暂不可用" }, { status: 503 }),
+    });
+    await expect(getJson(url, { cache: "no-store" })).rejects.toThrow("暂不可用");
+    values.clear();
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true, value: async () => Response.json({ apps: [] }),
+    });
+    await expect(getJson(url, { cache: "no-store" })).resolves.toEqual({ apps: [] });
+    expect(values.size).toBe(0);
   });
 
   it("does not classify aborts or client validation errors as network loss", () => {

@@ -16,6 +16,7 @@ type LocalDemo = {
   healthPath: string;
   startPath: string;
   logsPath: string;
+  manualStartHint?: string;
 };
 
 const STATUS_LABELS: Record<DemoState, string> = {
@@ -110,7 +111,7 @@ export function DemoCatalog(): ReactElement {
     } catch {
       setStates((current) => ({ ...current, [demo.id]: "unavailable" }));
     }
-    void loadLog(demo).catch(() => undefined);
+    if (!demo.manualStartHint) void loadLog(demo).catch(() => undefined);
   }, [loadLog]);
 
   const checkAll = useCallback((): void => {
@@ -187,11 +188,11 @@ export function DemoCatalog(): ReactElement {
       <div className="demo-catalog-title-row">
         <h1>Demo</h1>
         <div className="demo-catalog-header-actions">
-          <span className="demo-catalog-count"><strong>{demos.length}</strong> 个实验</span>
+          <span className="demo-catalog-count"><strong>{demos.length}</strong> 个 Demo</span>
           <button type="button" onClick={() => void loadDemoCatalog()} disabled={catalogLoading}><span aria-hidden="true">↻</span>刷新列表</button>
         </div>
       </div>
-      <p>本机视觉与模型实验，选择卡片即可开始体验。</p>
+      <p>选择卡片，打开本机应用和实验。</p>
       {isMobileApp() ? <p>Demo 在系统浏览器打开，本次授权仅用于所选 Demo。</p> : null}
     </header>
 
@@ -224,21 +225,21 @@ export function DemoCatalog(): ReactElement {
                 <button
                   className="primary"
                   type="button"
-                  disabled={state === "checking" || state === "starting"}
+                  disabled={state === "checking" || state === "starting" || (state !== "ready" && Boolean(demo.manualStartHint))}
                   onClick={() => {
                     if (state === "ready") openDemoTab(demo);
                     else void startDemo(demo);
                   }}
                 >
-                  {state === "ready" ? "打开 Demo" : state === "starting" ? "启动中…" : "启动并打开"}
+                  {state === "ready" || demo.manualStartHint ? "打开 Demo" : state === "starting" ? "启动中…" : "启动并打开"}
                 </button>
                 <button type="button" onClick={() => void checkDemo(demo)}>检查状态</button>
               </div>
             </div>
-            <details className="demo-card-log" open={state === "starting" || Boolean(errors[demo.id])}>
-              <summary>启动日志{logs[demo.id]?.length ? `（${logs[demo.id].length} 行）` : ""}</summary>
+            <details className="demo-card-log" open={state === "starting" || Boolean(errors[demo.id]) || Boolean(demo.manualStartHint && state === "unavailable")}>
+              <summary>{demo.manualStartHint ? "启动说明" : "启动日志"}{logs[demo.id]?.length ? `（${logs[demo.id].length} 行）` : ""}</summary>
               {errors[demo.id] ? <p className="demo-card-log-error">{errors[demo.id]}</p> : null}
-              <div className="demo-card-log-viewer">
+              {demo.manualStartHint ? <p>{demo.manualStartHint}</p> : <div className="demo-card-log-viewer">
                 <pre>{logs[demo.id]?.length ? logs[demo.id].join("\n") : "尚未启动，或暂时没有日志。"}</pre>
                 <button
                   className={`demo-card-log-copy is-${copyState}`}
@@ -249,7 +250,7 @@ export function DemoCatalog(): ReactElement {
                 >
                   {copyState === "copied" ? <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg> : <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></svg>}
                 </button>
-              </div>
+              </div>}
             </details>
           </div>
         </article>;

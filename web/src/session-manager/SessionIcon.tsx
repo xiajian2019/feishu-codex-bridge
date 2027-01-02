@@ -1,4 +1,7 @@
 const paths = {
+  todo: "m3 6 1.5 1.5L7 4.5M11 6h10M3 12l1.5 1.5L7 10.5M11 12h10M3 18l1.5 1.5L7 16.5M11 18h10",
+  edit: "M4 16l-1 5 5-1L21 7l-4-4zM14 6l4 4",
+  trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
   terminal: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
   refresh: "M20 5v5h-5M4 19v-5h5M5 9a8 8 0 0 1 15 1M4 14a8 8 0 0 0 15 1",
   folder: "M3 5h7l2 2h9v12H3z",

@@ -59,6 +59,8 @@ import { MobileAndroidBuild } from "./mobile-android-build.js";
 import { MobileWebBuild } from "./mobile-web-build.js";
 import { MobileIosDeviceInstall } from "./mobile-ios-device-install.js";
 import { DemoBrowserAccess } from "./demo-browser-access.js";
+import { LladaLiveDemo, lladaDemo, lladaStreamPath } from "./llada-demo.js";
+import { godspenReady, godspenRequestCookies, godspenResponseCookies, godspenRoute, rewriteGodspenEntry } from "./godspen-demo.js";
 import {
   WebTaskSubmissionConflictError,
   DIRECT_TASK_STATUSES,
@@ -116,8 +118,10 @@ interface LocalDemoProxyTarget {
   hostname: string;
   port: number;
   workingDirectory: string;
-  startScript: string;
+  startScript: string | null;
   startArgs: readonly string[];
+  manualStartHint?: string;
+  godspenApiPort?: number;
   startEnv?: Readonly<Record<string, string>>;
   /** Forward the public demo prefix upstream instead of stripping it. */
   preservePrefix?: boolean;
@@ -126,6 +130,7 @@ interface LocalDemoProxyTarget {
 }
 
 const LOCAL_DEMO_PROXY_TARGETS: readonly LocalDemoProxyTarget[] = [
+  lladaDemo,
   {
     id: "meal-planner",
     prefix: "/api/local-demos/meal-planner",
@@ -228,6 +233,25 @@ const LOCAL_DEMO_PROXY_TARGETS: readonly LocalDemoProxyTarget[] = [
     startArgs: ["--host", "127.0.0.1", "--port", "43129"],
   },
   {
+    id: "godspen-go",
+    prefix: "/api/local-demos/godspen-go",
+    title: "码良管理后台",
+    category: "Godspen Go · 127.0.0.1:8567",
+    description: "使用码良账号登录，管理项目和编辑 H5 页面。",
+    steps: ["登录后台", "选择项目", "编辑页面"],
+    sortOrder: 35,
+    openPath: "/api/local-demos/godspen-go/",
+    healthPath: "/api/local-demos/godspen-go/health",
+    hostname: "127.0.0.1",
+    port: 8567,
+    godspenApiPort: 7051,
+    workingDirectory: resolve(process.cwd(), "..", "boohee", "godspen-go"),
+    // make dev reclaims occupied ports, even from unrelated processes.
+    startScript: null,
+    startArgs: [],
+    manualStartHint: "在 godspen-go 目录运行 make dev 后检查状态。该命令会停止占用开发端口的进程。",
+  },
+  {
     id: "ai-infra",
     prefix: "/api/local-demos/ai-infra",
     title: "AI Infra 学习台",
@@ -316,6 +340,8 @@ export interface DashboardServerOptions {
   tmuxDashboard?: TmuxDashboardApi;
   /** Injectable only by in-process tests; the default target is local Screen Sharing. */
   remoteDesktopConnector?: RemoteDesktopConnector;
+  /** Isolated speech server for HTTP and WebSocket integration tests. */
+  lladaDemoPort?: number;
   /** Injectable only by tests; production reads the local host display layout. */
   remoteDesktopDisplays?: () => Promise<RemoteDesktopDisplay[]>;
   codexHistory?: CodexHistoryService;
@@ -359,6 +385,7 @@ export class DashboardServer {
   private readonly remoteDesktop: RemoteDesktopProxy;
   private sharedSpaceHub: SharedSpaceHub | null = null;
   private readonly demoBrowserAccess = new DemoBrowserAccess();
+  private readonly llada: LladaLiveDemo;
   private server: Server | null = null;
   private unsubscribeFromDatabase: (() => void) | null = null;
   private unsubscribeFromAuth: (() => void) | null = null;
@@ -384,6 +411,7 @@ export class DashboardServer {
     this.auth = options.auth
       ?? new WebPairingAuth({ db: options.db, allowLocalRequests: true });
     this.webRoot = options.webRoot ?? findWebRoot();
+    this.llada = new LladaLiveDemo(this.webRoot, options.lladaDemoPort);
     this.taskAttachmentsDirectory = resolve(
       options.taskAttachmentsDirectory ?? join(process.cwd(), "runtime", "task-attachments"),
     );
@@ -550,6 +578,7 @@ export class DashboardServer {
     this.mobileIosTestflight.stop();
     this.mobileIosDeviceInstall.stop();
     this.remoteDesktop.stop();
+    this.llada.stop();
     await this.sharedSpaceHub?.stop();
     this.sharedSpaceHub = null;
     await this.options.tmuxDashboard?.stop();
@@ -892,7 +921,13 @@ export class DashboardServer {
         return;
       }
       if (request.method === "GET" && url.pathname === "/api/mobile/apps") {
-        sendJson(response, 200, { apps: await Promise.all(this.options.db.listMobileApps().map((app) => this.mobileAppPayload(app))) });
+        const apps = this.options.db.listMobileApps();
+        if (url.searchParams.get("view") === "web") {
+          const supported = apps.filter(app => this.mobileWebBuild.supports(app));
+          sendJson(response, 200, { apps: await Promise.all(supported.map(app => this.mobileWebAppPayload(app))) });
+        } else {
+          sendJson(response, 200, { apps: await Promise.all(apps.map(app => this.mobileAppPayload(app))) });
+        }
         return;
       }
       if (request.method === "GET" && appMatch) {
@@ -929,7 +964,9 @@ export class DashboardServer {
         } else if (request.method === "POST" && url.pathname.endsWith("/web/build")) {
           const body = await readJsonBody(request);
           await this.mobileWebBuild.start(app, body.notes);
-          sendJson(response, 202, await this.mobileAppPayload(this.options.db.getMobileApp(app.id)!));
+          sendJson(response, 202, url.searchParams.get("view") === "web"
+            ? await this.mobileWebAppPayload(app)
+            : await this.mobileAppPayload(this.options.db.getMobileApp(app.id)!));
         } else if (request.method === "POST" && url.pathname.endsWith("/ios/testflight/upload")) {
           if (!app.ios) { sendJson(response, 409, { error: "该 App 未配置 iOS。" }); return; }
           this.mobileIosTestflight.startUpload(toIosTestflightApp(app));
@@ -1046,6 +1083,7 @@ export class DashboardServer {
           healthPath: demo.healthPath,
           startPath: `${demo.prefix}/start`,
           logsPath: `${demo.prefix}/logs`,
+          manualStartHint: demo.manualStartHint,
         }));
       sendJson(response, 200, { demos });
       return;
@@ -1068,7 +1106,14 @@ export class DashboardServer {
     const localDemoStartMatch = /^\/api\/local-demos\/([^/]+)\/start$/.exec(url.pathname);
     if (request.method === "POST" && localDemoStartMatch) {
       if (!this.requireActionAuthorization(request, response)) return;
-      this.startLocalDemo(decodeURIComponent(localDemoStartMatch[1]), response);
+      const id = decodeURIComponent(localDemoStartMatch[1]);
+      // A pre-existing model may outlive a development API reload. Reuse it
+      // even when it is busy and no longer in our child-process map.
+      if (id === lladaDemo.id && await this.llada.status()) {
+        sendJson(response, 200, { ok: true, id, status: "running", port: lladaDemo.port });
+        return;
+      }
+      this.startLocalDemo(id, response);
       return;
     }
     const localDemoLogsMatch = /^\/api\/local-demos\/([^/]+)\/logs$/.exec(url.pathname);
@@ -1078,6 +1123,10 @@ export class DashboardServer {
     }
     const localDemoTarget = LOCAL_DEMO_PROXY_TARGETS.find(({ prefix }) =>
       url.pathname === prefix || url.pathname.startsWith(`${prefix}/`));
+    if (localDemoTarget === lladaDemo) {
+      await this.llada.serve(request, response, url.pathname.slice(lladaDemo.prefix.length));
+      return;
+    }
     if (localDemoTarget) {
       await this.proxyLocalDemo(request, response, url, localDemoTarget);
       return;
@@ -1235,6 +1284,31 @@ export class DashboardServer {
         sendJson(response, 200, { ok: true });
       } catch (error) {
         sendJson(response, 422, { error: error instanceof Error ? error.message : "skill preference update failed" });
+      }
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/codex/usage-summary") {
+      const summary = this.options.codexHistory?.usageSummary;
+      if (!summary) {
+        sendJson(response, 501, { error: "当前环境未配置会话用量汇总。" });
+        return;
+      }
+      if (url.searchParams.get("progress") === "1") {
+        sendJson(response, 200, { progress: summary.progress() });
+        return;
+      }
+      const controller = new AbortController();
+      const onClose = (): void => { if (!response.writableEnded) controller.abort(); };
+      response.once("close", onClose);
+      try {
+        const result = await summary.read(controller.signal);
+        if (!response.destroyed && this.requireAuthorization(request, response)) sendJson(response, 200, result);
+      } catch {
+        if (!response.destroyed && !controller.signal.aborted && this.requireAuthorization(request, response)) {
+          sendJson(response, 503, { error: "暂时无法汇总会话用量，请稍后重试。" });
+        }
+      } finally {
+        response.removeListener("close", onClose);
       }
       return;
     }
@@ -1965,6 +2039,16 @@ export class DashboardServer {
       expectedPackageName: app.android.package_name,
       downloadPath: `/api/mobile/apps/${encodeURIComponent(app.id)}/android/download`,
     });
+  }
+
+  // Settings polls only the Web job. Do not snapshot APKs or enumerate USB devices here.
+  private async mobileWebAppPayload(app: StoredMobileApp) {
+    const web = await this.mobileWebBuild.status(app);
+    const { id, name, enabled } = app;
+    return { app: { id, name, enabled }, web: web && {
+      available: web.available, state: web.state, unavailableReason: web.unavailableReason,
+      message: web.message, startedAt: web.startedAt, latest: web.latest,
+    } };
   }
 
   private async mobileAppPayload(app: StoredMobileApp): Promise<Record<string, unknown>> {
@@ -4033,6 +4117,10 @@ export class DashboardServer {
       sendJson(response, 404, { error: "未知的本机 Demo" });
       return;
     }
+    if (!target.startScript) {
+      sendJson(response, 409, { error: target.manualStartHint });
+      return;
+    }
     const current = this.localDemoProcesses.get(id);
     if (current && current.exitCode === null && current.signalCode === null) {
       sendJson(response, 200, { ok: true, id, status: "running", port: target.port });
@@ -4049,7 +4137,7 @@ export class DashboardServer {
       this.appendLocalDemoLog(id, `[error] ${message}`);
       sendJson(response, 503, {
         error: message,
-        hint: "可设置 FEISHU_CODEX_DEMO_ROOT 指向 ai_work/demo。",
+        hint: target === lladaDemo ? "请按 LLaDA 语音通话文档准备运行目录和模型。" : "可设置 FEISHU_CODEX_DEMO_ROOT 指向 ai_work/demo。",
       });
       return;
     }
@@ -4100,13 +4188,13 @@ export class DashboardServer {
       id,
       root: localDemoRoot(),
       workingDirectory: resolve(localDemoRoot(), target.workingDirectory),
-      command: [target.startScript, ...target.startArgs],
+      command: target.startScript ? [target.startScript, ...target.startArgs] : [],
       processRunning: Boolean(child && child.exitCode === null && child.signalCode === null),
       pid: child?.pid ?? null,
       exitCode: child?.exitCode ?? null,
       signal: child?.signalCode ?? null,
       error: this.localDemoErrors.get(id) ?? null,
-      lines: this.localDemoLogs.get(id) ?? [],
+      lines: target.manualStartHint ? [target.manualStartHint] : this.localDemoLogs.get(id) ?? [],
     });
   }
 
@@ -4135,8 +4223,30 @@ export class DashboardServer {
     }
     const suffix = url.pathname.slice(target.prefix.length) || "/";
     const targetPath = `${target.preservePrefix ? url.pathname : suffix}${url.search}`;
-    const rewriteUrls = target.rewriteRootUrls && (request.method === "GET" || request.method === "HEAD")
-      && (suffix === "/" || /^\/static\/.+\.(?:html|js|css)$/.test(suffix));
+    const apiPort = target.godspenApiPort;
+    const route = apiPort ? godspenRoute(suffix) : undefined;
+    const read = request.method === "GET" || request.method === "HEAD";
+    if (apiPort && (!route || (!read && route !== "api"))) {
+      sendJson(response, 404, { error: "未登记的管理台资源" });
+      return;
+    }
+    if (apiPort && route === "health") {
+      const ready = await godspenReady(target.hostname, target.port, apiPort);
+      response.setHeader("Cache-Control", "no-store");
+      sendJson(response, ready ? 200 : 503, { ok: ready });
+      return;
+    }
+    // Godspen sends unauthenticated users here after users/info returns 401.
+    // Its dev Casdoor callback is localhost:7051 on the *browser's* machine.
+    // Show the native re-login form, retaining the hash and manual SSO option.
+    if (route === "entry" && suffix === "/login.html" && url.searchParams.get("reauth") === "1") {
+      response.writeHead(302, { Location: target.prefix + "/login.html?auth_error=SESSION_EXPIRED", "Cache-Control": "no-store" });
+      response.end();
+      return;
+    }
+    const godspenApi = route === "api";
+    const rewriteUrls = read && (route === "entry" || (target.rewriteRootUrls
+      && (suffix === "/" || /^\/static\/.+\.(?:html|js|css)$/.test(suffix))));
     await new Promise<void>((resolve) => {
       const headers = { ...request.headers };
       if (rewriteUrls) {
@@ -4160,9 +4270,17 @@ export class DashboardServer {
       // header makes the upstream same-origin guard reject proxied POSTs;
       // Bridge has already checked session authorization and write origins.
       delete headers.origin;
+      if (apiPort) delete headers.referer;
+      if (godspenApi) {
+        // Godspen checks the origin on writes. Only a validated browser
+        // origin can be translated to the corresponding local admin origin.
+        if (mutating && origin) headers.origin = `http://${target.hostname}:${target.port}`;
+        const cookies = godspenRequestCookies(request.headers.cookie);
+        if (cookies) headers.cookie = cookies;
+      }
       const upstream = httpRequest({
         hostname: target.hostname,
-        port: target.port,
+        port: godspenApi ? apiPort : target.port,
         method: request.method,
         path: targetPath,
         headers,
@@ -4178,6 +4296,19 @@ export class DashboardServer {
           ) continue;
           response.setHeader(name, value);
         }
+        if (godspenApi) {
+          const secure = firstHeaderValue(request.headers["x-forwarded-proto"]) === "https"
+            || Boolean((request.socket as typeof request.socket & { encrypted?: boolean }).encrypted);
+          const cookies = godspenResponseCookies(upstreamResponse.headers["set-cookie"] ?? [], target.prefix, secure);
+          // Keep any Bridge session renewal already added by requireAuthorization.
+          for (const cookie of cookies) response.appendHeader("Set-Cookie", cookie);
+          const location = upstreamResponse.headers.location;
+          if (location) {
+            const localAdmin = [`http://localhost:${target.port}/`, `http://${target.hostname}:${target.port}/`]
+              .find((base) => location.startsWith(base));
+            if (localAdmin) response.setHeader("Location", target.prefix + "/" + location.slice(localAdmin.length));
+          }
+        }
         if (rewriteUrls && response.statusCode === 200 && !upstreamResponse.headers["content-encoding"]
           && /^(?:text\/(?:html|javascript|css)|application\/javascript)(?:;|$)/i.test(upstreamResponse.headers["content-type"] ?? "")) {
           for (const name of ["content-length", "etag", "last-modified", "accept-ranges"]) response.removeHeader(name);
@@ -4185,7 +4316,8 @@ export class DashboardServer {
           upstreamResponse.setEncoding("utf8");
           upstreamResponse.on("data", (chunk: string) => { source += chunk; });
           upstreamResponse.once("end", () => {
-            const content = source.replace(/(["'`(])(?=\/(?:static|api)\/)(?!\/api\/local-demos\/)/g, `$1${target.prefix}`);
+            const content = route === "entry" ? rewriteGodspenEntry(source, suffix, target.prefix)
+              : source.replace(/(["'`(])(?=\/(?:static|api)\/)(?!\/api\/local-demos\/)/g, `$1${target.prefix}`);
             if (request.method !== "HEAD") response.setHeader("Content-Length", Buffer.byteLength(content));
             response.end(content);
           });
@@ -4245,6 +4377,17 @@ export class DashboardServer {
     let url: URL;
     try { url = new URL(request.url ?? "/", "http://localhost"); }
     catch { socket.destroy(); return; }
+    if (url.pathname === lladaStreamPath) {
+      const origin = request.headers.origin;
+      if (request.url !== lladaStreamPath || !origin || !this.isSameOrigin(origin, request)) {
+        socket.destroy(); return;
+      }
+      const authorized = this.demoBrowserAccess.connectionAuthorization(lladaDemo.id, request.headers.cookie)
+        ?? this.auth.connectionAuthorization(request);
+      if (!authorized()) { socket.destroy(); return; }
+      this.llada.upgrade(request, socket, head, authorized);
+      return;
+    }
     let ticket: MobileStreamAuthorization | null = null;
     if (url.searchParams.has("bridgeTicket")) {
       ticket = this.mobileStreamTickets.consume(request.url ?? "/");
@@ -4356,6 +4499,7 @@ export class DashboardServer {
   private revalidateConnections(): void {
     this.options.tmuxDashboard?.revalidateClients();
     this.remoteDesktop.revalidateClients();
+    this.llada.revalidateClients();
     this.sharedSpaceHub?.revalidate();
     for (const [client, isAuthorized] of this.eventClients) {
       if (!isAuthorized()) {

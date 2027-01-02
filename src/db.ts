@@ -6,7 +6,10 @@ import { mkdirSync } from "node:fs";
 import { DatabaseSync as DatabaseSyncConstructor, type SqliteDatabase } from "./sqlite.js";
 import { WorkbenchStore } from "./workbench-store.js";
 import { SharedSpaceStore } from "./shared-space-store.js";
+import { ProjectTodoStore } from "./project-todos.js";
 import { ResetCreditStore } from "./codex-reset-credits.js";
+import type { DailyTokens } from "./codex-usage-summary-types.js";
+import type { ExternalUsageSnapshot } from "./codex-usage-summary.js";
 import { writeCodexUsageSnapshotRows } from "./codex-usage-snapshot.js";
 import { CodexUsageSnapshotWriter, type CodexUsageSnapshotWriterOptions } from "./codex-usage-snapshot-writer.js";
 import type { CodexSkillScope, CodexSkillSource, DiscoveredCodexSkill } from "./codex-skills.js";
@@ -408,6 +411,36 @@ CREATE TABLE IF NOT EXISTS codex_account_usage_daily_buckets (
 
 CREATE INDEX IF NOT EXISTS idx_codex_account_usage_daily_date
   ON codex_account_usage_daily_buckets(usage_date, home_id);
+
+CREATE TABLE IF NOT EXISTS codex_external_usage_snapshots (
+    home_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    model_provider TEXT NOT NULL,
+    model TEXT,
+    source_stamp TEXT NOT NULL,
+    thread_updated_at INTEGER,
+    archived INTEGER NOT NULL,
+    subagent INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+    cached_input_tokens INTEGER CHECK (cached_input_tokens BETWEEN 0 AND input_tokens),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    captured_at INTEGER NOT NULL,
+    PRIMARY KEY(home_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS codex_external_usage_daily (
+    home_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    usage_date TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+    cached_input_tokens INTEGER CHECK (cached_input_tokens BETWEEN 0 AND input_tokens),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    PRIMARY KEY(home_id, thread_id, usage_date),
+    FOREIGN KEY(home_id, thread_id) REFERENCES codex_external_usage_snapshots(home_id, thread_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_codex_external_usage_date
+  ON codex_external_usage_daily(usage_date, home_id);
 
 CREATE TABLE IF NOT EXISTS codex_account_subscription_renewals (
     home_id TEXT PRIMARY KEY,
@@ -992,11 +1025,13 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
   public readonly workbench: WorkbenchStore;
   public readonly resetCredits: ResetCreditStore;
   private sharedSpaceStore: SharedSpaceStore | null = null;
+  private projectTodoStore: ProjectTodoStore | null = null;
   private readonly now: () => Date;
   private readonly changeListeners = new Set<(change: DatabaseChange) => void>();
   private pendingChanges: DatabaseChange[] | null = null;
   private transactionDepth = 0;
   private readonly usageSnapshotWriter: CodexUsageSnapshotWriter | null;
+  private readonly externalUsageProviderColumns: Array<"provider" | "model_provider">;
 
   constructor(
     filePath: string,
@@ -1013,12 +1048,22 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec(SCHEMA);
     this.runMigrations();
+    // Existing installations may have the original `provider` column; newer
+    // databases use `model_provider`. Keep both versions readable and writable.
+    const externalUsageColumns = new Set((this.db.prepare("PRAGMA table_info(codex_external_usage_snapshots)")
+      .all() as Array<{ name: string }>).map((column) => column.name));
+    const providerColumns = (["provider", "model_provider"] as const).filter((column) => externalUsageColumns.has(column));
+    this.externalUsageProviderColumns = providerColumns.length ? providerColumns : ["model_provider"];
     this.migrateLegacyMobileApps();
     this.seedShortcutDefaults();
     this.workbench = new WorkbenchStore(this.db, () => this.now().getTime());
     this.resetCredits = new ResetCreditStore(this.db, () => this.now().getTime());
     this.usageSnapshotWriter = filePath === ":memory:" ? null
       : new CodexUsageSnapshotWriter(realpathSync(filePath), usageSnapshotWriterOptions);
+  }
+
+  public get projectTodos(): ProjectTodoStore {
+    return this.projectTodoStore ??= new ProjectTodoStore(this.db, () => this.now().getTime());
   }
 
   public get sharedSpace(): SharedSpaceStore {
@@ -1871,6 +1916,64 @@ export class StateDatabase implements CodexHistoryDetailCacheStore {
        WHERE home_id = ? ORDER BY usage_date ASC`,
     ).all(homeId) as Array<{ usage_date: string; tokens: number }>;
     return rows.map((row) => ({ startDate: row.usage_date, tokens: Number(row.tokens) }));
+  }
+
+  public listCodexExternalUsage(homeId: string): ExternalUsageSnapshot[] {
+    const provider = this.externalUsageProviderColumns.length > 1
+      ? "COALESCE(provider, model_provider)" : this.externalUsageProviderColumns[0];
+    return this.transaction(() => {
+      const rows = this.db.prepare(
+        `SELECT thread_id AS threadId, ${provider} AS provider, model, source_stamp AS stamp,
+                thread_updated_at AS updatedAt, archived, subagent, input_tokens AS inputTokens,
+                cached_input_tokens AS cachedInputTokens, output_tokens AS outputTokens, captured_at AS capturedAt
+         FROM codex_external_usage_snapshots WHERE home_id = ?`,
+      ).all(homeId) as Array<Omit<ExternalUsageSnapshot, "homeId" | "archived" | "subagent" | "days"> & { archived: number; subagent: number }>;
+      const saved = new Map<string, ExternalUsageSnapshot>();
+      for (const row of rows) {
+        saved.set(row.threadId, { ...row, homeId, archived: Boolean(row.archived), subagent: Boolean(row.subagent), days: [] });
+      }
+      const days = this.db.prepare(
+        `SELECT thread_id AS threadId, usage_date AS date, input_tokens AS inputTokens,
+                cached_input_tokens AS cachedInputTokens, output_tokens AS outputTokens
+         FROM codex_external_usage_daily WHERE home_id = ? ORDER BY thread_id, usage_date`,
+      ).all(homeId) as Array<Omit<DailyTokens, "totalTokens"> & { threadId: string }>;
+      for (const { threadId, ...day } of days) {
+        saved.get(threadId)?.days.push({ ...day, totalTokens: day.inputTokens + day.outputTokens });
+      }
+      return [...saved.values()];
+    });
+  }
+
+  public saveCodexExternalUsage(row: ExternalUsageSnapshot): void {
+    // One short write per changed thread. Never hold a DB lock during app-server calls.
+    const columns = this.externalUsageProviderColumns;
+    const providerValues = columns.map(() => "?").join(", ");
+    const providerUpdates = columns.map((column) => `${column} = excluded.${column}`).join(", ");
+    this.withoutBusyWait(() => this.transaction(() => {
+      const result = this.db.prepare(
+        `INSERT INTO codex_external_usage_snapshots
+          (home_id, thread_id, ${columns.join(", ")}, model, source_stamp, thread_updated_at, archived, subagent,
+           input_tokens, cached_input_tokens, output_tokens, captured_at)
+         VALUES (?, ?, ${providerValues}, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(home_id, thread_id) DO UPDATE SET
+           ${providerUpdates}, model = excluded.model, source_stamp = excluded.source_stamp,
+           thread_updated_at = excluded.thread_updated_at, archived = excluded.archived, subagent = excluded.subagent,
+           input_tokens = excluded.input_tokens, cached_input_tokens = excluded.cached_input_tokens,
+           output_tokens = excluded.output_tokens, captured_at = excluded.captured_at
+         WHERE excluded.captured_at >= codex_external_usage_snapshots.captured_at`,
+      ).run(row.homeId, row.threadId, ...columns.map(() => row.provider), row.model, row.stamp, row.updatedAt,
+        Number(row.archived), Number(row.subagent), row.inputTokens, row.cachedInputTokens, row.outputTokens, row.capturedAt);
+      if (!result.changes) return;
+      this.db.prepare("DELETE FROM codex_external_usage_daily WHERE home_id = ? AND thread_id = ?").run(row.homeId, row.threadId);
+      const insert = this.db.prepare(
+        `INSERT INTO codex_external_usage_daily
+           (home_id, thread_id, usage_date, input_tokens, cached_input_tokens, output_tokens)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const day of row.days) {
+        insert.run(row.homeId, row.threadId, day.date, day.inputTokens, day.cachedInputTokens, day.outputTokens);
+      }
+    }));
   }
 
   public listCodexAccountSubscriptionRenewals(): Array<{ homeId: string; renewalAt: string }> {

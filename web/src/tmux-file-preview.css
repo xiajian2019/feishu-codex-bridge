@@ -43,7 +43,8 @@ body:has(.tmux-files-preview[open]) { overflow: hidden; }
 .tmux-preview-image { overflow: auto; background: var(--paper); }
 .tmux-preview-image img { display: block; margin: auto; max-width: none; }
 .tmux-preview-unavailable { margin: auto; padding: 20px; color: var(--muted); }
-.tmux-preview-pdf-hint { margin: 5px 14px; color: var(--muted); }
+.tmux-preview-html { background: #fff; color-scheme: light; }
+.tmux-preview-html-hint, .tmux-preview-pdf-hint { margin: 5px 14px; color: var(--muted); }
 .tmux-files-markdown.codex-assistant-markdown {
   overflow: auto; padding: 24px max(22px, (100% - 800px) / 2) 60px; font-size: 16px; line-height: 1.75;
   user-select: text; -webkit-user-select: text; outline-offset: -2px;
